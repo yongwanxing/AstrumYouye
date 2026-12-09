@@ -1,0 +1,2116 @@
+package webui
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"html"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"AstrumYouye/internal/config"
+	chatctx "AstrumYouye/internal/context"
+	"AstrumYouye/internal/llm"
+	"AstrumYouye/internal/logger"
+	"AstrumYouye/internal/maid"
+	"AstrumYouye/internal/memory"
+	"AstrumYouye/internal/pipeline"
+	"gopkg.in/yaml.v3"
+)
+
+//go:embed static/index.html
+var staticFS embed.FS
+
+// SandboxRequest 用于控制台内置对话沙盒，直接测试幽夜真实回复与上下文。
+type SandboxRequest struct {
+	ChatID   string `json:"chat_id"`
+	Mode     string `json:"mode"`
+	Speaker  string `json:"speaker"`
+	Message  string `json:"message"`
+	Text     string `json:"text"`
+	IsMaster bool   `json:"is_master"`
+	IceBreak bool   `json:"ice_break"`
+}
+
+type SandboxResponse struct {
+	Reply        string  `json:"reply"`
+	Model        string  `json:"model"`
+	Profile      string  `json:"profile"`
+	TTFTSeconds  float64 `json:"ttft_seconds"`
+	TotalSeconds float64 `json:"total_seconds"`
+	PromptTokens int     `json:"prompt_tokens"`
+	CachedTokens int     `json:"cached_tokens"`
+	CacheHitPct  float64 `json:"cache_hit_pct"`
+	SnapshotID   string  `json:"snapshot_id"`
+}
+
+type Deps struct {
+	Config            *config.Config
+	ConfigPath        string
+	ConfigDir         string
+	ProjectRoot       string
+	HistoryFile       string
+	LLMClient         *llm.Client
+	Decision          *pipeline.DecisionEngine
+	Maid              *maid.HarnessClient
+	Memory            *memory.Store
+	Logger            *logger.Manager
+	Logs              *LogBroadcaster
+	Snapshots         *SnapshotStore
+	ListenAddr        string
+	IsNapCatConnected func() bool
+	ListLiveChats     func() map[string][]chatctx.HistoryEntry
+	ClearLiveChat     func(chatID string)
+	RunSandbox        func(ctx context.Context, req SandboxRequest) (SandboxResponse, error)
+	OnBlacklistReload func()
+	OnPromptsReload   func()
+	OnRestart         func()
+	TestGroup         int64
+	NoNapCat          bool
+}
+
+type Server struct {
+	deps        Deps
+	auth        *AuthManager
+	startedAt   time.Time
+	mux         *http.ServeMux
+	configDirty bool
+	audioMu     sync.Mutex
+	audioFrames []map[string]any
+}
+
+var themePresets = []map[string]any{
+	{"id": "dark-gold", "name": "暗金", "bg": "#131210", "card": "#1c1916", "gold": "#e8b569", "amber": "#f0a868", "text": "#f7f5f3", "bg_image": "", "bg_blur": 0, "bg_dim": 0},
+	{"id": "midnight", "name": "午夜蓝", "bg": "#0d1117", "card": "#161b22", "gold": "#58a6ff", "amber": "#79c0ff", "text": "#e6edf3", "bg_image": "", "bg_blur": 0, "bg_dim": 0},
+	{"id": "forest", "name": "墨绿", "bg": "#0f1410", "card": "#182119", "gold": "#7bc9a0", "amber": "#a3e0b8", "text": "#eaf5ee", "bg_image": "", "bg_blur": 0, "bg_dim": 0},
+	{"id": "sakura", "name": "樱粉", "bg": "#1a1215", "card": "#251a1f", "gold": "#ff9ec4", "amber": "#ffb8d4", "text": "#fdf2f6", "bg_image": "", "bg_blur": 0, "bg_dim": 0},
+	{"id": "void", "name": "纯黑", "bg": "#000000", "card": "#0d0d0d", "gold": "#d4d4d4", "amber": "#e8e8e8", "text": "#fafafa", "bg_image": "", "bg_blur": 0, "bg_dim": 0},
+}
+
+var baseStickerEmotions = []string{"撒娇", "吐槽", "无语", "生气", "开心", "委屈", "调情", "震惊", "摸鱼", "高冷", "抽象", "群内梗", "中性"}
+
+func NewServer(deps Deps) *Server {
+	if deps.Logs == nil {
+		deps.Logs = NewLogBroadcaster(800)
+	}
+	if deps.Snapshots == nil {
+		deps.Snapshots = NewSnapshotStore(60)
+	}
+	s := &Server{
+		deps:      deps,
+		auth:      NewAuthManager(deps.ConfigDir),
+		startedAt: time.Now(),
+		mux:       http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler { return s.mux }
+
+func (s *Server) Serve(ctx context.Context, addr string) error {
+	s.deps.ListenAddr = addr
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("[WebUI] %s 管理台已启动: http://0.0.0.0%s/ （账号密码见 configs/webui.json）", s.deps.Config.RobotName, addr)
+	srv := &http.Server{
+		Handler:           s.mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	err = srv.Serve(ln)
+	if err == http.ErrServerClosed {
+		return nil
+	}
+	return err
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/", s.handleIndex)
+	s.mux.HandleFunc("/api/health", s.handleHealth)
+	s.mux.HandleFunc("/api/login", s.handleLogin)
+	s.mux.HandleFunc("/api/logout", s.handleLogout)
+	s.mux.HandleFunc("/api/session", s.handleSession)
+
+	s.mux.HandleFunc("/api/overview", s.requireAuth(s.handleOverview))
+	s.mux.HandleFunc("/api/status", s.requireAuth(s.handleStatus))
+	s.mux.HandleFunc("/api/latest", s.requireAuth(s.handleLatestSnapshot))
+	s.mux.HandleFunc("/api/model/switch", s.requireAuth(s.handleModelSwitch))
+	s.mux.HandleFunc("/api/snapshots", s.requireAuth(s.handleSnapshots))
+	s.mux.HandleFunc("/api/snapshots/", s.requireAuth(s.handleSnapshotDetail))
+	s.mux.HandleFunc("/api/logs", s.requireAuth(s.handleLogs))
+	s.mux.HandleFunc("/api/logs/stream", s.requireAuth(s.handleLogsStream))
+	s.mux.HandleFunc("/api/chats", s.requireAuth(s.handleChats))
+	s.mux.HandleFunc("/api/chats/", s.requireAuth(s.handleChatDetail))
+	s.mux.HandleFunc("/api/sandbox/send", s.requireAuth(s.handleSandboxSend))
+	s.mux.HandleFunc("/api/sandbox/chat", s.requireAuth(s.handleSandboxSend))
+	s.mux.HandleFunc("/api/maid/tasks", s.requireAuth(s.handleMaidTasks))
+	s.mux.HandleFunc("/api/maid/delegate", s.requireAuth(s.handleMaidDelegate))
+	s.mux.HandleFunc("/api/diaries", s.requireAuth(s.handleDiaries))
+	s.mux.HandleFunc("/api/profiles", s.requireAuth(s.handleProfiles))
+	s.mux.HandleFunc("/api/profiles/persona_upload", s.requireAuth(s.handlePersonaUpload))
+	s.mux.HandleFunc("/api/stickers", s.requireAuth(s.handleStickers))
+	s.mux.HandleFunc("/api/stickers/emotions", s.requireAuth(s.handleStickerEmotions))
+	s.mux.HandleFunc("/api/stickers/update", s.requireAuth(s.handleStickerUpdate))
+	s.mux.HandleFunc("/api/stickers/delete", s.requireAuth(s.handleStickerDelete))
+	s.mux.HandleFunc("/api/stickers/upload", s.requireAuth(s.handleStickerUpload))
+	s.mux.HandleFunc("/api/jargon", s.requireAuth(s.handleJargon))
+	s.mux.HandleFunc("/api/blacklist", s.requireAuth(s.handleBlacklist))
+	s.mux.HandleFunc("/api/prompts", s.requireAuth(s.handlePrompts))
+	s.mux.HandleFunc("/api/media", s.requireAuth(s.handleMedia))
+	s.mux.HandleFunc("/api/config", s.requireAuth(s.handleConfig))
+	s.mux.HandleFunc("/api/config/raw", s.requireAuth(s.handleConfigRaw))
+	s.mux.HandleFunc("/api/config/schema", s.requireAuth(s.handleConfigSchema))
+	s.mux.HandleFunc("/api/config/structured", s.requireAuth(s.handleConfigStructured))
+	s.mux.HandleFunc("/api/theme", s.handleTheme)
+	s.mux.HandleFunc("/api/account", s.requireAuth(s.handleAccount))
+	s.mux.HandleFunc("/api/account/password", s.requireAuth(s.handleChangePassword))
+	s.mux.HandleFunc("/api/system/restart", s.requireAuth(s.handleRestart))
+	s.mux.HandleFunc("/api/audio", s.requireAuth(s.handleAudio))
+	s.mux.HandleFunc("/api/audio/ingest", s.handleAudioIngest)
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.auth.IsAuthenticated(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func readJSONBody(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(data, dst)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+		http.NotFound(w, r)
+		return
+	}
+	raw, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		http.Error(w, "embedded index missing", http.StatusInternalServerError)
+		return
+	}
+	brand := html.EscapeString(strings.TrimSpace(s.deps.Config.RobotName))
+	if brand == "" {
+		brand = "幽夜"
+	}
+	rendered := strings.ReplaceAll(string(raw), "%BRAND%", brand)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = io.WriteString(w, rendered)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"engine":   "AstrumYouye",
+		"bot_name": s.deps.Config.RobotName,
+		"uptime":   int64(time.Since(s.startedAt).Seconds()),
+	})
+}
+
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	authed := s.auth.IsAuthenticated(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"authed":        authed,
+		"authenticated": authed,
+		"bot_name":      s.deps.Config.RobotName,
+		"engine":        "AstrumYouye",
+		"theme":         s.auth.Theme(),
+	})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	token, errMsg, status := s.auth.Login(r, req.Username, req.Password)
+	if status != http.StatusOK {
+		writeJSON(w, status, map[string]any{"ok": false, "error": errMsg})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   s.auth.SessionTTLSeconds(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot_name": s.deps.Config.RobotName})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	s.auth.Logout(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func round1(v float64) float64 { return math.Round(v*10) / 10 }
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
+
+func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	heapMB := round1(float64(mem.Alloc) / (1024 * 1024))
+	heapInuseMB := round1(float64(mem.HeapInuse) / (1024 * 1024))
+	sysMB := round1(float64(mem.Sys) / (1024 * 1024))
+
+	primary, backup := s.deps.Config.PrimaryAndBackupRoutes()
+	activeRoute := primary
+	degraded := false
+	if s.deps.LLMClient != nil {
+		activeRoute = s.deps.LLMClient.ActiveRoute()
+		degraded = activeRoute.Profile == "backup" && s.deps.Config.ActiveProfile() != "backup"
+	} else if s.deps.Config.ActiveProfile() == "backup" {
+		activeRoute = backup
+	}
+
+	napcatOnline := false
+	if s.deps.IsNapCatConnected != nil {
+		napcatOnline = s.deps.IsNapCatConnected()
+	}
+
+	var moods []pipeline.GroupMoodSnapshot
+	if s.deps.Decision != nil {
+		moods = s.deps.Decision.Snapshot()
+		sort.Slice(moods, func(i, j int) bool { return moods[i].ChatID < moods[j].ChatID })
+	}
+
+	maidTasks, maidQueued, maidRunning, maidDone := 0, 0, 0, 0
+	if s.deps.Maid != nil {
+		for _, t := range s.deps.Maid.ListStatus(50) {
+			maidTasks++
+			switch strings.ToLower(strings.TrimSpace(t.Status)) {
+			case "排队中", "pending", "queued":
+				maidQueued++
+			case "进行中", "running":
+				maidRunning++
+			default:
+				maidDone++
+			}
+		}
+	}
+
+	var memStats memory.Stats
+	embedName := "zh-ngram-hybrid"
+	embedLoaded := false
+	if s.deps.Memory != nil {
+		memStats = s.deps.Memory.Stats()
+		if emb := s.deps.Memory.Embedder(); emb != nil {
+			embedName = emb.Name()
+			embedLoaded = emb.Loaded()
+		}
+	}
+
+	// 会话与今日消息统计
+	liveChats, legacyChats := s.loadAllChats()
+	mergedChats := map[string][]chatctx.HistoryEntry{}
+	for k, v := range legacyChats {
+		mergedChats[k] = v
+	}
+	for k, v := range liveChats {
+		mergedChats[k] = v
+	}
+	todayPrefix := time.Now().Format("2006年01月02日")
+	totalMsgs, todayMsgs := 0, 0
+	for _, list := range mergedChats {
+		totalMsgs += len(list)
+		for _, m := range list {
+			if strings.HasPrefix(m.Time, todayPrefix) {
+				todayMsgs++
+			}
+		}
+	}
+
+	// 黑名单与提示词覆盖计数
+	blCount := len(config.LoadUserBlacklist(s.deps.ConfigDir))
+	ovCount := len(s.loadPromptOverrides())
+
+	snapSummary := s.deps.Snapshots.Summary()
+	uptime := int64(time.Since(s.startedAt).Seconds())
+	logSizeMB := 0.0
+	if s.deps.Logger != nil {
+		logSizeMB = s.deps.Logger.LogFileSizeMB()
+	}
+
+	health := map[string]any{
+		"ready":         true,
+		"napcat_online": napcatOnline,
+		"pid":           os.Getpid(),
+		"uptime":        uptime,
+		"maid_queued":   maidQueued,
+		"maid_running":  maidRunning,
+		"dry_run":       s.deps.NoNapCat,
+		"test_group":    s.deps.TestGroup,
+		"embed_model":   embedName,
+		"embed_loaded":  embedLoaded,
+		"engine":        "AstrumYouye",
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"robot_name":         s.deps.Config.RobotName,
+		"bot_name":           s.deps.Config.RobotName,
+		"master_name":        s.deps.Config.MasterName,
+		"engine":             "AstrumYouye",
+		"generated_at":       time.Now().Format("2006-01-02 15:04:05"),
+		"health":             health,
+		"memory_mb":          heapMB,
+		"py_version":         runtime.Version(),
+		"go_version":         runtime.Version(),
+		"snapshots":          snapSummary.TotalRequests,
+		"diaries":            memStats.Diaries,
+		"stickers":           memStats.Stickers,
+		"user_profiles":      memStats.Profiles,
+		"upcoming_birthdays": 0,
+		"chats":              len(mergedChats),
+		"messages":           totalMsgs,
+		"today_messages":     todayMsgs,
+		"log_file":           "logs/yuki.log",
+		"log_size_mb":        logSizeMB,
+		"active_model":       activeRoute.Model,
+		"model_profile":      activeRoute.Profile,
+		"model_degraded":     degraded,
+		"blacklist_count":    blCount,
+		"prompt_overrides":   ovCount,
+		// Go 专属 4 张性能卡 + 群精力表
+		"go_memory": map[string]any{
+			"heap_alloc_mb": heapMB,
+			"heap_inuse_mb": heapInuseMB,
+			"sys_mb":        sysMB,
+			"goroutines":    runtime.NumGoroutine(),
+		},
+		"kv_cache": map[string]any{
+			"avg_hit_pct":  snapSummary.AvgCacheHitPct,
+			"last_hit_pct": snapSummary.LastCacheHit,
+			"samples":      snapSummary.TotalRequests,
+		},
+		"ttft": map[string]any{
+			"avg_sec":    snapSummary.AvgTTFTSeconds,
+			"last_sec":   snapSummary.LastTTFT,
+			"last_model": snapSummary.LastModel,
+		},
+		"maid": map[string]any{
+			"total":   maidTasks,
+			"queued":  maidQueued,
+			"running": maidRunning,
+			"done":    maidDone,
+		},
+		"groups_mood": moods,
+		// 兼容旧测试字段
+		"metrics": snapSummary,
+		"moods":   moods,
+		"models": map[string]any{
+			"active_profile": s.deps.Config.ActiveProfile(),
+			"primary":        primary.Model,
+			"backup":         backup.Model,
+		},
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	list := s.deps.Snapshots.List(1)
+	latestID := ""
+	if len(list) > 0 {
+		latestID = list[0].ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"snapshot_count":     s.deps.Snapshots.Summary().TotalRequests,
+		"latest_snapshot_id": latestID,
+	})
+}
+
+func snapshotToPythonSummary(sp ContextSnapshot) map[string]any {
+	return map[string]any{
+		"snapshot_id":           sp.ID,
+		"id":                    sp.ID,
+		"chat_id":               sp.ChatID,
+		"mode":                  sp.Mode,
+		"created_at":            sp.Timestamp,
+		"updated_at":            sp.Timestamp,
+		"stage":                 "finalize_conversation",
+		"combined_text_preview": sp.ReplyPreview,
+		"message_count":         sp.MessageCount,
+		"should_reply":          true,
+		"built_message_count":   sp.MessageCount,
+		"estimated_tokens":      sp.PromptTokens,
+		"latency_total":         sp.TotalSeconds,
+		"errors":                []string{},
+		"model":                 sp.Model,
+		"cache_hit_pct":         sp.CacheHitPct,
+	}
+}
+
+func snapshotToPythonDetail(sp ContextSnapshot) map[string]any {
+	built := make([]map[string]any, 0, len(sp.Messages))
+	byRole := map[string]int{}
+	sections := make([]map[string]any, 0, len(sp.Messages))
+	totalChars := 0
+	totalEst := 0
+	for i, m := range sp.Messages {
+		built = append(built, map[string]any{"role": m.Role, "content": m.Content})
+		totalChars += m.Chars
+		est := m.Chars
+		if est < 1 && m.Content != "" {
+			est = 1
+		}
+		totalEst += est
+		byRole[m.Role] += est
+		prev := strings.ReplaceAll(m.Content, "\n", " ")
+		if r := []rune(prev); len(r) > 60 {
+			prev = string(r[:60])
+		}
+		sections = append(sections, map[string]any{
+			"index":   i,
+			"role":    m.Role,
+			"chars":   m.Chars,
+			"tokens":  est,
+			"preview": prev,
+		})
+	}
+	if sp.PromptTokens > 0 {
+		totalEst = sp.PromptTokens
+	}
+	return map[string]any{
+		"ok":                  true,
+		"snapshot_id":         sp.ID,
+		"id":                  sp.ID,
+		"chat_id":             sp.ChatID,
+		"mode":                sp.Mode,
+		"source":              sp.Source,
+		"model":               sp.Model,
+		"created_at":          sp.Timestamp,
+		"updated_at":          sp.Timestamp,
+		"stage":               "finalize_conversation",
+		"combined_text":       sp.ReplyPreview,
+		"reply":               sp.ReplyFull,
+		"message_count":       sp.MessageCount,
+		"should_reply":        true,
+		"built_messages":      built,
+		"errors":              []string{},
+		"latency":             map[string]any{"total": sp.TotalSeconds, "ttft": sp.TTFTSeconds},
+		"token_estimate": map[string]any{
+			"total_chars":      totalChars,
+			"estimated_tokens": totalEst,
+			"by_role":          byRole,
+			"sections":         sections,
+			"cached_tokens":    sp.CachedTokens,
+			"cache_hit_pct":    sp.CacheHitPct,
+		},
+		"snapshot": sp,
+	}
+}
+
+func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
+	limit := 50
+	if q := r.URL.Query().Get("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	chatFilter := strings.TrimSpace(r.URL.Query().Get("chat_id"))
+	raw := s.deps.Snapshots.List(limit)
+	out := make([]map[string]any, 0, len(raw))
+	for _, sp := range raw {
+		if chatFilter != "" && sp.ChatID != chatFilter {
+			continue
+		}
+		out = append(out, snapshotToPythonSummary(sp))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleLatestSnapshot(w http.ResponseWriter, r *http.Request) {
+	chatFilter := strings.TrimSpace(r.URL.Query().Get("chat_id"))
+	for _, sp := range s.deps.Snapshots.List(60) {
+		if chatFilter == "" || sp.ChatID == chatFilter {
+			if full, ok := s.deps.Snapshots.Get(sp.ID); ok {
+				writeJSON(w, http.StatusOK, snapshotToPythonDetail(full))
+				return
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (s *Server) handleSnapshotDetail(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/snapshots/")
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing id"})
+		return
+	}
+	snap, ok := s.deps.Snapshots.Get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "snapshot_not_found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, snapshotToPythonDetail(snap))
+}
+
+func (s *Server) handleModelSwitch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Profile string `json:"profile"`
+	}
+	_ = readJSONBody(r, &req)
+	next := req.Profile
+	if next == "" || next == "toggle" {
+		if s.deps.Config.ActiveProfile() == "backup" {
+			next = "main"
+		} else {
+			next = "backup"
+		}
+	}
+	s.deps.Config.SetActiveProfile(next)
+	if s.deps.LLMClient != nil {
+		s.deps.LLMClient.ResetCircuitBreaker()
+	}
+	primary, backup := s.deps.Config.PrimaryAndBackupRoutes()
+	active := primary
+	if s.deps.Config.ActiveProfile() == "backup" {
+		active = backup
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"profile":      s.deps.Config.ActiveProfile(),
+		"active_model": active.Model,
+		"model":        active.Model,
+		"capabilities": active.Capabilities,
+	})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	lines := 300
+	if q := r.URL.Query().Get("lines"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			lines = n
+		}
+	} else if q := r.URL.Query().Get("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			lines = n
+		}
+	}
+	level := strings.TrimSpace(r.URL.Query().Get("level"))
+	kw := strings.TrimSpace(r.URL.Query().Get("q"))
+
+	if s.deps.Logger != nil {
+		out, scanned, rel := s.deps.Logger.ReadTail(lines, level, kw)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"lines":         out,
+			"total_scanned": scanned,
+			"file":          rel,
+		})
+		return
+	}
+
+	// 兜底：无文件 Logger（如单测）时走内存缓冲
+	recent := s.deps.Logs.Recent(lines)
+	out := make([]string, 0, len(recent))
+	lvlUp := strings.ToUpper(level)
+	kwLow := strings.ToLower(kw)
+	for _, it := range recent {
+		row := RedactSecrets(it.Time + " | " + it.Level + " | " + it.Line)
+		if lvlUp != "" && !strings.Contains(strings.ToUpper(row), lvlUp) {
+			continue
+		}
+		if kwLow != "" && !strings.Contains(strings.ToLower(row), kwLow) {
+			continue
+		}
+		out = append(out, row)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"lines":         out,
+		"total_scanned": len(recent),
+		"file":          "logs/yuki.log",
+	})
+}
+
+func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "streaming unsupported"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch, unsub := s.deps.Logs.Subscribe()
+	defer unsub()
+
+	for _, entry := range s.deps.Logs.Recent(60) {
+		b, _ := json.Marshal(entry)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+	flusher.Flush()
+
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case entry := <-ch:
+			b, _ := json.Marshal(entry)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) loadAllChats() (live map[string][]chatctx.HistoryEntry, legacy map[string][]chatctx.HistoryEntry) {
+	live = map[string][]chatctx.HistoryEntry{}
+	if s.deps.ListLiveChats != nil {
+		live = s.deps.ListLiveChats()
+	}
+	legacy = map[string][]chatctx.HistoryEntry{}
+	if s.deps.HistoryFile != "" {
+		if raw, err := os.ReadFile(s.deps.HistoryFile); err == nil {
+			_ = json.Unmarshal(raw, &legacy)
+		}
+	}
+	return live, legacy
+}
+
+func (s *Server) handleChats(w http.ResponseWriter, _ *http.Request) {
+	live, legacy := s.loadAllChats()
+	merged := map[string][]chatctx.HistoryEntry{}
+	for k, v := range legacy {
+		merged[k] = v
+	}
+	for k, v := range live {
+		merged[k] = v
+	}
+	out := make([]map[string]any, 0, len(merged))
+	for id, entries := range merged {
+		lastTime := ""
+		preview := ""
+		for i := len(entries) - 1; i >= 0; i-- {
+			if entries[i].Role == "user" {
+				preview = entries[i].Content
+				if r := []rune(preview); len(r) > 120 {
+					preview = string(r[:120])
+				}
+				lastTime = entries[i].Time
+				break
+			}
+		}
+		if lastTime == "" && len(entries) > 0 {
+			lastTime = entries[len(entries)-1].Time
+		}
+		out = append(out, map[string]any{
+			"chat_id":   id,
+			"count":     len(entries),
+			"last_time": lastTime,
+			"preview":   preview,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return fmt.Sprint(out[i]["last_time"]) > fmt.Sprint(out[j]["last_time"])
+	})
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleChatDetail(w http.ResponseWriter, r *http.Request) {
+	chatID, _ := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/api/chats/"))
+	if chatID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing chat_id"})
+		return
+	}
+	if r.Method == http.MethodDelete {
+		if s.deps.ClearLiveChat != nil {
+			s.deps.ClearLiveChat(chatID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	limit := 100
+	if q := r.URL.Query().Get("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	includeSys := r.URL.Query().Get("system") == "1" || r.URL.Query().Get("system") == "true"
+	live, legacy := s.loadAllChats()
+	entries, ok := live[chatID]
+	if !ok {
+		entries = legacy[chatID]
+	}
+	out := make([]map[string]any, 0, len(entries))
+	for _, m := range entries {
+		if !includeSys && m.Role == "system" {
+			continue
+		}
+		out = append(out, map[string]any{"role": m.Role, "content": m.Content, "time": m.Time})
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chat_id": chatID, "messages": out})
+}
+
+func (s *Server) handleSandboxSend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if s.deps.RunSandbox == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "sandbox not configured"})
+		return
+	}
+	var req SandboxRequest
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" && strings.TrimSpace(req.Text) != "" {
+		req.Message = req.Text
+	}
+	if strings.TrimSpace(req.ChatID) == "" {
+		req.ChatID = "webui_sandbox"
+	}
+	if strings.TrimSpace(req.Mode) == "" {
+		req.Mode = "master_private"
+	}
+	if strings.TrimSpace(req.Speaker) == "" {
+		req.Speaker = s.deps.Config.MasterName
+	}
+	if !req.IceBreak && strings.TrimSpace(req.Message) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "消息不能为空"})
+		return
+	}
+	resp, err := s.deps.RunSandbox(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"reply":         resp.Reply,
+		"model":         resp.Model,
+		"ttft_sec":      resp.TTFTSeconds,
+		"total_sec":     resp.TotalSeconds,
+		"cache_hit_pct": resp.CacheHitPct,
+		"result":        resp,
+	})
+}
+
+func (s *Server) handleMaidTasks(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	if q := r.URL.Query().Get("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	var tasks []maid.TaskStatusSummary
+	if s.deps.Maid != nil {
+		tasks = s.deps.Maid.ListStatus(limit)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tasks": tasks})
+}
+
+func (s *Server) handleMaidDelegate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if s.deps.Maid == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "maid harness unavailable"})
+		return
+	}
+	if s.deps.NoNapCat {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "纯沙盒模式（--no-napcat）下禁止向宿主 tasks/dsh 派发真实小女仆任务"})
+		return
+	}
+	var req struct {
+		ChatID string `json:"chat_id"`
+		Mode   string `json:"mode"`
+		Goal   string `json:"goal"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(req.Goal) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "任务目标不能为空"})
+		return
+	}
+	if s.deps.TestGroup > 0 {
+		req.ChatID = strconv.FormatInt(s.deps.TestGroup, 10)
+		req.Mode = "group"
+	} else {
+		if req.ChatID == "" {
+			req.ChatID = strconv.FormatInt(s.deps.Config.Target.QQ, 10)
+		}
+		if req.Mode == "" {
+			req.Mode = "master_private"
+		}
+	}
+	id, dup, err := s.deps.Maid.Delegate(req.ChatID, req.Mode, req.Goal)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task_id": id, "duplicate": dup})
+}
+
+func (s *Server) handleDiaries(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Memory == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "total": 0, "count": 0, "offset": 0, "items": []any{}})
+		return
+	}
+	if r.Method == http.MethodPost {
+		var req struct {
+			Scope   string `json:"scope"`
+			Content string `json:"content"`
+		}
+		if err := readJSONBody(r, &req); err != nil || strings.TrimSpace(req.Content) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "日记内容不能为空"})
+			return
+		}
+		if req.Scope == "" {
+			req.Scope = "shared"
+		}
+		if err := s.deps.Memory.UpsertDiary(memory.DiaryRecord{
+			Scope: req.Scope, Content: strings.TrimSpace(req.Content), SummaryTime: time.Now().Format("2006-01-02 15:04"),
+		}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit := 100
+	if ls := r.URL.Query().Get("limit"); ls != "" {
+		if n, err := strconv.Atoi(ls); err == nil && n > 0 && n <= 300 {
+			limit = n
+		}
+	}
+	offset := 0
+	if osStr := r.URL.Query().Get("offset"); osStr != "" {
+		if n, err := strconv.Atoi(osStr); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+	rows, err := s.deps.Memory.ListDiaries(scope, q, limit+offset)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if offset < len(rows) {
+		rows = rows[offset:]
+	} else {
+		rows = nil
+	}
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	items := make([]map[string]any, 0, len(rows))
+	for _, d := range rows {
+		chatID := d.Scope
+		if strings.HasPrefix(chatID, "group:") {
+			chatID = strings.TrimPrefix(chatID, "group:")
+		} else if strings.HasPrefix(chatID, "private:") {
+			chatID = strings.TrimPrefix(chatID, "private:")
+		}
+		items = append(items, map[string]any{
+			"id":        d.ID,
+			"text":      d.Content,
+			"content":   d.Content,
+			"time":      d.SummaryTime,
+			"timestamp": d.CreatedAt,
+			"scope":     d.Scope,
+			"chat_id":   chatID,
+			"status":    "active",
+			"type":      "diary",
+		})
+	}
+	total := s.deps.Memory.Stats().Diaries
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "total": total, "count": len(items), "offset": offset, "items": items})
+}
+
+func formatScopeLabel(sc string) string {
+	if strings.HasPrefix(sc, "group:") {
+		return "群 " + strings.TrimPrefix(sc, "group:")
+	}
+	if strings.HasPrefix(sc, "private:") {
+		return "私聊 " + strings.TrimPrefix(sc, "private:")
+	}
+	if sc == "" || sc == "global" {
+		return "全局"
+	}
+	return sc
+}
+
+var profileCategories = []map[string]string{
+	{"key": "preferences", "label": "喜好"},
+	{"key": "dislikes", "label": "讨厌"},
+	{"key": "habits", "label": "习惯"},
+	{"key": "traits", "label": "性格特点"},
+	{"key": "facts", "label": "经历与事实"},
+	{"key": "notes", "label": "其他备注"},
+}
+
+func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Memory == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "profiles": []any{}, "total": 0, "filtered_total": 0, "scopes": []any{}, "upcoming_birthdays": []any{}, "categories": profileCategories})
+		return
+	}
+	if r.Method == http.MethodPost {
+		var req map[string]any
+		if err := readJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		action := strings.ToLower(strings.TrimSpace(fmt.Sprint(req["action"])))
+		if action == "" || action == "<nil>" {
+			action = "upsert"
+		}
+		switch action {
+		case "delete", "remove":
+			sc := strings.TrimSpace(fmt.Sprint(req["scope"]))
+			uid := strings.TrimSpace(fmt.Sprint(req["user_id"]))
+			if uid == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 user_id"})
+				return
+			}
+			_ = s.deps.Memory.DeleteProfile(sc, uid)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已删除档案"})
+		case "upsert", "save", "add":
+			sc := strings.TrimSpace(fmt.Sprint(req["scope"]))
+			uid := strings.TrimSpace(fmt.Sprint(req["user_id"]))
+			if uid == "" || uid == "<nil>" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "user_id 不能为空"})
+				return
+			}
+			if sc == "" || sc == "<nil>" {
+				sc = "global"
+			}
+			p := memory.UserProfile{
+				ProfileKey:  sc + "::" + uid,
+				UserID:      uid,
+				Scope:       sc,
+				PrimaryName: strings.TrimSpace(fmt.Sprint(req["primary_name"])),
+				Aliases:     toStringSlice(req["aliases"]),
+				Birthday:    strings.TrimSpace(fmt.Sprint(req["birthday"])),
+				Preferences: toStringSlice(req["preferences"]),
+				Dislikes:    toStringSlice(req["dislikes"]),
+				Habits:      toStringSlice(req["habits"]),
+				Traits:      toStringSlice(req["traits"]),
+				Facts:       toStringSlice(req["facts"]),
+				Notes:       toStringSlice(req["notes"]),
+				LastSeen:    time.Now().Format("2006-01-02 15:04"),
+			}
+			if p.PrimaryName == "<nil>" {
+				p.PrimaryName = ""
+			}
+			if p.Birthday == "<nil>" {
+				p.Birthday = ""
+			}
+			if err := s.deps.Memory.UpsertProfile(p); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "档案已保存"})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "操作已完成"})
+		}
+		return
+	}
+
+	scopeQ := strings.TrimSpace(r.URL.Query().Get("scope"))
+	kw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	all, err := s.deps.Memory.ListProfiles("", 500)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	scopeCounts := map[string]int{}
+	for _, p := range all {
+		if p.Scope != "" {
+			scopeCounts[p.Scope]++
+		}
+	}
+	scopes := make([]map[string]any, 0, len(scopeCounts))
+	for sc, cnt := range scopeCounts {
+		scopes = append(scopes, map[string]any{"scope": sc, "label": formatScopeLabel(sc), "count": cnt})
+	}
+	sort.Slice(scopes, func(i, j int) bool { return fmt.Sprint(scopes[i]["scope"]) < fmt.Sprint(scopes[j]["scope"]) })
+
+	filtered := make([]map[string]any, 0, len(all))
+	for _, p := range all {
+		if scopeQ != "" && p.Scope != scopeQ {
+			continue
+		}
+		if kw != "" {
+			hay := strings.ToLower(p.UserID + " " + p.PrimaryName + " " + strings.Join(p.Aliases, " ") + " " +
+				strings.Join(p.Preferences, " ") + " " + strings.Join(p.Traits, " ") + " " + strings.Join(p.Facts, " ") + " " + strings.Join(p.Notes, " "))
+			if !strings.Contains(hay, kw) {
+				continue
+			}
+		}
+		detailCount := len(p.Preferences) + len(p.Dislikes) + len(p.Habits) + len(p.Traits) + len(p.Facts) + len(p.Notes)
+		if p.Birthday != "" {
+			detailCount++
+		}
+		filtered = append(filtered, map[string]any{
+			"profile_key":       p.ProfileKey,
+			"user_id":           p.UserID,
+			"scope":             p.Scope,
+			"scope_label":       formatScopeLabel(p.Scope),
+			"primary_name":      p.PrimaryName,
+			"aliases":           nonNilSlice(p.Aliases),
+			"birthday":          p.Birthday,
+			"birthday_note":     "",
+			"preferences":       nonNilSlice(p.Preferences),
+			"dislikes":          nonNilSlice(p.Dislikes),
+			"habits":            nonNilSlice(p.Habits),
+			"traits":            nonNilSlice(p.Traits),
+			"facts":             nonNilSlice(p.Facts),
+			"notes":             nonNilSlice(p.Notes),
+			"persona_images":    []any{},
+			"persona_count":     0,
+			"detail_count":      detailCount,
+			"interaction_count": p.InteractionCount,
+			"last_seen":         p.LastSeen,
+			"pending_qq":        strings.HasPrefix(p.UserID, "name:"),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"profiles":           filtered,
+		"items":              all,
+		"total":              len(all),
+		"filtered_total":     len(filtered),
+		"scopes":             scopes,
+		"upcoming_birthdays": []any{},
+		"categories":         profileCategories,
+		"config": map[string]any{
+			"enabled":                 true,
+			"auto_extract":            true,
+			"cross_group":             true,
+			"max_profiles":            5,
+			"max_items_per_user":      10,
+			"birthday_lookahead_days": 3,
+		},
+	})
+}
+
+func (s *Server) handlePersonaUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if err := r.ParseMultipartForm(12 << 20); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "multipart 解析失败"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少图片文件"})
+		return
+	}
+	defer file.Close()
+	uid := strings.TrimSpace(r.FormValue("user_id"))
+	if uid == "" {
+		uid = "unknown"
+	}
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if ext == "" {
+		ext = ".png"
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 10<<20))
+	if err != nil || len(data) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取图片失败"})
+		return
+	}
+	relPath := filepath.ToSlash(filepath.Join("data", "user_personas", fmt.Sprintf("%s_%d%s", uid, time.Now().Unix(), ext)))
+	absPath := filepath.Join(s.deps.ProjectRoot, filepath.FromSlash(relPath))
+	_ = os.MkdirAll(filepath.Dir(absPath), 0o755)
+	if err := os.WriteFile(absPath, data, 0o644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"path":      relPath,
+		"image_url": "/api/media?path=" + url.QueryEscape(relPath),
+		"message":   "人设参考图已上传",
+	})
+}
+
+func (s *Server) loadStickerEmotions() (base, custom, all []string) {
+	base = append([]string(nil), baseStickerEmotions...)
+	emoPath := filepath.Join(s.deps.ProjectRoot, "data", "sticker_emotions.json")
+	if raw, err := os.ReadFile(emoPath); err == nil {
+		var parsed struct {
+			Custom []string `json:"custom"`
+		}
+		if json.Unmarshal(raw, &parsed) == nil {
+			for _, e := range parsed.Custom {
+				if t := strings.TrimSpace(e); t != "" {
+					custom = append(custom, t)
+				}
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, e := range append(append([]string(nil), base...), custom...) {
+		if !seen[e] {
+			seen[e] = true
+			all = append(all, e)
+		}
+	}
+	return base, nonNilSlice(custom), all
+}
+
+func normalizeMediaRelPath(raw string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	for _, anchor := range []string{"data/", "output/", "assets/"} {
+		if idx := strings.Index(norm, anchor); idx >= 0 {
+			return norm[idx:]
+		}
+	}
+	return strings.TrimPrefix(norm, "./")
+}
+
+func (s *Server) stickerToPythonItem(st memory.StickerRecord) map[string]any {
+	rel := normalizeMediaRelPath(st.Path)
+	imgURL := ""
+	exists := false
+	if rel != "" {
+		imgURL = "/api/media?path=" + url.QueryEscape(rel)
+		if s.deps.ProjectRoot != "" {
+			if _, err := os.Stat(filepath.Join(s.deps.ProjectRoot, filepath.FromSlash(rel))); err == nil {
+				exists = true
+			}
+		}
+	}
+	return map[string]any{
+		"id":              st.ID,
+		"emotion":         st.Emotion,
+		"description":     st.Description,
+		"tags":            nonNilSlice(st.Tags),
+		"usage_scenarios": nonNilSlice(st.Scenarios),
+		"image_url":       imgURL,
+		"path":            rel,
+		"exists":          exists,
+		"heat":            st.Heat,
+		"use_count":       int(st.Heat),
+		"last_used":       "",
+	}
+}
+
+func (s *Server) handleStickers(w http.ResponseWriter, r *http.Request) {
+	_, _, allEmos := s.loadStickerEmotions()
+	if s.deps.Memory == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "total": 0, "count": 0, "items": []any{}, "emotions": allEmos})
+		return
+	}
+	emo := strings.TrimSpace(r.URL.Query().Get("emotion"))
+	rows, err := s.deps.Memory.ListStickers(emo, 500)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	items := make([]map[string]any, 0, len(rows))
+	for _, st := range rows {
+		items = append(items, s.stickerToPythonItem(st))
+	}
+	total := s.deps.Memory.Stats().Stickers
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "total": total, "count": len(items), "items": items, "emotions": allEmos,
+	})
+}
+
+func (s *Server) handleStickerEmotions(w http.ResponseWriter, r *http.Request) {
+	base, custom, all := s.loadStickerEmotions()
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base": base, "custom": custom, "all": all})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+		Name   string `json:"name"`
+	}
+	if err := readJSONBody(r, &req); err != nil || strings.TrimSpace(req.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "情绪名称不能为空"})
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	nextCustom := make([]string, 0, len(custom)+1)
+	if strings.ToLower(req.Action) == "remove" || strings.ToLower(req.Action) == "delete" {
+		for _, c := range custom {
+			if c != name {
+				nextCustom = append(nextCustom, c)
+			}
+		}
+	} else {
+		nextCustom = append(nextCustom, custom...)
+		found := false
+		for _, e := range all {
+			if e == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			nextCustom = append(nextCustom, name)
+		}
+	}
+	emoPath := filepath.Join(s.deps.ProjectRoot, "data", "sticker_emotions.json")
+	if err := atomicWriteJSON(emoPath, map[string]any{"custom": nextCustom}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if s.deps.OnPromptsReload != nil {
+		s.deps.OnPromptsReload()
+	}
+	base, custom, all = s.loadStickerEmotions()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base": base, "custom": custom, "all": all, "message": "情绪列表已更新"})
+}
+
+func (s *Server) handleStickerUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.deps.Memory == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad request"})
+		return
+	}
+	var req struct {
+		ID          string `json:"id"`
+		Emotion     string `json:"emotion"`
+		Description string `json:"description"`
+	}
+	if err := readJSONBody(r, &req); err != nil || req.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid payload"})
+		return
+	}
+	if err := s.deps.Memory.UpdateSticker(req.ID, req.Emotion, req.Description); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "标签已更新"})
+}
+
+func (s *Server) handleStickerDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.deps.Memory == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad request"})
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := readJSONBody(r, &req); err != nil || req.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing id"})
+		return
+	}
+	if err := s.deps.Memory.DeleteSticker(req.ID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已删除表情包"})
+}
+
+func (s *Server) handleStickerUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.deps.Memory == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad request"})
+		return
+	}
+	if err := r.ParseMultipartForm(12 << 20); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "multipart parse failed"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing file"})
+		return
+	}
+	defer file.Close()
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅支持 png/jpg/gif/webp 图片"})
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 10<<20))
+	if err != nil || len(data) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取图片失败"})
+		return
+	}
+	emo := strings.TrimSpace(r.FormValue("emotion"))
+	if emo == "" {
+		emo = "中性"
+	}
+	desc := strings.TrimSpace(r.FormValue("description"))
+	id := fmt.Sprintf("stk_%d", time.Now().UnixNano())
+	relPath := filepath.ToSlash(filepath.Join("data", "stickers", id+ext))
+	absPath := filepath.Join(s.deps.ProjectRoot, filepath.FromSlash(relPath))
+	_ = os.MkdirAll(filepath.Dir(absPath), 0o755)
+	if err := os.WriteFile(absPath, data, 0o644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	st := memory.StickerRecord{ID: id, Path: relPath, Emotion: emo, Description: desc, Source: "webui_upload"}
+	if err := s.deps.Memory.UpsertSticker(st); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "path": relPath, "item": s.stickerToPythonItem(st)})
+}
+
+func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Memory == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chat_ids": []string{}, "jargons": []any{}, "items": []any{}})
+		return
+	}
+	if r.Method == http.MethodPost {
+		var req struct {
+			Action   string `json:"action"`
+			ID       int64  `json:"id"`
+			ChatID   string `json:"chat_id"`
+			Content  string `json:"content"`
+			Meaning  string `json:"meaning"`
+			Enabled  *bool  `json:"enabled"`
+			Locked   *bool  `json:"locked"`
+			IsJargon *bool  `json:"is_jargon"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid payload"})
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Action)) {
+		case "jargon_delete", "delete":
+			if err := s.deps.Memory.DeleteJargon(req.ID); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": true, "message": "黑话已删除"})
+		case "jargon_upsert":
+			if strings.TrimSpace(req.ChatID) == "" || strings.TrimSpace(req.Content) == "" || strings.TrimSpace(req.Meaning) == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "群号、词条与释义均不能为空"})
+				return
+			}
+			t := true
+			en := true
+			if req.Enabled != nil {
+				en = *req.Enabled
+			}
+			lk := true
+			if req.Locked != nil {
+				lk = *req.Locked
+			}
+			rec := memory.JargonRecord{
+				ChatID:   strings.TrimSpace(req.ChatID),
+				Content:  strings.TrimSpace(req.Content),
+				Meaning:  strings.TrimSpace(req.Meaning),
+				IsJargon: &t,
+				Enabled:  en,
+				Locked:   lk,
+			}
+			if err := s.deps.Memory.UpsertJargon(rec); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存黑话「" + rec.Content + "」"})
+		default:
+			en := true
+			if req.Enabled != nil {
+				en = *req.Enabled
+			}
+			if err := s.deps.Memory.UpdateJargon(req.ID, req.Meaning, en); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "黑话已更新"})
+		}
+		return
+	}
+
+	chatID := strings.TrimSpace(r.URL.Query().Get("chat_id"))
+	statusQ := strings.TrimSpace(r.URL.Query().Get("status"))
+	kw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	rows, err := s.deps.Memory.ListJargon(chatID, 250)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	chatSet := map[string]bool{}
+	for _, g := range s.deps.Config.Target.Groups {
+		chatSet[strconv.FormatInt(g, 10)] = true
+	}
+	jargons := make([]map[string]any, 0, len(rows))
+	for _, j := range rows {
+		if j.ChatID != "" {
+			chatSet[j.ChatID] = true
+		}
+		if statusQ == "jargon" && (j.IsJargon == nil || !*j.IsJargon) {
+			continue
+		}
+		if statusQ == "not_jargon" && (j.IsJargon == nil || *j.IsJargon) {
+			continue
+		}
+		if statusQ == "pending" && j.IsJargon != nil {
+			continue
+		}
+		if kw != "" && !strings.Contains(strings.ToLower(j.Content+" "+j.Meaning), kw) {
+			continue
+		}
+		jargons = append(jargons, map[string]any{
+			"id":          j.ID,
+			"chat_id":     j.ChatID,
+			"content":     j.Content,
+			"meaning":     j.Meaning,
+			"raw_content": j.Content,
+			"count":       j.Count,
+			"is_jargon":   j.IsJargon,
+			"is_complete": j.Meaning != "",
+			"enabled":     j.Enabled,
+			"locked":      j.Locked,
+		})
+	}
+	chatIDs := make([]string, 0, len(chatSet))
+	for cid := range chatSet {
+		chatIDs = append(chatIDs, cid)
+	}
+	sort.Strings(chatIDs)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"chat_ids": chatIDs,
+		"jargons":  jargons,
+		"items":    rows,
+		"config": map[string]any{
+			"enabled":          true,
+			"max_per_turn":     3,
+			"cooldown_seconds": 600,
+			"infer_thresholds": []int{4, 8, 25, 100},
+		},
+	})
+}
+
+func (s *Server) loadBlacklistMap() map[string]map[string]any {
+	blPath := filepath.Join(s.deps.ConfigDir, "user_blacklist.json")
+	users := map[string]map[string]any{}
+	if raw, err := os.ReadFile(blPath); err == nil {
+		var doc struct {
+			Users map[string]map[string]any `json:"users"`
+		}
+		if json.Unmarshal(raw, &doc) == nil && doc.Users != nil {
+			users = doc.Users
+		}
+	}
+	return users
+}
+
+func (s *Server) blacklistSummaryPayload(users map[string]map[string]any) map[string]any {
+	list := make([]map[string]any, 0, len(users))
+	keywords := []string{}
+	for qq, ent := range users {
+		cp := map[string]any{}
+		for k, v := range ent {
+			cp[k] = v
+		}
+		if _, ok := cp["qq"]; !ok {
+			cp["qq"] = qq
+		}
+		list = append(list, cp)
+		keywords = append(keywords, qq)
+		for _, n := range toStringSlice(ent["names"]) {
+			keywords = append(keywords, n)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return fmt.Sprint(list[i]["added_at"]) > fmt.Sprint(list[j]["added_at"])
+	})
+	return map[string]any{
+		"ok":       true,
+		"count":    len(list),
+		"users":    list,
+		"keywords": keywords,
+		"path":     filepath.Join(s.deps.ConfigDir, "user_blacklist.json"),
+	}
+}
+
+func (s *Server) handleBlacklist(w http.ResponseWriter, r *http.Request) {
+	blPath := filepath.Join(s.deps.ConfigDir, "user_blacklist.json")
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, s.blacklistSummaryPayload(s.loadBlacklistMap()))
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+		QQ     string `json:"qq"`
+		Name   string `json:"name"`
+		Names  any    `json:"names"`
+		Reason string `json:"reason"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	users := s.loadBlacklistMap()
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "add"
+	}
+	switch action {
+	case "refresh":
+		res := s.blacklistSummaryPayload(users)
+		res["message"] = "黑名单昵称已是最新"
+		writeJSON(w, http.StatusOK, res)
+		return
+	case "purge":
+		qq := strings.TrimSpace(req.QQ)
+		ent, ok := users[qq]
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "该 QQ 不在黑名单里，先拉黑再清理"})
+			return
+		}
+		kws := append([]string{qq}, toStringSlice(ent["names"])...)
+		var deleted int64
+		if s.deps.Memory != nil {
+			deleted, _ = s.deps.Memory.DeleteDiariesMatching(kws)
+			_ = s.deps.Memory.DeleteProfile("", qq)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted, "message": fmt.Sprintf("已清理 %d 条相关日记与档案", deleted)})
+		return
+	case "remove":
+		qq := strings.TrimSpace(req.QQ)
+		delete(users, qq)
+		if err := atomicWriteJSON(blPath, map[string]any{"users": users}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if s.deps.OnBlacklistReload != nil {
+			s.deps.OnBlacklistReload()
+		}
+		res := s.blacklistSummaryPayload(users)
+		res["message"] = "已解除拉黑 " + qq
+		writeJSON(w, http.StatusOK, res)
+		return
+	default:
+		qq := strings.TrimSpace(req.QQ)
+		if _, err := strconv.ParseInt(qq, 10, 64); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请输入合法的 QQ 号"})
+			return
+		}
+		names := toStringSlice(req.Names)
+		if strings.TrimSpace(req.Name) != "" {
+			names = append(names, strings.TrimSpace(req.Name))
+		}
+		nowStr := time.Now().Format("2006-01-02T15:04:05")
+		users[qq] = map[string]any{
+			"qq": qq, "names": nonNilSlice(names), "reason": strings.TrimSpace(req.Reason),
+			"added_at": nowStr, "added_by": "webui", "updated_at": nowStr,
+		}
+		if err := atomicWriteJSON(blPath, map[string]any{"users": users}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if s.deps.OnBlacklistReload != nil {
+			s.deps.OnBlacklistReload()
+		}
+		res := s.blacklistSummaryPayload(users)
+		res["message"] = "已拉黑 " + qq
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+func (s *Server) loadPromptOverrides() map[string]string {
+	pPath := filepath.Join(s.deps.ConfigDir, "prompt_overrides.json")
+	ov := map[string]string{}
+	if raw, err := os.ReadFile(pPath); err == nil {
+		_ = json.Unmarshal(raw, &ov)
+	}
+	return ov
+}
+
+var promptSegmentMeta = []struct {
+	Key   string
+	Label string
+	Desc  string
+}{
+	{"base", "基础设定", "所有模式共用：身份、性格、认人规则、事实纪律。改这里影响全部场景。"},
+	{"yuki_group", "群聊人格", "QQ 群聊时的完整提示词（含基础设定）。"},
+	{"yuki_private", "私聊人格", "和普通用户私聊时的完整提示词。"},
+	{"yuki_master_private", "主人私聊", "主人单独找你时的完整提示词。"},
+	{"ice_break", "主动破冰", "长时间没人说话时主动开口的规则。"},
+	{"summary", "日记总结", "写日记/总结时用的提示词。"},
+}
+
+func (s *Server) handlePrompts(w http.ResponseWriter, r *http.Request) {
+	pPath := filepath.Join(s.deps.ConfigDir, "prompt_overrides.json")
+	if r.Method == http.MethodGet {
+		ov := s.loadPromptOverrides()
+		segs := make([]map[string]any, 0, len(promptSegmentMeta))
+		for _, m := range promptSegmentMeta {
+			cur := ov[m.Key]
+			def := "（使用 AstrumYouye 内置默认模板，填写并保存即可覆盖热生效）"
+			if cur == "" {
+				cur = def
+			}
+			segs = append(segs, map[string]any{
+				"key":            m.Key,
+				"label":          m.Label,
+				"desc":           m.Desc,
+				"overridden":     strings.TrimSpace(ov[m.Key]) != "",
+				"text":           cur,
+				"default":        def,
+				"default_length": len([]rune(def)),
+				"current_length": len([]rune(cur)),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "segments": segs, "overrides": ov})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+		Key    string `json:"key"`
+		Text   string `json:"text"`
+		Value  string `json:"value"`
+	}
+	if err := readJSONBody(r, &req); err != nil || strings.TrimSpace(req.Key) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid payload"})
+		return
+	}
+	text := req.Text
+	if text == "" && req.Value != "" {
+		text = req.Value
+	}
+	ov := s.loadPromptOverrides()
+	if strings.ToLower(req.Action) == "reset" || strings.TrimSpace(text) == "" {
+		delete(ov, req.Key)
+	} else {
+		ov[req.Key] = text
+	}
+	if err := atomicWriteJSON(pPath, ov); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if s.deps.OnPromptsReload != nil {
+		s.deps.OnPromptsReload()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"overridden": strings.TrimSpace(ov[req.Key]) != "",
+		"synced":     true,
+		"overrides":  ov,
+	})
+}
+
+var allowedMediaRoots = []string{
+	"data/stickers",
+	"data/sticker_packs",
+	"data/user_personas",
+	"assets",
+	"output",
+}
+
+func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" || s.deps.ProjectRoot == "" {
+		http.NotFound(w, r)
+		return
+	}
+	norm := normalizeMediaRelPath(rawPath)
+	allowed := false
+	for _, root := range allowedMediaRoots {
+		if strings.HasPrefix(norm, root+"/") {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		http.Error(w, "forbidden path", http.StatusForbidden)
+		return
+	}
+	absRoot, err := filepath.Abs(s.deps.ProjectRoot)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	full := filepath.Clean(filepath.Join(absRoot, filepath.FromSlash(norm)))
+	if !strings.HasPrefix(full, absRoot+string(filepath.Separator)) {
+		http.Error(w, "path traversal blocked", http.StatusForbidden)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(full))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+		http.ServeFile(w, r, full)
+	default:
+		http.Error(w, "unsupported media type", http.StatusForbidden)
+	}
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
+	raw, err := os.ReadFile(s.deps.ConfigPath)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var parsed map[string]any
+	_ = yaml.Unmarshal(raw, &parsed)
+	masked := maskAny(parsed, "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"source": "configs/config.yaml",
+		"config": masked,
+	})
+}
+
+func (s *Server) handleConfigRaw(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var req struct {
+			Content string `json:"content"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		bak, err := saveConfigYAMLWithBackup(s.deps.ProjectRoot, s.deps.ConfigPath, req.Content)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		s.configDirty = true
+		log.Printf("[WebUI] 配置已保存（备份 backups/%s），重启后生效", bak)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存，重启后生效（备份 backups/" + bak + "）"})
+		return
+	}
+	raw, err := os.ReadFile(s.deps.ConfigPath)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	redacted := RedactYAML(string(raw))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"source":  "configs/config.yaml",
+		"content": redacted,
+		"yaml":    redacted,
+		"dirty":   s.configDirty,
+	})
+}
+
+func (s *Server) handleConfigSchema(w http.ResponseWriter, _ *http.Request) {
+	raw, err := os.ReadFile(s.deps.ConfigPath)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	sections := buildConfigSections()
+	values := map[string]any{}
+	for _, sec := range sections {
+		for _, f := range sec.Fields {
+			values[f.Path] = getNestedMap(parsed, f.Path, f.Default)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"source":   "configs/config.yaml",
+		"dirty":    s.configDirty,
+		"sections": sections,
+		"values":   values,
+	})
+}
+
+func (s *Server) handleConfigStructured(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Values map[string]any `json:"values"`
+	}
+	if err := readJSONBody(r, &req); err != nil || len(req.Values) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少有效 values 对象"})
+		return
+	}
+	raw, err := os.ReadFile(s.deps.ConfigPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var merged map[string]any
+	if err := yaml.Unmarshal(raw, &merged); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	fieldMap := map[string]ConfigFieldSchema{}
+	for _, sec := range buildConfigSections() {
+		for _, f := range sec.Fields {
+			fieldMap[f.Path] = f
+		}
+	}
+	for p, rv := range req.Values {
+		f, ok := fieldMap[p]
+		if !ok {
+			continue
+		}
+		coerced, err := coerceSchemaValue(f, rv)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		setNestedMap(merged, p, coerced)
+	}
+	outBytes, err := yaml.Marshal(merged)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	bak, err := saveConfigYAMLWithBackup(s.deps.ProjectRoot, s.deps.ConfigPath, string(outBytes))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.configDirty = true
+	log.Printf("[WebUI] 结构化配置已保存（备份 backups/%s），重启后生效", bak)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存，重启后生效（备份 backups/" + bak + "）"})
+}
+
+func (s *Server) handleTheme(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"theme":   s.auth.Theme(),
+			"presets": themePresets,
+		})
+		return
+	}
+	if !s.auth.IsAuthenticated(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "read body failed"})
+		return
+	}
+	var wrapped struct {
+		Theme *ThemeConfig `json:"theme"`
+	}
+	var t ThemeConfig
+	if json.Unmarshal(raw, &wrapped) == nil && wrapped.Theme != nil {
+		t = *wrapped.Theme
+	} else if err := json.Unmarshal(raw, &t); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	if err := s.auth.SaveTheme(t); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "theme": s.auth.Theme(), "presets": themePresets})
+}
+
+func (s *Server) handleAccount(w http.ResponseWriter, _ *http.Request) {
+	info := s.auth.AccountInfo()
+	bind := "0.0.0.0"
+	port := 8778
+	if s.deps.ListenAddr != "" {
+		if h, p, err := net.SplitHostPort(s.deps.ListenAddr); err == nil {
+			if h != "" {
+				bind = h
+			}
+			if pn, err := strconv.Atoi(p); err == nil {
+				port = pn
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"username":         info["username"],
+		"sessions":         info["sessions"],
+		"session_ttl":      info["session_ttl"],
+		"min_password_len": info["min_password_len"],
+		"bind":             bind,
+		"port":             port,
+		"config_path":      "configs/webui.json",
+		"account":          info,
+	})
+}
+
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	ok, msg := s.auth.ChangePassword(req.OldPassword, req.NewPassword)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+}
+
+func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if s.deps.OnRestart == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "当前启动方式不支持自动重启，请在终端执行 ./start.sh"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "正在原地重启 AstrumYouye…"})
+	go func() {
+		time.Sleep(350 * time.Millisecond)
+		s.deps.OnRestart()
+	}()
+}
+
+func (s *Server) handleAudio(w http.ResponseWriter, _ *http.Request) {
+	s.audioMu.Lock()
+	cp := append([]map[string]any(nil), s.audioFrames...)
+	s.audioMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "frames": cp, "live": len(cp) > 0})
+}
+
+func (s *Server) handleAudioIngest(w http.ResponseWriter, r *http.Request) {
+	var frame map[string]any
+	_ = readJSONBody(r, &frame)
+	if len(frame) > 0 {
+		s.audioMu.Lock()
+		if len(s.audioFrames) >= 60 {
+			s.audioFrames = s.audioFrames[1:]
+		}
+		s.audioFrames = append(s.audioFrames, frame)
+		s.audioMu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func nonNilSlice(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+func toStringSlice(v any) []string {
+	switch tv := v.(type) {
+	case nil:
+		return []string{}
+	case string:
+		raw := strings.ReplaceAll(tv, "，", ",")
+		parts := strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' })
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if s := strings.TrimSpace(p); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(tv))
+		for _, it := range tv {
+			if s := strings.TrimSpace(fmt.Sprint(it)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		return tv
+	default:
+		return []string{}
+	}
+}

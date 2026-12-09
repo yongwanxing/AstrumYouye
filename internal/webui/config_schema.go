@@ -1,0 +1,311 @@
+package webui
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type ConfigFieldSchema struct {
+	Path    string  `json:"path"`
+	Label   string  `json:"label"`
+	Hint    string  `json:"hint,omitempty"`
+	Type    string  `json:"type"` // "str" | "int" | "float" | "bool" | "list_int" | "list_str" | "json"
+	Default any     `json:"default"`
+	Secret  bool    `json:"secret,omitempty"`
+	Unit    string  `json:"unit,omitempty"`
+	Min     *float64 `json:"min,omitempty"`
+	Max     *float64 `json:"max,omitempty"`
+	Step    *float64 `json:"step,omitempty"`
+}
+
+type ConfigSectionSchema struct {
+	ID       string              `json:"id"`
+	Title    string              `json:"title"`
+	Subtitle string              `json:"subtitle"`
+	Icon     string              `json:"icon"`
+	Fields   []ConfigFieldSchema `json:"fields"`
+}
+
+var secretFieldRe = regexp.MustCompile(`(?i)key|token|secret|password|passwd`)
+
+func fptr(v float64) *float64 { return &v }
+
+func buildConfigSections() []ConfigSectionSchema {
+	return []ConfigSectionSchema{
+		{
+			ID: "identity", Title: "基础身份与安全", Subtitle: "设置机器人昵称、主人称呼与消息长度护栏。", Icon: "✦",
+			Fields: []ConfigFieldSchema{
+				{Path: "robot_name", Label: "机器人昵称", Hint: "对外展示和提示词里的名字", Type: "str", Default: "幽夜"},
+				{Path: "master_name", Label: "主人称呼", Hint: "人设中记录的机主名片", Type: "str", Default: "主人"},
+				{Path: "max_message_length", Label: "单条消息长度上限", Type: "int", Default: 150, Unit: "字"},
+				{Path: "received_message_max_chars", Label: "入站消息截断上限", Type: "int", Default: 8000, Unit: "字"},
+			},
+		},
+		{
+			ID: "api", Title: "API 接口与密钥", Subtitle: "配置主备对话模型、视觉理解与绘图接口地址及 API Key。", Icon: "🔑",
+			Fields: []ConfigFieldSchema{
+				{Path: "api.llm_base_url", Label: "主模型接口地址", Type: "str", Default: "http://127.0.0.1:8317/v1"},
+				{Path: "api.llm_api_key", Label: "主模型 API Key", Type: "str", Default: "", Secret: true},
+				{Path: "api.backup_base_url", Label: "备用模型接口地址", Type: "str", Default: "https://api.deepseek.com/v1"},
+				{Path: "api.backup_api_key", Label: "备用模型 API Key", Type: "str", Default: "", Secret: true},
+				{Path: "api.image_process_url", Label: "视觉兜底接口地址", Type: "str", Default: "https://api.deepseek.com/v1"},
+				{Path: "api.image_process_api_key", Label: "视觉兜底 API Key", Type: "str", Default: "", Secret: true},
+				{Path: "api.image_gen_url", Label: "画图接口地址", Type: "str", Default: "http://127.0.0.1:8317/v1"},
+				{Path: "api.image_gen_api_key", Label: "画图 API Key", Type: "str", Default: "", Secret: true},
+			},
+		},
+		{
+			ID: "model", Title: "模型与多模态", Subtitle: "主备对话模型、原生高清看图/音视频、配额上限与思考控制。", Icon: "🧠",
+			Fields: []ConfigFieldSchema{
+				{Path: "model.llm", Label: "主对话模型", Type: "str", Default: "gemini-4-hydrogen-xhigh"},
+				{Path: "model.backup", Label: "备用对话模型", Type: "str", Default: "deepseek-flash"},
+				{Path: "model.vision", Label: "视觉兜底模型", Type: "str", Default: "deepseek-flash"},
+				{Path: "model.image_gen", Label: "画图模型", Type: "str", Default: "gpt-image-2.6-sunburst"},
+				{Path: "model.llm_native_vision_enabled", Label: "主模型原生识图", Type: "bool", Default: true},
+				{Path: "model.backup_native_vision_enabled", Label: "备模型原生识图", Type: "bool", Default: true},
+				{Path: "model.llm_native_media_enabled", Label: "主模型原生听音/看视频", Type: "bool", Default: true},
+				{Path: "model.backup_native_media_enabled", Label: "备模型原生音视频", Type: "bool", Default: false},
+				{Path: "model.native_media_max_mb", Label: "原生音视频体积上限", Type: "int", Default: 18, Unit: "MB"},
+				{Path: "model.native_vision_max_images", Label: "单次最多原生图数", Type: "int", Default: 12, Unit: "张"},
+				{Path: "model.main_chat_max_tokens", Label: "主对话最大输出 Token", Type: "int", Default: 2048},
+				{Path: "model.disable_thinking", Label: "关闭思考模式", Type: "bool", Default: true},
+			},
+		},
+		{
+			ID: "connection", Title: "QQ 连接配置", Subtitle: "NapCat OneBot WebSocket 连接地址、鉴权 Token 与机器人 QQ 号。", Icon: "🔌",
+			Fields: []ConfigFieldSchema{
+				{Path: "connection.napcat_ws_url", Label: "NapCat WebSocket 地址", Type: "str", Default: "ws://127.0.0.1:3100"},
+				{Path: "connection.napcat_ws_token", Label: "NapCat WS Token", Type: "str", Default: "", Secret: true},
+				{Path: "connection.qq", Label: "机器人 QQ 号", Type: "int", Default: 0},
+			},
+		},
+		{
+			ID: "target", Title: "目标群聊与名单", Subtitle: "私聊主人 QQ、生效群号、白名单 Bot 及各群活跃成员表。", Icon: "👥",
+			Fields: []ConfigFieldSchema{
+				{Path: "target.qq", Label: "主人真实 QQ 号", Hint: "协议级唯一认人凭证", Type: "int", Default: 0},
+				{Path: "target.groups", Label: "生效群号列表", Type: "list_int", Default: []int64{}},
+				{Path: "target.whitelist", Label: "白名单 Bot QQ", Type: "list_int", Default: []int64{}},
+				{Path: "target.common_active_members", Label: "常见活跃群友", Type: "list_str", Default: []string{}},
+			},
+		},
+		{
+			ID: "timing", Title: "防抖与气泡节奏", Subtitle: "群消息合并防抖窗口、LLM 语义断句分气泡、工具调用上限与网络超时。", Icon: "⏱",
+			Fields: []ConfigFieldSchema{
+				{Path: "timing.debounce_time", Label: "普通群聊防抖窗口", Type: "float", Default: 32.0, Unit: "秒", Step: fptr(0.5)},
+				{Path: "timing.force_reply_debounce_seconds", Label: "强呼短防抖窗口", Type: "float", Default: 1.8, Unit: "秒", Step: fptr(0.1)},
+				{Path: "timing.sentence_split_enabled", Label: "首句边生成边发送", Type: "bool", Default: true},
+				{Path: "timing.tool_call_max_rounds", Label: "工具最大连调轮数", Type: "int", Default: 6, Unit: "轮"},
+			},
+		},
+		{
+			ID: "reply_style", Title: "队形复读与互动风格", Subtitle: "多气泡表情包上限以及群聊排队形复读的触发条件与冷却。", Icon: "💬",
+			Fields: []ConfigFieldSchema{
+				{Path: "reply_style.multi_bubble_enabled", Label: "启用多气泡分条回复", Type: "bool", Default: true},
+				{Path: "reply_style.max_bubbles_per_reply", Label: "单次回复最多气泡数", Type: "int", Default: 3},
+				{Path: "reply_style.max_memes_per_reply", Label: "单次回复最多表情包", Type: "int", Default: 1},
+				{Path: "reply_style.echo_enabled", Label: "启用群聊排队形复读", Type: "bool", Default: true},
+			},
+		},
+		{
+			ID: "rag", Title: "记忆与日记 (RAG)", Subtitle: "配置向量日记召回条数、短期对话保留及自动总结写日记阈值。", Icon: "📖",
+			Fields: []ConfigFieldSchema{
+				{Path: "rag.enabled", Label: "启用记忆召回", Type: "bool", Default: true},
+				{Path: "rag.retrieval_top_k", Label: "召回日记上限", Type: "int", Default: 20},
+				{Path: "rag.keep_last_dialogue", Label: "保留短期对话轮数", Type: "int", Default: 24},
+				{Path: "diary.min_turns", Label: "自动写日记最少轮数", Type: "int", Default: 24},
+				{Path: "diary.idle_seconds", Label: "安静多久触发写日记", Type: "int", Default: 600, Unit: "秒"},
+			},
+		},
+		{
+			ID: "energy", Title: "精力与注意力", Subtitle: "调整“生物感”精力消耗/恢复速率、回复活跃门槛与关键词敏感度。", Icon: "⚡",
+			Fields: []ConfigFieldSchema{
+				{Path: "energy.initial", Label: "初始精力", Type: "float", Default: 100.0},
+				{Path: "energy.max", Label: "精力上限", Type: "float", Default: 100.0},
+				{Path: "energy.cost_per_reply", Label: "单次回复消耗精力", Type: "float", Default: 9.0},
+				{Path: "energy.recovery_per_min", Label: "每分钟恢复精力", Type: "float", Default: 0.7, Step: fptr(0.1)},
+				{Path: "energy.min_active", Label: "最低活跃精力门槛", Type: "float", Default: 35.0},
+				{Path: "attention.sensitivity", Label: "群活跃度敏感系数", Type: "float", Default: 0.12, Step: fptr(0.01)},
+				{Path: "attention.decay_level", Label: "10分钟半衰系数", Type: "float", Default: 0.65, Step: fptr(0.05)},
+				{Path: "attention.sigmoid_centre", Label: "Sigmoid 中心点", Type: "float", Default: 50.0},
+				{Path: "attention.sigmoid_alpha", Label: "Sigmoid 陡峭度", Type: "float", Default: 0.08, Step: fptr(0.01)},
+			},
+		},
+		{
+			ID: "search", Title: "外部搜索与状态感知", Subtitle: "配置高德地图、Tavily 联网搜索密钥，以及主人桌面状态按需拉取。", Icon: "🌐",
+			Fields: []ConfigFieldSchema{
+				{Path: "search.amap_api_key", Label: "高德地图 Key", Type: "str", Default: "", Secret: true},
+				{Path: "search.tavily_api_key", Label: "Tavily 搜索 Key", Type: "str", Default: "", Secret: true},
+				{Path: "search.deepseek_api_key", Label: "DeepSeek Search Key", Type: "str", Default: "", Secret: true},
+			},
+		},
+	}
+}
+
+func maskAny(v any, key string) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[k] = maskAny(val, k)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = maskAny(item, key)
+		}
+		return out
+	case string:
+		if secretFieldRe.MatchString(key) && strings.TrimSpace(tv) != "" {
+			return "***"
+		}
+		return RedactSecrets(tv)
+	default:
+		return v
+	}
+}
+
+func getNestedMap(root map[string]any, path string, def any) any {
+	parts := strings.Split(path, ".")
+	var cur any = root
+	for _, p := range parts {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return def
+		}
+		next, exists := m[p]
+		if !exists || next == nil {
+			return def
+		}
+		cur = next
+	}
+	return cur
+}
+
+func setNestedMap(root map[string]any, path string, val any) {
+	parts := strings.Split(path, ".")
+	cur := root
+	for i := 0; i < len(parts)-1; i++ {
+		p := parts[i]
+		next, ok := cur[p].(map[string]any)
+		if !ok {
+			next = map[string]any{}
+			cur[p] = next
+		}
+		cur = next
+	}
+	cur[parts[len(parts)-1]] = val
+}
+
+func coerceSchemaValue(f ConfigFieldSchema, raw any) (any, error) {
+	switch f.Type {
+	case "bool":
+		switch v := raw.(type) {
+		case bool:
+			return v, nil
+		case string:
+			return strings.ToLower(strings.TrimSpace(v)) == "true" || v == "1", nil
+		default:
+			return false, nil
+		}
+	case "int":
+		switch v := raw.(type) {
+		case float64:
+			return int64(v), nil
+		case int64:
+			return v, nil
+		case json.Number:
+			return v.Int64()
+		default:
+			s := strings.TrimSpace(fmt.Sprint(raw))
+			if s == "" {
+				return int64(0), nil
+			}
+			return strconv.ParseInt(s, 10, 64)
+		}
+	case "float":
+		switch v := raw.(type) {
+		case float64:
+			return v, nil
+		default:
+			s := strings.TrimSpace(fmt.Sprint(raw))
+			if s == "" {
+				return 0.0, nil
+			}
+			return strconv.ParseFloat(s, 64)
+		}
+	case "list_int":
+		arr, ok := raw.([]any)
+		if !ok {
+			return []int64{}, nil
+		}
+		out := make([]int64, 0, len(arr))
+		for _, it := range arr {
+			s := strings.TrimSpace(fmt.Sprint(it))
+			if s == "" {
+				continue
+			}
+			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("「%s」包含非整数项：%s", f.Label, s)
+			}
+			out = append(out, n)
+		}
+		return out, nil
+	case "list_str":
+		arr, ok := raw.([]any)
+		if !ok {
+			return []string{}, nil
+		}
+		out := make([]string, 0, len(arr))
+		for _, it := range arr {
+			s := strings.TrimSpace(fmt.Sprint(it))
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out, nil
+	default:
+		return strings.TrimSpace(fmt.Sprint(raw)), nil
+	}
+}
+
+func saveConfigYAMLWithBackup(projectRoot, cfgPath, content string) (string, error) {
+	if strings.TrimSpace(content) == "" {
+		return "", fmt.Errorf("配置内容为空")
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(content), &parsed); err != nil {
+		return "", fmt.Errorf("YAML 语法错误: %w", err)
+	}
+	if len(parsed) == 0 {
+		return "", fmt.Errorf("配置顶层必须是键值对象")
+	}
+	for _, req := range []string{"robot_name", "api", "model", "connection", "target"} {
+		if _, ok := parsed[req]; !ok {
+			return "", fmt.Errorf("缺少必要配置项：%s", req)
+		}
+	}
+	backupDir := filepath.Join(projectRoot, "backups")
+	_ = os.MkdirAll(backupDir, 0o755)
+	backupName := fmt.Sprintf("config_%s.yaml", time.Now().Format("20060102_150405"))
+	if old, err := os.ReadFile(cfgPath); err == nil {
+		_ = os.WriteFile(filepath.Join(backupDir, backupName), old, 0o600)
+	}
+	tmp := cfgPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		return "", err
+	}
+	return backupName, nil
+}

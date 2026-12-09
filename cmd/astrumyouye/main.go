@@ -1,0 +1,1074 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"AstrumYouye/internal/config"
+	chatctx "AstrumYouye/internal/context"
+	"AstrumYouye/internal/embed"
+	"AstrumYouye/internal/gateway"
+	"AstrumYouye/internal/llm"
+	"AstrumYouye/internal/logger"
+	"AstrumYouye/internal/maid"
+	"AstrumYouye/internal/media"
+	"AstrumYouye/internal/memory"
+	"AstrumYouye/internal/pipeline"
+	"AstrumYouye/internal/prompts"
+	"AstrumYouye/internal/scheduler"
+	"AstrumYouye/internal/sender"
+	"AstrumYouye/internal/sticker"
+	"AstrumYouye/internal/tools"
+	"AstrumYouye/internal/webui"
+)
+
+func resolveDefaultPath(localPath, parentPath string) string {
+	if _, err := os.Stat(localPath); err == nil {
+		return localPath
+	}
+	if _, err := os.Stat(parentPath); err == nil {
+		return parentPath
+	}
+	return localPath
+}
+
+func main() {
+	cfgPath := flag.String("config", resolveDefaultPath("configs/config.yaml", "../configs/config.yaml"), "path to config.yaml")
+	dbPath := flag.String("db-path", resolveDefaultPath("data/youye.db", "../data/youye.db"), "SQLite memory database path")
+	embedBin := flag.String("embed-bin", resolveDefaultPath("models/youye_embed_int8.bin", "../models/youye_embed_int8.bin"), "optional local INT8 BERT embedding weights")
+	testGroup := flag.Int64("test-group", 0, "optional single group_id grayscale filter (safe testing)")
+	webuiAddr := flag.String("webui-addr", ":8778", "WebUI listen address (default :8778; 'off' to disable)")
+	noNapCat := flag.Bool("no-napcat", false, "run WebUI and sandbox only without connecting to NapCat")
+	dryRun := flag.Bool("dry-run", false, "validate config and exit without connecting")
+	flag.Parse()
+
+	logBroadcaster := webui.NewLogBroadcaster(1000)
+	log.SetOutput(io.MultiWriter(os.Stderr, logBroadcaster))
+
+	absCfgPath, _ := filepath.Abs(*cfgPath)
+	configDir := filepath.Dir(absCfgPath)
+	projectRoot := filepath.Dir(configDir)
+	dataDir := filepath.Join(projectRoot, "data")
+	tasksDir := filepath.Join(projectRoot, "tasks", "dsh")
+	historyFile := filepath.Join(dataDir, "chat_history.json")
+
+	var logMgr *logger.Manager
+	if !*dryRun {
+		if lm, lerr := logger.Setup(projectRoot, func(line string) {
+			_, _ = logBroadcaster.Write([]byte(line + "\n"))
+		}); lerr == nil {
+			logMgr = lm
+			logMgr.InstallStdLog()
+			defer logMgr.Close()
+		}
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatalf("[AstrumYouye] 加载配置失败: %v", err)
+	}
+	if *testGroup > 0 {
+		cfg.Target.Groups = []int64{*testGroup}
+		log.Printf("[AstrumYouye] 灰度测试模式已开启：仅监听群 %d", *testGroup)
+	}
+
+	// 初始化纯本地低内存 Embedding（有 INT8 权重则惰性加载+120s 空闲自动卸载，无则零内存中文 N-gram 兜底）
+	absEmbedBin, _ := filepath.Abs(*embedBin)
+	var embedder embed.Embedder
+	if _, err := os.Stat(absEmbedBin); err == nil {
+		if b, err := embed.NewBERTInt8Embedder(absEmbedBin, "", 120*time.Second); err == nil {
+			embedder = b
+		} else {
+			log.Printf("[Embed] 加载本地 INT8 权重失败，降级为零内存 N-gram: %v", err)
+		}
+	}
+	if embedder == nil {
+		embedder = embed.NewHashedNgramEmbedder(256)
+	}
+
+	primary, backup := cfg.PrimaryAndBackupRoutes()
+	log.Printf(
+		"[AstrumYouye] 启动配置就绪 | Bot=%s | 主线=%s (vision=%v audio=%v video=%v) | 备线=%s (vision=%v audio=%v video=%v) | Embed=%s | 防抖=%.1fs/%.1fs | WebUI=%s",
+		cfg.RobotName,
+		primary.Model, primary.Capabilities.NativeVision, primary.Capabilities.NativeAudio, primary.Capabilities.NativeVideo,
+		backup.Model, backup.Capabilities.NativeVision, backup.Capabilities.NativeAudio, backup.Capabilities.NativeVideo,
+		embedder.Name(),
+		cfg.Timing.ForceReplyDebounceSeconds, cfg.Timing.DebounceTime,
+		*webuiAddr,
+	)
+	if *dryRun {
+		fmt.Println("AstrumYouye config OK")
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	absDBPath, _ := filepath.Abs(*dbPath)
+	memStore, err := memory.Open(absDBPath, embedder, cfg.RobotName, cfg.MasterName)
+	if err != nil {
+		log.Fatalf("[AstrumYouye] 打开 SQLite 记忆库失败: %v", err)
+	}
+	defer memStore.Close()
+	ms := memStore.Stats()
+	log.Printf("[Memory] SQLite 已就绪 (%s) | 日记=%d 表情=%d 画像=%d 黑话=%d 历史消息=%d",
+		absDBPath, ms.Diaries, ms.Stickers, ms.Profiles, ms.Jargon, ms.Messages)
+
+	promptMgr := prompts.NewManager(cfg, configDir, dataDir)
+	stickerMgr := sticker.NewManager(memStore, projectRoot)
+	imageStore := tools.NewImageIndexStore(projectRoot)
+	visionAnalyzer := media.NewVisionFallbackAnalyzer(cfg)
+	mediaRouter := media.NewRouter(cfg.Model.NativeVisionMaxImages, cfg.Model.NativeVisionHistoryTurns, visionAnalyzer)
+	llmClient := llm.NewClient(cfg)
+	assembler := chatctx.NewAssembler(chatctx.DefaultHistoryTokenBudget, chatctx.DefaultHistoryLowWatermark)
+	decision := pipeline.NewDecisionEngine(cfg)
+	replyWatch := pipeline.NewReplyWatch()
+	echoDet := pipeline.NewGroupEchoDetector(
+		cfg.ReplyStyle.EchoMinHumans,
+		time.Duration(cfg.ReplyStyle.EchoWindowSec)*time.Second,
+		time.Duration(cfg.ReplyStyle.EchoGroupCD)*time.Second,
+		time.Duration(cfg.ReplyStyle.EchoPhraseCD)*time.Second,
+	)
+
+	var blMu sync.RWMutex
+	userBlacklist := config.LoadUserBlacklist(configDir)
+	isBlacklisted := func(uid int64) bool {
+		blMu.RLock()
+		defer blMu.RUnlock()
+		return userBlacklist[uid]
+	}
+	reloadBlacklist := func() {
+		next := config.LoadUserBlacklist(configDir)
+		blMu.Lock()
+		userBlacklist = next
+		blMu.Unlock()
+		log.Printf("[Blacklist] 已热重载黑名单 (%d 人)", len(next))
+	}
+	maidClient := maid.NewHarnessClient(tasksDir)
+	snapshots := webui.NewSnapshotStore(60)
+
+	reg := tools.NewRegistry()
+	registerCoreTools(reg, cfg, llmClient, maidClient, memStore, *noNapCat)
+	tools.RegisterWebTools(reg, cfg)
+
+	// 定时半衰群活跃度（每 10 分钟执行一次，1:1 复刻 Python brain.py decay_heartbeat）
+	go func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				decision.DecayAllActivities()
+			}
+		}
+	}()
+
+	// 严格对齐 Python utils/diary_scope.py 的会话隔离矩阵：
+	// - 群聊：仅允许读本群 group:<chatID>，绝不串隔壁群或主人私密档案；
+	// - 主人私聊 / 控制台主人沙盒：仅允许读 private:<MasterQQ> + shared + default（绝不串隔壁群日记，除非 config.yaml 显式开启 diary.shared_scope）；
+	// - 普通私聊：仅允许读 private:<chatID>。
+	resolveDiaryScopes := func(chatID, mode string) (scopes []string, allowAll bool) {
+		switch mode {
+		case "master_private":
+			if cfg.Diary.SharedScope {
+				return nil, true
+			}
+			masterScope := "private:" + strconv.FormatInt(cfg.Target.QQ, 10)
+			scopes = []string{masterScope, "shared", "default"}
+			if !strings.HasPrefix(chatID, "webui_sandbox") && chatID != "" && "private:"+chatID != masterScope {
+				scopes = append(scopes, "private:"+chatID)
+			}
+			return scopes, false
+		case "private":
+			return []string{"private:" + chatID}, false
+		default:
+			return []string{"group:" + chatID}, false
+		}
+	}
+
+	buildDynamicContext := func(chatID, mode, queryText string, speakerIDs []string, _ bool, icePrompt, echoHint string) chatctx.DynamicContext {
+		scope := "group:" + chatID
+		if mode != "group" {
+			scope = "private:" + chatID
+		}
+		var diaryTexts []string
+		if cfg.RAG.Enabled && strings.TrimSpace(queryText) != "" {
+			allowedScopes, allowAll := resolveDiaryScopes(chatID, mode)
+			if hits, err := memStore.SearchDiaries(allowedScopes, queryText, 5, allowAll); err == nil {
+				for _, h := range hits {
+					line := h.Content
+					if h.SummaryTime != "" {
+						line = "[" + h.SummaryTime + "] " + line
+					}
+					diaryTexts = append(diaryTexts, line)
+				}
+			}
+		}
+		profilesTxt := memStore.FormatProfilesForSpeakers(chatID, speakerIDs, 5)
+		var jargonHint string
+		if mode == "group" && strings.TrimSpace(queryText) != "" {
+			jargonHint = memStore.MatchJargonHint(chatID, queryText, 3, 600)
+		}
+		nb := memStore.GetNotebook(scope)
+		if nb == "" {
+			nb = memStore.GetNotebook("global")
+		}
+		return chatctx.DynamicContext{
+			Notebook:       nb,
+			IceBreakPrompt: icePrompt,
+			Profiles:       profilesTxt,
+			Diaries:        diaryTexts,
+			JargonHint:     jargonHint,
+			EchoHint:       echoHint,
+		}
+	}
+
+	var gw *gateway.OneBotGateway
+	var outSender *sender.OutboundSender
+	var sched *scheduler.Engine
+	var queue *pipeline.DebounceQueue
+
+	queue = pipeline.NewDebounceQueue(
+		time.Duration(cfg.Timing.DebounceTime*float64(time.Second)),
+		time.Duration(cfg.Timing.ForceReplyDebounceSeconds*float64(time.Second)),
+		func(runCtx context.Context, chatID, mode string, batch []pipeline.IncomingMessage, forceReply, iceBreak bool) {
+			decision.BoostActivity(chatID, float64(len(batch)))
+			var rawTexts []string
+			var combinedLines []string
+			var speakerIDs []string
+			isMaster := false
+			for _, m := range batch {
+				rawTexts = append(rawTexts, m.RawText)
+				combinedLines = append(combinedLines, m.Content)
+				if m.UserID > 0 {
+					speakerIDs = append(speakerIDs, strconv.FormatInt(m.UserID, 10))
+				}
+				if m.IsMaster {
+					isMaster = true
+				}
+			}
+			plainBatch := strings.Join(rawTexts, " ")
+			otherBotMentioned := mode == "group" && !forceReply && !iceBreak && cfg.MentionsOtherBot(chatID, plainBatch)
+			ragInterest := 0.0
+			if mode == "group" && !forceReply && !iceBreak && cfg.RAG.Enabled && strings.TrimSpace(plainBatch) != "" {
+				if hits, err := memStore.SearchDiaries([]string{"group:" + chatID}, plainBatch, 1, false); err == nil && len(hits) > 0 {
+					ragInterest = hits[0].Score
+				}
+			}
+			res := decision.Decide(chatID, mode, batch, forceReply, iceBreak, otherBotMentioned, ragInterest)
+			if !res.ShouldReply {
+				log.Printf("[Decision] [%s] 跳过发言 | reason=%s 精力=%.1f 激素=%.1f 欲=%.1f%% 生物钟=%.2f 活跃=%.2f",
+					chatID, res.Reason, res.Energy, res.Hormone, res.DesirePct, res.BioWeight, res.Activity)
+				return
+			}
+			log.Printf("[Decision] [%s] 放行回复 | reason=%s 精力=%.1f 激素=%.1f 欲=%.1f%% 生物钟=%.2f 活跃=%.2f force=%v ice=%v",
+				chatID, res.Reason, res.Energy, res.Hormone, res.DesirePct, res.BioWeight, res.Activity, forceReply, iceBreak)
+
+			combinedText := strings.Join(combinedLines, " | ")
+			nowStr := time.Now().Format("2006年01月02日15:04")
+
+			var echoHint string
+			if mode == "group" && !iceBreak && cfg.ReplyStyle.EchoEnabled {
+				if phrase := echoDet.ObserveBatch(chatID, batch, time.Now()); phrase != "" {
+					echoHint = fmt.Sprintf("【群聊队形】群友正在复读「%s」，可自然跟一句短复读（复读时不带表情包）。", phrase)
+				}
+			}
+
+			histLimit := cfg.RAG.KeepLastDialogue * 2
+			if histLimit < 30 {
+				histLimit = 30
+			}
+			histSnap, _ := memStore.GetHistory(chatID, histLimit)
+
+			var icePrompt string
+			ragQuery := plainBatch
+			if iceBreak {
+				var own []string
+				var recentUsers []string
+				for _, h := range histSnap {
+					if h.Role == "assistant" {
+						own = append(own, h.Content)
+					} else if h.Role == "user" {
+						recentUsers = append(recentUsers, h.Content)
+					}
+				}
+				icePrompt = pipeline.BuildIceBreakInstructions(time.Now(), own)
+				// 破冰仅取最近 2 条真实用户短文本检索回忆，绝不拼接 assistant/tool 噪音
+				if len(recentUsers) > 2 {
+					recentUsers = recentUsers[len(recentUsers)-2:]
+				}
+				ragQuery = strings.Join(recentUsers, " ")
+			}
+
+			staticSys := promptMgr.BuildStaticSystem(chatID, mode)
+			dyn := buildDynamicContext(chatID, mode, ragQuery, speakerIDs, isMaster, icePrompt, echoHint)
+			log.Printf("[RAG] [%s] 召回日记=%d 画像=%v 黑话=%v 复读提示=%v",
+				chatID, len(dyn.Diaries), dyn.Profiles != "", dyn.JargonHint != "", echoHint != "")
+			msgs := assembler.BuildMessages(chatctx.AssembleInput{
+				ChatID:       chatID,
+				StaticSystem: staticSys,
+				History:      histSnap,
+				CurrentText:  combinedText,
+				CurrentTime:  nowStr,
+				IceBreak:     iceBreak,
+				Dynamic:      dyn,
+			})
+
+			// 全模态入站媒体解析：展开引用消息(reply) + 图片([img:XXX]) + 视频/语音(Gemini 原生 v1beta 或 DeepSeek 抽帧) + 文本文件
+			if !iceBreak && len(msgs) > 0 {
+				var curImages []media.ImageItem
+				var imgTags []string
+				var mediaNotes []string
+				gid, _ := strconv.ParseInt(chatID, 10, 64)
+				if mode != "group" {
+					gid = 0
+				}
+				for _, m := range batch {
+					bundle := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
+					if bundle.ExtraNote != "" {
+						mediaNotes = append(mediaNotes, bundle.ExtraNote)
+					}
+					for i := range bundle.Images {
+						if tag, _ := imageStore.Save(chatID, bundle.Images[i].Data, bundle.Images[i].Mime); tag != "" {
+							bundle.Images[i].Index = strings.TrimSuffix(strings.TrimPrefix(tag, "[img:"), "]")
+							imgTags = append(imgTags, tag)
+						}
+					}
+					curImages = append(curImages, bundle.Images...)
+					activeRoute := llmClient.ActiveRoute()
+					for _, med := range bundle.Media {
+						desc, channel, err := visionAnalyzer.AnalyzeMedia(runCtx, med, activeRoute)
+						if err != nil {
+							log.Printf("[Media] [%s] %s 解析失败 (model=%s): %v", chatID, med.Kind, activeRoute.Model, err)
+							mediaNotes = append(mediaNotes, fmt.Sprintf("[收到%s，解析失败：%v]", med.Kind, err))
+						} else if desc != "" {
+							label := "视频内容解析"
+							if med.Kind == "audio" {
+								label = "语音内容解析"
+							}
+							mediaNotes = append(mediaNotes, fmt.Sprintf("【%s（%s）】%s", label, channel, desc))
+							log.Printf("[Media] [%s] %s 解析成功 | 渠道=%s model=%s | %s", chatID, med.Kind, channel, activeRoute.Model, desc)
+						}
+					}
+				}
+				var appendLines []string
+				if len(mediaNotes) > 0 {
+					appendLines = append(appendLines, strings.Join(mediaNotes, "\n"))
+				}
+				if len(imgTags) > 0 {
+					appendLines = append(appendLines, "（本轮图片索引："+strings.Join(imgTags, " ")+"，画图或发说说可直接引用）")
+				}
+				if len(appendLines) > 0 {
+					if txt, ok := msgs[len(msgs)-1].Content.(string); ok {
+						msgs[len(msgs)-1].Content = txt + "\n" + strings.Join(appendLines, "\n")
+					}
+				}
+				if len(curImages) > 0 {
+					activeRoute := llmClient.ActiveRoute()
+					msgs = mediaRouter.ApplyCapabilities(runCtx, msgs, []media.TurnMedia{
+						{MessageIndex: len(msgs) - 1, Images: curImages},
+					}, activeRoute.Capabilities)
+					log.Printf("[Media] [%s] 已路由 %d 张入站图片 (model=%s native_vision=%v tags=%v)", chatID, len(curImages), activeRoute.Model, activeRoute.Capabilities.NativeVision, imgTags)
+				}
+			}
+
+			var streamer *llm.FirstSentenceStreamer
+			if cfg.Timing.SentenceSplitEnabled && echoHint == "" {
+				streamer = llm.NewFirstSentenceStreamer(func(sCtx context.Context, first string) error {
+					log.Printf("[StreamReply] [%s] 边生成边开口: %s", chatID, first)
+					return gw.SendText(sCtx, chatID, mode, first)
+				})
+			}
+
+			chatRes, _, err := tools.RunLoop(
+				runCtx, llmClient, reg,
+				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster},
+				msgs, cfg.Timing.ToolCallMaxRounds, streamer,
+				func(toolName, rawJSON string) {
+					summary := chatctx.SummarizeToolResultForHistory(rawJSON, toolName, chatctx.MaxPersistedToolChars)
+					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+						Role: "tool", Content: summary, Time: nowStr,
+					})
+				},
+			)
+			if streamer != nil {
+				streamer.Settle()
+			}
+			if err != nil {
+				log.Printf("[Pipeline] [%s] 生成失败: %v", chatID, err)
+				return
+			}
+
+			source := "qq"
+			if iceBreak {
+				source = "ice_break"
+			}
+			snapshots.Record(chatID, mode, source, cfg.ActiveProfile(), msgs, *chatRes)
+
+			cachePct := 0.0
+			if chatRes.Usage.PromptTokens > 0 && chatRes.Usage.CachedTokens() > 0 {
+				cachePct = float64(chatRes.Usage.CachedTokens()) * 100.0 / float64(chatRes.Usage.PromptTokens)
+			}
+			log.Printf(
+				"[LLM] [%s] %s 完成: 首字=%.2fs 总=%.2fs | prompt=%d cached=%d (%.1f%%) out=%d reason=%d",
+				chatID, chatRes.Model, chatRes.TTFT.Seconds(), chatRes.TotalDuration.Seconds(),
+				chatRes.Usage.PromptTokens, chatRes.Usage.CachedTokens(), cachePct,
+				chatRes.Usage.CompletionTokens, chatRes.Usage.ReasoningTokens(),
+			)
+
+			var streamedPrefix string
+			var streamedAt time.Time
+			if streamer != nil && streamer.HasCommitted() && streamer.SendErr() == nil {
+				streamedPrefix = streamer.Committed()
+				streamedAt = streamer.SentAt()
+			}
+
+			skipped, sendErr := outSender.SendReply(runCtx, sender.SendParams{
+				ChatID:         chatID,
+				Mode:           mode,
+				RawAnswer:      chatRes.Content,
+				ForceReply:     forceReply,
+				SuppressMeme:   echoHint != "",
+				StreamedPrefix: streamedPrefix,
+				StreamedSentAt: streamedAt,
+			})
+			if sendErr != nil {
+				log.Printf("[Pipeline] [%s] 发送失败: %v", chatID, sendErr)
+				return
+			}
+			if skipped {
+				return
+			}
+			if mode == "group" {
+				decision.ConsumeEnergy(chatID)
+			}
+
+			cleanReply := sender.CleanVisibleReply(chatRes.Content)
+			if !iceBreak && combinedText != "" {
+				_ = memStore.AppendHistory(chatID,
+					chatctx.HistoryEntry{Role: "user", Content: combinedText, Time: nowStr},
+					chatctx.HistoryEntry{Role: "assistant", Content: cleanReply, Time: nowStr},
+				)
+				if sched != nil {
+					sched.RecordTurn(chatID, mode)
+				}
+				// 回复订阅：问完话期待回应时静默订阅，超时无人理睬轻轻追问（最多 2 次）
+				eR, bR, aR := decision.RatiosForReplyWatch(chatID)
+				replyWatch.MaybeSubscribe(ctx, chatID, mode, cleanReply, eR, bR, aR, func(wChat, wMode string, _ int) {
+					if wMode == "group" && !memStore.IsGroupActive(wChat) {
+						return
+					}
+					nudge := &pipeline.IncomingMessage{
+						ChatID:  wChat,
+						Mode:    wMode,
+						RawText: "（等待了一会儿还没人回话）",
+						Content: "【系统提示】刚才发完消息等了一会儿还没人回话，可以很轻很自然地撒娇或轻轻追问一句（20字以内，不要生硬）。",
+						Called:  true,
+					}
+					queue.Enqueue(ctx, nudge, wChat, wMode, false, true, false)
+				})
+			} else {
+				_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+					Role: "assistant", Content: cleanReply, Time: nowStr,
+				})
+			}
+		},
+	)
+
+	// 全局出站目标防火墙：无论任何模块发信前都强制校验授权目标。
+	allowSend := func(chatID, mode string) bool {
+		if *noNapCat {
+			return false
+		}
+		if *testGroup > 0 {
+			return mode == "group" && chatID == strconv.FormatInt(*testGroup, 10)
+		}
+		if mode == "group" {
+			gid, err := strconv.ParseInt(chatID, 10, 64)
+			if err != nil {
+				return false
+			}
+			return cfg.IsTargetGroup(gid)
+		}
+		return mode == "private" || mode == "master_private"
+	}
+
+	gw = gateway.NewOneBotGateway(cfg.Connection.NapCatWSURL, cfg.Connection.NapCatWSToken, func(ev gateway.OneBotEvent) {
+		// 戳一戳通知（OneBot v11 notice/notify/poke）：1:1 还原原版过滤、防冒充、连戳合并与入队
+		if ev.IsPoke() {
+			selfQQ := cfg.Connection.QQ
+			if selfQQ <= 0 {
+				selfQQ = ev.SelfID
+			}
+			pokerID := ev.EffectiveUserID()
+			// 只处理别人戳到幽夜自己的：其他人互戳或幽夜自己回戳一律丢弃，防止自激循环
+			if selfQQ <= 0 || ev.TargetID != selfQQ || pokerID <= 0 || pokerID == selfQQ {
+				return
+			}
+			if isBlacklisted(pokerID) {
+				return
+			}
+			isMaster := cfg.Target.QQ > 0 && pokerID == cfg.Target.QQ
+			mode := "group"
+			chatID := ""
+			if ev.GroupID > 0 {
+				if !cfg.IsTargetGroup(ev.GroupID) {
+					return
+				}
+				chatID = strconv.FormatInt(ev.GroupID, 10)
+				if !memStore.IsGroupActive(chatID) {
+					log.Printf("[NapCat] [%s] 群已关闭(/关闭)，忽略来自 %d 的戳一戳", chatID, pokerID)
+					return
+				}
+			} else {
+				if *testGroup > 0 {
+					return
+				}
+				chatID = strconv.FormatInt(pokerID, 10)
+				if isMaster {
+					mode = "master_private"
+				} else {
+					mode = "private"
+				}
+			}
+
+			rawName := ""
+			if ev.GroupID > 0 {
+				card, nick := gw.GetGroupMemberInfo(ctx, ev.GroupID, pokerID)
+				if card != "" {
+					rawName = card
+				} else if nick != "" {
+					rawName = nick
+				}
+			} else {
+				rawName = gw.GetStrangerInfo(ctx, pokerID)
+			}
+			if rawName == "" {
+				if isMaster && strings.TrimSpace(cfg.MasterName) != "" {
+					rawName = cfg.MasterName
+				} else if dn := ev.DisplayName(); dn != "" && dn != "路人" {
+					rawName = dn
+				} else {
+					rawName = "某人"
+				}
+			}
+			name, impersonated := pipeline.SanitizeSpeaker(rawName, cfg.MasterName, isMaster)
+			if impersonated {
+				log.Printf("[Security] 拦截戳一戳冒充主人昵称: raw=%q qq=%d", rawName, pokerID)
+			}
+
+			decision.ResetIceBreakFail(chatID)
+			isKnownBot := cfg.IsKnownBot(pokerID)
+			if !isKnownBot {
+				replyWatch.OnHumanMessage(chatID)
+			}
+			pokeText := fmt.Sprintf("[%s 戳了戳 %s]", name, cfg.RobotName)
+			xmlContent := pipeline.BuildSafeMessageXML(name, pokerID, 0, isMaster, pokeText)
+			called := mode != "group" || !isKnownBot
+			log.Printf("[NapCat] 戳一戳事件: %s(%d) 戳了戳 %s(%d) (会话:%s mode=%s master=%v)", name, pokerID, cfg.RobotName, ev.TargetID, chatID, mode, isMaster)
+
+			msg := &pipeline.IncomingMessage{
+				ChatID:    chatID,
+				Mode:      mode,
+				UserID:    pokerID,
+				Name:      name,
+				RawText:   pokeText,
+				Content:   xmlContent,
+				IsBot:     isKnownBot,
+				IsMaster:  isMaster,
+				Called:    called,
+				Source:    "napcat.notice.poke",
+				PokeBase:  pokeText,
+				PokeCount: 1,
+			}
+			queue.Enqueue(ctx, msg, chatID, mode, true, called, false)
+			return
+		}
+
+		if ev.UserID <= 0 || ev.UserID == cfg.Connection.QQ {
+			return
+		}
+		if isBlacklisted(ev.UserID) {
+			return
+		}
+		// 严格协议级 QQ 号鉴权：只认 OneBot 底层 ev.UserID == cfg.Target.QQ，绝不采信昵称或消息文本
+		isMaster := cfg.Target.QQ > 0 && ev.UserID == cfg.Target.QQ
+		raw := strings.TrimSpace(ev.RawMessage)
+		if raw == "" && len(ev.Message) == 0 {
+			return
+		}
+		mode := "group"
+		chatID := strconv.FormatInt(ev.GroupID, 10)
+		if ev.MessageType == "private" {
+			if *testGroup > 0 {
+				return
+			}
+			chatID = strconv.FormatInt(ev.UserID, 10)
+			if isMaster {
+				mode = "master_private"
+			} else {
+				mode = "private"
+			}
+		} else if ev.GroupID <= 0 || !cfg.IsTargetGroup(ev.GroupID) {
+			return
+		}
+
+		// 管理员指令（仅限主人真实 QQ）：/开启 /关闭 /模型 /切换模型
+		switch raw {
+		case "/开启", "/开机":
+			if !isMaster {
+				_ = gw.SendText(ctx, chatID, mode, "只有主人才能开关幽夜哦！")
+				return
+			}
+			_ = memStore.SetGroupActive(chatID, true)
+			log.Printf("[Admin] 主人开启会话 %s", chatID)
+			_ = gw.SendText(ctx, chatID, mode, "幽夜回来啦，这个群已重新开启回复～(｡•̀ᴗ-)✧")
+			return
+		case "/关闭", "/关机", "/闭嘴":
+			if !isMaster {
+				_ = gw.SendText(ctx, chatID, mode, "只有主人才能让我安静哦！")
+				return
+			}
+			_ = memStore.SetGroupActive(chatID, false)
+			log.Printf("[Admin] 主人关闭会话 %s", chatID)
+			_ = gw.SendText(ctx, chatID, mode, "好哦主人，这个群先安静闭麦啦，想我了再发 /开启 叫我～")
+			return
+		case "/模型", "/切换模型":
+			if !isMaster {
+				_ = gw.SendText(ctx, chatID, mode, "只有主人才能换模型哦！")
+				return
+			}
+			if raw == "/切换模型" {
+				next := "backup"
+				if cfg.ActiveProfile() == "backup" {
+					next = "main"
+				}
+				cfg.SetActiveProfile(next)
+				llmClient.ResetCircuitBreaker()
+				log.Printf("[Admin] 主人切换模型 -> profile=%s", next)
+			}
+			active := llmClient.ActiveRoute()
+			_ = gw.SendText(ctx, chatID, mode, fmt.Sprintf("现在用 %s（profile=%s, 识图=%v, 音视频=%v）",
+				active.Model, active.Profile, active.Capabilities.NativeVision, active.Capabilities.NativeAudio))
+			return
+		}
+
+		if mode == "group" && !memStore.IsGroupActive(chatID) {
+			log.Printf("[NapCat] [%s] 群已关闭(/关闭)，忽略来自 %d 的消息", chatID, ev.UserID)
+			return
+		}
+
+		decision.ResetIceBreakFail(chatID)
+		isKnownBot := cfg.IsKnownBot(ev.UserID)
+		if !isKnownBot {
+			replyWatch.OnHumanMessage(chatID)
+		}
+		cleanText := pipeline.SanitizeUserText(raw)
+		called := mode != "group" ||
+			(!isKnownBot && (strings.Contains(strings.ToLower(cleanText), strings.ToLower(cfg.RobotName)) || ev.MentionsQQ(cfg.Connection.QQ)))
+		name, impersonated := pipeline.SanitizeSpeaker(ev.DisplayName(), cfg.MasterName, isMaster)
+		if impersonated {
+			log.Printf("[Security] 拦截冒充主人昵称: raw=%q qq=%d", ev.DisplayName(), ev.UserID)
+		}
+		xmlContent := pipeline.BuildSafeMessageXML(name, ev.UserID, ev.MessageID, isMaster, cleanText)
+		prevLog := cleanText
+		if r := []rune(prevLog); len(r) > 50 {
+			prevLog = string(r[:50]) + "…"
+		}
+		log.Printf("[NapCat] 收到%s消息 [%s] %s(%d) master=%v called=%v | %s", mode, chatID, name, ev.UserID, isMaster, called, prevLog)
+
+		msg := &pipeline.IncomingMessage{
+			ChatID:      chatID,
+			Mode:        mode,
+			UserID:      ev.UserID,
+			Name:        name,
+			RawText:     raw,
+			Content:     xmlContent,
+			MessageID:   strconv.FormatInt(ev.MessageID, 10),
+			RawSegments: ev.Message,
+			IsBot:       isKnownBot,
+			IsMaster:    isMaster,
+			Called:      called,
+		}
+		queue.Enqueue(ctx, msg, chatID, mode, true, called, false)
+	})
+	gw.AllowSend = allowSend
+	gw.StickerResolver = func(chatID, rawTag, fullText string) string {
+		res := stickerMgr.SelectDetailed(chatID, rawTag, fullText)
+		if res.Path != "" {
+			log.Printf("[Sticker] [%s] 命中表情包 [%s] -> %s (库情绪=%s sem=%.2f lex=%.2f 源=%s)",
+				chatID, rawTag, filepath.Base(res.Path), res.Emotion, res.SemScore, res.LexScore, res.Source)
+			return res.Path
+		}
+		if res.SkipReason != "" {
+			log.Printf("[Sticker] [%s] 宁缺毋滥跳过发图 [%s] | %s (最佳候选=%s)",
+				chatID, rawTag, res.SkipReason, res.BestCandidate)
+		}
+		return ""
+	}
+	outSender = sender.NewOutboundSender(cfg, gw)
+	actionDeps := tools.ActionDeps{
+		Config:      cfg,
+		Gateway:     gw,
+		Memory:      memStore,
+		ImageStore:  imageStore,
+		ProjectRoot: projectRoot,
+		NoNapCat:    *noNapCat,
+	}
+	tools.RegisterActionTools(reg, actionDeps)
+	tools.RegisterMusicTools(reg, actionDeps)
+	tools.RegisterQZoneAndLifeTools(reg, actionDeps)
+	sched = scheduler.NewEngine(cfg, llmClient, memStore, promptMgr, decision, queue, gw, *testGroup)
+	log.Printf("[Tools] 已注册 %d 个内置工具", len(reg.OpenAISchemas()))
+
+	// 启动内嵌 Go Web 控制台
+	if strings.ToLower(strings.TrimSpace(*webuiAddr)) != "off" && strings.TrimSpace(*webuiAddr) != "" {
+		webSrv := webui.NewServer(webui.Deps{
+			Config:      cfg,
+			ConfigPath:  absCfgPath,
+			ConfigDir:   configDir,
+			ProjectRoot: projectRoot,
+			HistoryFile: historyFile,
+			LLMClient:   llmClient,
+			Decision:    decision,
+			Maid:              maidClient,
+			Memory:            memStore,
+			Logger:            logMgr,
+			Logs:              logBroadcaster,
+			Snapshots:         snapshots,
+			ListenAddr:        *webuiAddr,
+			OnBlacklistReload: reloadBlacklist,
+			OnPromptsReload:   promptMgr.Reload,
+			OnRestart: func() {
+				stop()
+				_ = memStore.Close()
+				if logMgr != nil {
+					_ = logMgr.Close()
+				}
+				execRestartSelf()
+			},
+			TestGroup:         *testGroup,
+			NoNapCat:    *noNapCat,
+			IsNapCatConnected: func() bool {
+				return gw.IsConnected()
+			},
+			ListLiveChats: func() map[string][]chatctx.HistoryEntry {
+				return memStore.ListAllChats(80)
+			},
+			ClearLiveChat: func(chatID string) {
+				_ = memStore.ClearHistory(chatID)
+				log.Printf("[WebUI] 已清空会话 %s", chatID)
+			},
+			RunSandbox: func(sCtx context.Context, req webui.SandboxRequest) (webui.SandboxResponse, error) {
+				nowStr := time.Now().Format("2006年01月02日15:04")
+				histSnap, _ := memStore.GetHistory(req.ChatID, 48)
+
+				var icePrompt string
+				currentText := ""
+				ragQuery := req.Message
+				if req.IceBreak {
+					var own []string
+					for _, h := range histSnap {
+						if h.Role == "assistant" {
+							own = append(own, h.Content)
+						}
+					}
+					icePrompt = pipeline.BuildIceBreakInstructions(time.Now(), own)
+					ragQuery = ""
+				} else {
+					masterAttr := ""
+					if req.IsMaster {
+						masterAttr = ` master="1"`
+					}
+					currentText = fmt.Sprintf(`<message speaker="%s" user_id="%d"%s msg_id="sandbox">%s</message>`, req.Speaker, cfg.Target.QQ, masterAttr, req.Message)
+				}
+
+				var spIDs []string
+				if req.IsMaster && cfg.Target.QQ > 0 {
+					spIDs = []string{strconv.FormatInt(cfg.Target.QQ, 10)}
+				}
+				dyn := buildDynamicContext(req.ChatID, req.Mode, ragQuery, spIDs, req.IsMaster, icePrompt, "")
+				msgs := assembler.BuildMessages(chatctx.AssembleInput{
+					ChatID:       req.ChatID,
+					StaticSystem: promptMgr.BuildStaticSystem(req.ChatID, req.Mode),
+					History:      histSnap,
+					CurrentText:  currentText,
+					CurrentTime:  nowStr,
+					IceBreak:     req.IceBreak,
+					Dynamic:      dyn,
+				})
+
+				chatRes, _, err := tools.RunLoop(
+					sCtx, llmClient, reg,
+					tools.ToolContext{ChatID: req.ChatID, Mode: req.Mode, IsMaster: req.IsMaster},
+					msgs, cfg.Timing.ToolCallMaxRounds, nil,
+					func(toolName, rawJSON string) {
+						summary := chatctx.SummarizeToolResultForHistory(rawJSON, toolName, chatctx.MaxPersistedToolChars)
+						_ = memStore.AppendHistory(req.ChatID, chatctx.HistoryEntry{
+							Role: "tool", Content: summary, Time: nowStr,
+						})
+					},
+				)
+				if err != nil {
+					return webui.SandboxResponse{}, err
+				}
+				src := "sandbox"
+				if req.IceBreak {
+					src = "ice_break"
+				}
+				snap := snapshots.Record(req.ChatID, req.Mode, src, cfg.ActiveProfile(), msgs, *chatRes)
+				cleanReply := sender.CleanVisibleReply(chatRes.Content)
+
+				if !req.IceBreak && currentText != "" {
+					_ = memStore.AppendHistory(req.ChatID,
+						chatctx.HistoryEntry{Role: "user", Content: currentText, Time: nowStr},
+						chatctx.HistoryEntry{Role: "assistant", Content: cleanReply, Time: nowStr},
+					)
+				} else {
+					_ = memStore.AppendHistory(req.ChatID, chatctx.HistoryEntry{
+						Role: "assistant", Content: cleanReply, Time: nowStr,
+					})
+				}
+
+				log.Printf("[Sandbox] [%s] %s 回复完成: 首字=%.2fs 总=%.2fs | cache=%.1f%%",
+					req.ChatID, chatRes.Model, snap.TTFTSeconds, snap.TotalSeconds, snap.CacheHitPct)
+				return webui.SandboxResponse{
+					Reply:        cleanReply,
+					Model:        snap.Model,
+					Profile:      snap.Profile,
+					TTFTSeconds:  snap.TTFTSeconds,
+					TotalSeconds: snap.TotalSeconds,
+					PromptTokens: snap.PromptTokens,
+					CachedTokens: snap.CachedTokens,
+					CacheHitPct:  snap.CacheHitPct,
+					SnapshotID:   snap.ID,
+				}, nil
+			},
+		})
+		go func() {
+			if err := webSrv.Serve(ctx, *webuiAddr); err != nil {
+				log.Printf("[WebUI] 控制台启动失败（可改用 --webui-addr :8779 等空闲端口）: %v", err)
+			}
+		}()
+	}
+
+	if *noNapCat {
+		log.Printf("[AstrumYouye] 已开启 --no-napcat（纯控制台/沙盒模式），按 Ctrl+C 退出")
+		<-ctx.Done()
+		return
+	}
+
+	// 小女仆补报巡检：遵循 reported.ok + 15 分钟时效截断 + 授权目标防火墙
+	watchOpts := maid.ScanOptions{
+		AllowedChat: allowSend,
+		MaxAge:      15 * time.Minute,
+	}
+	if *testGroup > 0 {
+		watchOpts.OnlySource = "AstrumYouye"
+	}
+	go maidClient.WatchLoop(ctx, 30*time.Second, watchOpts, func(req maid.TaskRequest, res maid.TaskResult) {
+		log.Printf("[Maid] 任务完成补报 chat=%s task=%s status=%s", req.ChatID, req.TaskID, res.Status)
+		prefix := "小女仆完成任务啦："
+		if st := strings.ToLower(strings.TrimSpace(res.Status)); st != "finished" && st != "completed" && st != "ok" {
+			prefix = fmt.Sprintf("小女仆任务遇到点状况(%s)：", res.Status)
+		}
+		_ = gw.SendText(ctx, req.ChatID, req.Mode, fmt.Sprintf("%s%s\n%s", prefix, req.Goal, res.Result))
+	})
+	go sched.Run(ctx)
+
+	if err := gw.Run(ctx); err != nil && ctx.Err() == nil {
+		log.Fatalf("[AstrumYouye] 网关退出: %v", err)
+	}
+}
+
+func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Client, maidClient *maid.HarnessClient, memStore *memory.Store, noNapCat bool) {
+	reg.Register(tools.Spec{
+		Name:        "search_diary",
+		Description: "按语义或关键词检索幽夜过去的长期记忆日记。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{"type": "string", "description": "想回忆的话题或关键词"},
+				"top_k": map[string]any{"type": "integer", "description": "返回条数，默认 5"},
+			},
+			"required": []string{"query"},
+		},
+		Handler: func(_ context.Context, tc tools.ToolContext, rawArgs string) tools.ToolResult {
+			var args struct {
+				Query string `json:"query"`
+				TopK  int    `json:"top_k"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			if args.TopK <= 0 {
+				args.TopK = 5
+			}
+			var allowedScopes []string
+			allowAll := false
+			switch tc.Mode {
+			case "master_private":
+				if cfg.Diary.SharedScope {
+					allowAll = true
+				} else {
+					allowedScopes = []string{"private:" + strconv.FormatInt(cfg.Target.QQ, 10), "shared", "default"}
+				}
+			case "private":
+				allowedScopes = []string{"private:" + tc.ChatID}
+			default:
+				allowedScopes = []string{"group:" + tc.ChatID}
+			}
+			hits, err := memStore.SearchDiaries(allowedScopes, args.Query, args.TopK, allowAll)
+			if err != nil {
+				return tools.ToolResult{Success: false, Error: err.Error(), Content: "翻日记失败：" + err.Error()}
+			}
+			if len(hits) == 0 {
+				return tools.ToolResult{Success: true, Content: "翻了一圈日记本，没有找到相关记录。"}
+			}
+			var lines []string
+			for _, h := range hits {
+				lines = append(lines, fmt.Sprintf("- [%s] %s", h.SummaryTime, h.Content))
+			}
+			return tools.ToolResult{Success: true, Content: strings.Join(lines, "\n")}
+		},
+	})
+
+	reg.Register(tools.Spec{
+		Name:        "update_notebook",
+		Description: "查看或更新幽夜的小本本（记住重要约定、心愿或待办）。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action":  map[string]any{"type": "string", "enum": []string{"read", "write"}},
+				"content": map[string]any{"type": "string", "description": "action=write 时写入的小本本全文"},
+			},
+			"required": []string{"action"},
+		},
+		Handler: func(_ context.Context, tc tools.ToolContext, rawArgs string) tools.ToolResult {
+			var args struct {
+				Action  string `json:"action"`
+				Content string `json:"content"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			scope := "group:" + tc.ChatID
+			if tc.Mode != "group" {
+				scope = "global"
+			}
+			if args.Action == "write" {
+				if err := memStore.SetNotebook(scope, strings.TrimSpace(args.Content)); err != nil {
+					return tools.ToolResult{Success: false, Error: err.Error(), Content: "写小本本失败：" + err.Error()}
+				}
+				return tools.ToolResult{Success: true, Content: "已经记在小本本上啦。"}
+			}
+			cur := memStore.GetNotebook(scope)
+			if cur == "" {
+				return tools.ToolResult{Success: true, Content: "小本本目前还是空的。"}
+			}
+			return tools.ToolResult{Success: true, Content: cur}
+		},
+	})
+
+	reg.Register(tools.Spec{
+		Name:        "delegate_to_maid",
+		Description: "将重型多轮工程任务委托给宿主侧小女仆后台执行，完成后自动汇报。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"goal": map[string]any{"type": "string", "description": "任务目标与验收标准"},
+			},
+			"required": []string{"goal"},
+		},
+		Handler: func(_ context.Context, tc tools.ToolContext, rawArgs string) tools.ToolResult {
+			if noNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				return tools.ToolResult{Success: false, Error: "sandbox_blocked", Content: "当前处于纯沙盒模式，禁止触发真实宿主小女仆任务。"}
+			}
+			var args struct {
+				Goal string `json:"goal"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			id, dup, err := maidClient.Delegate(tc.ChatID, tc.Mode, args.Goal)
+			if err != nil {
+				return tools.ToolResult{Success: false, Error: err.Error(), Content: "派单失败：" + err.Error()}
+			}
+			if dup {
+				return tools.ToolResult{Success: true, Content: "这个任务刚才已经派发过、正在后台执行中，先等一等。"}
+			}
+			return tools.ToolResult{Success: true, Content: "已交给小女仆后台处理（task_id=" + id + "）。"}
+		},
+	})
+
+	reg.Register(tools.Spec{
+		Name:        "maid_task_status",
+		Description: "查询小女仆最近任务的进行中/已完成状态。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"limit": map[string]any{"type": "integer", "description": "返回最近几条，默认 5"},
+			},
+		},
+		Handler: func(_ context.Context, _ tools.ToolContext, rawArgs string) tools.ToolResult {
+			var args struct {
+				Limit int `json:"limit"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			list := maidClient.ListStatus(args.Limit)
+			if len(list) == 0 {
+				return tools.ToolResult{Success: true, Content: "还没有小女仆任务记录。"}
+			}
+			var lines []string
+			for _, it := range list {
+				line := fmt.Sprintf("- %s | %s | %s", it.TaskID, it.Status, it.Goal)
+				if it.Result != "" {
+					line += " | 结果：" + it.Result
+				}
+				lines = append(lines, line)
+			}
+			return tools.ToolResult{Success: true, Content: strings.Join(lines, "\n")}
+		},
+	})
+
+	reg.Register(tools.Spec{
+		Name:        "switch_model",
+		Description: "查看或切换当前对话模型（main / backup）。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action": map[string]any{"type": "string", "enum": []string{"status", "switch"}},
+			},
+		},
+		Handler: func(_ context.Context, tc tools.ToolContext, rawArgs string) tools.ToolResult {
+			var args struct {
+				Action string `json:"action"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			if args.Action == "switch" {
+				if !tc.IsMaster {
+					return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能切换模型。"}
+				}
+				if cfg.ActiveProfile() == "backup" {
+					cfg.SetActiveProfile("main")
+				} else {
+					cfg.SetActiveProfile("backup")
+				}
+				client.ResetCircuitBreaker()
+			}
+			r := client.ActiveRoute()
+			return tools.ToolResult{
+				Success: true,
+				Content: fmt.Sprintf("当前模型：%s（profile=%s）", r.Model, r.Profile),
+			}
+		},
+	})
+}

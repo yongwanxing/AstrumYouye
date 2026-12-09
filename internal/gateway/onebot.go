@@ -1,0 +1,861 @@
+package gateway
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// OneBotEvent 是 NapCat 推送的 OneBot v11 消息/通知事件精简强类型表示。
+type OneBotEvent struct {
+	PostType    string          `json:"post_type"`
+	MessageType string          `json:"message_type"` // "group" | "private"
+	NoticeType  string          `json:"notice_type"`  // "notify" 等
+	SubType     string          `json:"sub_type"`     // "poke" 等
+	GroupID     int64           `json:"group_id"`
+	UserID      int64           `json:"user_id"`
+	SenderID    int64           `json:"sender_id"` // 部分 NapCat 私聊 poke 兼容字段
+	TargetID    int64           `json:"target_id"` // 戳一戳被戳者 QQ
+	SelfID      int64           `json:"self_id"`
+	MessageID   int64           `json:"message_id"`
+	RawMessage  string          `json:"raw_message"`
+	Message     json.RawMessage `json:"message"`
+	Sender      struct {
+		Nickname string `json:"nickname"`
+		Card     string `json:"card"`
+	} `json:"sender"`
+	Echo    string          `json:"echo"`
+	Status  string          `json:"status"`
+	Retcode int             `json:"retcode"`
+	RawData json.RawMessage `json:"data"`
+	Data    map[string]any  `json:"-"`
+}
+
+// parseOneBotFrame 解析 OneBot 帧：无论 data 是对象、数组还是 null 都能安全解码。
+func parseOneBotFrame(raw []byte) (OneBotEvent, error) {
+	var ev OneBotEvent
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return ev, err
+	}
+	if len(ev.RawData) > 0 && ev.RawData[0] == '{' {
+		var m map[string]any
+		if json.Unmarshal(ev.RawData, &m) == nil {
+			ev.Data = m
+		}
+	}
+	return ev, nil
+}
+
+// IsPoke 判断是否为 OneBot v11 戳一戳通知（post_type=notice, notice_type=notify, sub_type=poke）。
+func (e *OneBotEvent) IsPoke() bool {
+	return e.PostType == "notice" && e.NoticeType == "notify" && e.SubType == "poke"
+}
+
+// EffectiveUserID 返回事件触发者 QQ（兼容部分私聊 poke 仅填 sender_id 的情况）。
+func (e *OneBotEvent) EffectiveUserID() int64 {
+	if e.UserID > 0 {
+		return e.UserID
+	}
+	return e.SenderID
+}
+
+func (e *OneBotEvent) DisplayName() string {
+	if s := strings.TrimSpace(e.Sender.Card); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(e.Sender.Nickname); s != "" {
+		return s
+	}
+	return "路人"
+}
+
+func (e *OneBotEvent) MentionsQQ(selfQQ int64) bool {
+	if selfQQ <= 0 {
+		return false
+	}
+	needle := fmt.Sprintf("[CQ:at,qq=%d]", selfQQ)
+	if strings.Contains(e.RawMessage, needle) {
+		return true
+	}
+	var segs []struct {
+		Type string            `json:"type"`
+		Data map[string]string `json:"data"`
+	}
+	if json.Unmarshal(e.Message, &segs) == nil {
+		target := strconv.FormatInt(selfQQ, 10)
+		for _, seg := range segs {
+			if seg.Type == "at" && seg.Data["qq"] == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// OneBotGateway 管理与 NapCat 的长连接、自动重连、无阻塞发文本与带回执媒体发送。
+type OneBotGateway struct {
+	WSURL           string
+	WSToken         string
+	OnEvent         func(OneBotEvent)
+	AllowSend       func(chatID, mode string) bool
+	StickerResolver func(chatID, rawTag, fullText string) string
+
+	connMu  sync.Mutex
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+
+	pendMu  sync.Mutex
+	pending map[string]chan OneBotEvent
+	echoSeq atomic.Uint64
+
+	memberMu    sync.Mutex
+	memberCache map[int64]memberCacheEntry
+}
+
+// GroupMember 表示群成员精简信息（供按昵称/群名片/外号解析 QQ 号）。
+type GroupMember struct {
+	UserID   int64
+	Nickname string
+	Card     string
+	Role     string
+}
+
+type memberCacheEntry struct {
+	fetchedAt time.Time
+	members   []GroupMember
+}
+
+func NewOneBotGateway(wsURL, token string, onEvent func(OneBotEvent)) *OneBotGateway {
+	return &OneBotGateway{
+		WSURL:       wsURL,
+		WSToken:     token,
+		OnEvent:     onEvent,
+		pending:     map[string]chan OneBotEvent{},
+		memberCache: map[int64]memberCacheEntry{},
+	}
+}
+
+func (g *OneBotGateway) connect(ctx context.Context) (*websocket.Conn, error) {
+	header := http.Header{}
+	if strings.TrimSpace(g.WSToken) != "" {
+		header.Set("Authorization", "Bearer "+strings.TrimSpace(g.WSToken))
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	conn, _, err := dialer.DialContext(ctx, g.WSURL, header)
+	if err != nil {
+		return nil, err
+	}
+	g.connMu.Lock()
+	g.conn = conn
+	g.connMu.Unlock()
+	return conn, nil
+}
+
+// Run 阻塞运行监听循环，断线自动退避重连。
+func (g *OneBotGateway) Run(ctx context.Context) error {
+	backoff := 1 * time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		conn, err := g.connect(ctx)
+		if err != nil {
+			log.Printf("[OneBot] 连接 %s 失败: %v（%s 后重试）", g.WSURL, err, backoff)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		log.Printf("[OneBot] 已连接到 NapCat: %s", g.WSURL)
+		backoff = 1 * time.Second
+
+		readDone := make(chan struct{})
+		go func(c *websocket.Conn) {
+			select {
+			case <-ctx.Done():
+				_ = c.Close()
+			case <-readDone:
+			}
+		}(conn)
+
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				close(readDone)
+				if ctx.Err() != nil {
+					log.Printf("[OneBot] 收到退出信号，已安全断开 NapCat")
+				} else {
+					log.Printf("[OneBot] 读取断线: %v", err)
+				}
+				_ = conn.Close()
+				g.connMu.Lock()
+				if g.conn == conn {
+					g.conn = nil
+				}
+				g.connMu.Unlock()
+				g.failAllPending()
+				break
+			}
+			ev, err := parseOneBotFrame(raw)
+			if err != nil {
+				continue
+			}
+			if ev.Echo != "" {
+				g.pendMu.Lock()
+				ch, ok := g.pending[ev.Echo]
+				delete(g.pending, ev.Echo)
+				g.pendMu.Unlock()
+				if ok {
+					select {
+					case ch <- ev:
+					default:
+					}
+				}
+				continue
+			}
+			if (ev.PostType == "message" || ev.IsPoke()) && g.OnEvent != nil {
+				go func(event OneBotEvent) {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("[OneBot] 事件处理 panic 已捕获: %v", r)
+						}
+					}()
+					g.OnEvent(event)
+				}(ev)
+			}
+		}
+	}
+}
+
+func (g *OneBotGateway) failAllPending() {
+	g.pendMu.Lock()
+	defer g.pendMu.Unlock()
+	for echo, ch := range g.pending {
+		delete(g.pending, echo)
+		close(ch)
+	}
+}
+
+func (g *OneBotGateway) IsConnected() bool {
+	g.connMu.Lock()
+	defer g.connMu.Unlock()
+	return g.conn != nil
+}
+
+func (g *OneBotGateway) writeJSON(v any) error {
+	g.connMu.Lock()
+	conn := g.conn
+	g.connMu.Unlock()
+	if conn == nil {
+		return fmt.Errorf("onebot websocket not connected")
+	}
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return conn.WriteJSON(v)
+}
+
+var cqAtDigitsRe = regexp.MustCompile(`\[CQ:at,qq=(\d+)\]`)
+
+// parseGroupMessageSegments 将含 [CQ:at,qq=纯数字] 的文本安全转为 OneBot v11 数组消息段；
+// 若不含有效数字 @ 则返回 nil（保持纯字符串发送），并绝不将 qq=all 解析为艾特全体成员。
+func parseGroupMessageSegments(text string) []map[string]any {
+	locs := cqAtDigitsRe.FindAllStringSubmatchIndex(text, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var segs []map[string]any
+	prev := 0
+	for _, loc := range locs {
+		if loc[0] > prev {
+			if chunk := text[prev:loc[0]]; chunk != "" {
+				segs = append(segs, map[string]any{
+					"type": "text",
+					"data": map[string]any{"text": chunk},
+				})
+			}
+		}
+		qq := text[loc[2]:loc[3]]
+		segs = append(segs, map[string]any{
+			"type": "at",
+			"data": map[string]any{"qq": qq},
+		})
+		prev = loc[1]
+	}
+	if prev < len(text) {
+		if tail := text[prev:]; tail != "" {
+			segs = append(segs, map[string]any{
+				"type": "text",
+				"data": map[string]any{"text": tail},
+			})
+		}
+	}
+	return segs
+}
+
+// SendText 流式回复专用：发完即返回，零额外等待（经出站防火墙校验）。
+func (g *OneBotGateway) SendText(_ context.Context, chatID, mode, text string) error {
+	if g.AllowSend != nil && !g.AllowSend(chatID, mode) {
+		log.Printf("[OneBot][FIREWALL] 拦截未授权文本发信 chat=%s mode=%s", chatID, mode)
+		return fmt.Errorf("outbound blocked by target firewall: chat=%s mode=%s", chatID, mode)
+	}
+	id, err := strconv.ParseInt(chatID, 10, 64)
+	if err != nil {
+		return err
+	}
+	isPrivate := mode == "private" || mode == "master_private"
+	action := "send_group_msg"
+	var msgPayload any = text
+	if !isPrivate {
+		if segs := parseGroupMessageSegments(text); len(segs) > 0 {
+			msgPayload = segs
+		}
+	}
+	params := map[string]any{"message": msgPayload, "group_id": id}
+	if isPrivate {
+		action = "send_private_msg"
+		params = map[string]any{"message": text, "user_id": id}
+	}
+	return g.writeJSON(map[string]any{"action": action, "params": params})
+}
+
+// SendGroupAt 使用 OneBot v11 标准消息段在群内真正 @ 指定 QQ（禁止 @all，经出站防火墙校验）。
+func (g *OneBotGateway) SendGroupAt(ctx context.Context, groupID int64, targetQQs []int64, text string) error {
+	chatID := strconv.FormatInt(groupID, 10)
+	if g.AllowSend != nil && !g.AllowSend(chatID, "group") {
+		log.Printf("[OneBot][FIREWALL] 拦截未授权群艾特 chat=%s", chatID)
+		return fmt.Errorf("outbound blocked by target firewall: chat=%s mode=group", chatID)
+	}
+	var segs []map[string]any
+	seen := map[int64]bool{}
+	for _, qq := range targetQQs {
+		if qq <= 0 || seen[qq] {
+			continue
+		}
+		seen[qq] = true
+		segs = append(segs, map[string]any{
+			"type": "at",
+			"data": map[string]any{"qq": strconv.FormatInt(qq, 10)},
+		})
+		segs = append(segs, map[string]any{
+			"type": "text",
+			"data": map[string]any{"text": " "},
+		})
+	}
+	if len(segs) == 0 {
+		return fmt.Errorf("no valid target qq to mention")
+	}
+	if clean := strings.TrimSpace(text); clean != "" {
+		segs = append(segs, map[string]any{
+			"type": "text",
+			"data": map[string]any{"text": clean},
+		})
+	}
+	resp, err := g.Call(ctx, "send_group_msg", map[string]any{
+		"group_id": groupID,
+		"message":  segs,
+	}, 12*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return fmt.Errorf("onebot group at send failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	}
+	return nil
+}
+
+// Call 发送带 echo 的 OneBot 动作并等待响应（用于媒体发送等必须确认结果的动作）。
+func (g *OneBotGateway) Call(ctx context.Context, action string, params map[string]any, timeout time.Duration) (OneBotEvent, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	echo := fmt.Sprintf("%s_%d", action, g.echoSeq.Add(1))
+	ch := make(chan OneBotEvent, 1)
+	g.pendMu.Lock()
+	g.pending[echo] = ch
+	g.pendMu.Unlock()
+	defer func() {
+		g.pendMu.Lock()
+		delete(g.pending, echo)
+		g.pendMu.Unlock()
+	}()
+
+	if err := g.writeJSON(map[string]any{"action": action, "params": params, "echo": echo}); err != nil {
+		return OneBotEvent{}, err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return OneBotEvent{}, fmt.Errorf("onebot %s aborted: websocket disconnected", action)
+		}
+		return resp, nil
+	case <-timer.C:
+		return OneBotEvent{}, fmt.Errorf("onebot %s timeout (%s)", action, timeout)
+	case <-ctx.Done():
+		return OneBotEvent{}, ctx.Err()
+	}
+}
+
+// callRawData 发送 OneBot 动作并返回原始 data JSON（兼容对象或数组响应，如 get_group_member_list）。
+func (g *OneBotGateway) callRawData(ctx context.Context, action string, params map[string]any, timeout time.Duration) (json.RawMessage, error) {
+	resp, err := g.Call(ctx, action, params, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return nil, fmt.Errorf("onebot %s failed: status=%s retcode=%d", action, resp.Status, resp.Retcode)
+	}
+	return resp.RawData, nil
+}
+
+// SendLocalImage 转 base64:// 发送本地图片/表情包，兼容容器化 NapCat（经出站防火墙校验）。
+func (g *OneBotGateway) SendLocalImage(ctx context.Context, chatID, mode, localPath string, subType int) error {
+	if g.AllowSend != nil && !g.AllowSend(chatID, mode) {
+		log.Printf("[OneBot][FIREWALL] 拦截未授权媒体发信 chat=%s mode=%s", chatID, mode)
+		return fmt.Errorf("outbound blocked by target firewall: chat=%s mode=%s", chatID, mode)
+	}
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return err
+	}
+	id, err := strconv.ParseInt(chatID, 10, 64)
+	if err != nil {
+		return err
+	}
+	uri := "base64://" + base64.StdEncoding.EncodeToString(data)
+	cq := fmt.Sprintf("[CQ:image,file=%s]", uri)
+	if subType > 0 {
+		cq = fmt.Sprintf("[CQ:image,file=%s,sub_type=%d]", uri, subType)
+	}
+	isPrivate := mode == "private" || mode == "master_private"
+	action := "send_group_msg"
+	params := map[string]any{"message": cq, "group_id": id}
+	if isPrivate {
+		action = "send_private_msg"
+		params = map[string]any{"message": cq, "user_id": id}
+	}
+	resp, err := g.Call(ctx, action, params, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return fmt.Errorf("onebot media send failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	}
+	return nil
+}
+
+const (
+	defaultBridgeHostDir      = "/root/napcat2/config/filebridge"
+	defaultBridgeContainerDir = "/app/napcat/config/filebridge"
+	mediaDirectMaxBytes       = 100 * 1024 * 1024 // ≤100MB 优先走消息 file 段直发
+	mediaBase64MaxBytes       = 25 * 1024 * 1024  // 兜底 base64 内联上限
+	bridgeFileMaxAge          = 24 * time.Hour
+)
+
+func bridgeDirs() (hostDir, containerDir string) {
+	hostDir = strings.TrimSpace(os.Getenv("YUKI_NAPCAT_BRIDGE_HOST"))
+	if hostDir == "" {
+		hostDir = defaultBridgeHostDir
+	}
+	containerDir = strings.TrimRight(strings.TrimSpace(os.Getenv("YUKI_NAPCAT_BRIDGE_CONTAINER")), "/")
+	if containerDir == "" {
+		containerDir = defaultBridgeContainerDir
+	}
+	return hostDir, containerDir
+}
+
+func encodeFileURIPath(containerPath string) string {
+	parts := strings.Split(containerPath, "/")
+	for i, p := range parts {
+		if p != "" {
+			parts[i] = url.PathEscape(p)
+		}
+	}
+	return "file://" + strings.Join(parts, "/")
+}
+
+func cleanupBridgeDir(hostDir string) {
+	entries, err := os.ReadDir(hostDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-bridgeFileMaxAge)
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(hostDir, ent.Name()))
+		}
+	}
+}
+
+// prepareNapCatFileURI 将宿主文件通过 NapCat 共享桥目录映射为容器可读的 file:// URI。
+// 优先硬链接（同盘零拷贝），跨盘退回复制；返回 (uri, 需清理的桥文件路径, err)。
+func prepareNapCatFileURI(localPath, hostDir, containerDir string) (string, string, error) {
+	absPath, err := filepath.Abs(localPath)
+	if err != nil {
+		return "", "", err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return "", "", err
+	}
+	absHost, err := filepath.Abs(hostDir)
+	if err != nil {
+		return "", "", err
+	}
+	// 若文件已在共享桥目录内，直接复用不复制、不删除
+	if rel, rerr := filepath.Rel(absHost, absPath); rerr == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+		cPath := strings.TrimRight(containerDir, "/") + "/" + filepath.ToSlash(rel)
+		return encodeFileURIPath(cPath), "", nil
+	}
+
+	// 检查宿主机上 NapCat 挂载父目录是否存在；避免在无容器的环境下盲目建目录却容器不可读
+	parentDir := filepath.Dir(absHost)
+	if _, serr := os.Stat(parentDir); serr != nil {
+		return "", "", fmt.Errorf("napcat bridge parent missing (%s): %w", parentDir, serr)
+	}
+	if err := os.MkdirAll(absHost, 0o755); err != nil {
+		return "", "", err
+	}
+	cleanupBridgeDir(absHost)
+
+	sum := sha1.Sum([]byte(fmt.Sprintf("%s\x00%d\x00%d", absPath, info.Size(), info.ModTime().UnixNano())))
+	base := filepath.Base(absPath)
+	if r := []rune(base); len(r) > 80 {
+		ext := filepath.Ext(base)
+		base = string(r[:64]) + ext
+	}
+	targetName := fmt.Sprintf("%s_%d_%s", hex.EncodeToString(sum[:6]), time.Now().UnixNano()%1000000, base)
+	target := filepath.Join(absHost, targetName)
+	tmp := target + ".tmp"
+	defer func() { _ = os.Remove(tmp) }()
+
+	if linkErr := os.Link(absPath, tmp); linkErr != nil {
+		src, oerr := os.Open(absPath)
+		if oerr != nil {
+			return "", "", oerr
+		}
+		dst, cerr := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if cerr != nil {
+			_ = src.Close()
+			return "", "", cerr
+		}
+		_, copyErr := io.Copy(dst, src)
+		_ = src.Close()
+		closeErr := dst.Close()
+		if copyErr != nil {
+			return "", "", copyErr
+		}
+		if closeErr != nil {
+			return "", "", closeErr
+		}
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return "", "", err
+	}
+	cPath := strings.TrimRight(containerDir, "/") + "/" + targetName
+	return encodeFileURIPath(cPath), target, nil
+}
+
+func (g *OneBotGateway) sendFileAsMessage(ctx context.Context, targetID int64, isPrivate bool, uri, displayName string) error {
+	action := "send_group_msg"
+	params := map[string]any{
+		"group_id": targetID,
+		"message": []map[string]any{
+			{"type": "file", "data": map[string]any{"file": uri, "name": displayName}},
+		},
+	}
+	if isPrivate {
+		action = "send_private_msg"
+		delete(params, "group_id")
+		params["user_id"] = targetID
+	}
+	resp, err := g.Call(ctx, action, params, 120*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return fmt.Errorf("onebot %s file failed: status=%s retcode=%d", action, resp.Status, resp.Retcode)
+	}
+	return nil
+}
+
+func (g *OneBotGateway) uploadFileByURI(ctx context.Context, targetID int64, isPrivate bool, uri, displayName string) error {
+	action := "upload_group_file"
+	params := map[string]any{
+		"group_id": targetID,
+		"file":     uri,
+		"name":     displayName,
+	}
+	if isPrivate {
+		action = "upload_private_file"
+		delete(params, "group_id")
+		params["user_id"] = targetID
+	}
+	resp, err := g.Call(ctx, action, params, 180*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return fmt.Errorf("onebot %s failed: status=%s retcode=%d", action, resp.Status, resp.Retcode)
+	}
+	return nil
+}
+
+// SendLocalFile 发送音频/普通文件到群聊或私聊（1:1 复刻原版容器共享桥 + 3 级瀑布流，均经出站防火墙校验）：
+// 1. 通过 NapCat 共享桥（默认 /root/napcat2/config/filebridge -> /app/napcat/config/filebridge）生成容器可读 file:// URI；
+//    ≤100MB 优先走 send_group_msg/send_private_msg 的 file 消息段直发；
+// 2. 直发失败或超大文件 -> 走 upload_group_file/upload_private_file（仍用 file://）；
+// 3. 共享桥不可用或 file:// 失败且文件 ≤25MB -> 回退 base64:// 内联上传。
+func (g *OneBotGateway) SendLocalFile(ctx context.Context, chatID, mode, localPath, displayName string) error {
+	if g.AllowSend != nil && !g.AllowSend(chatID, mode) {
+		log.Printf("[OneBot][FIREWALL] 拦截未授权文件发信 chat=%s mode=%s", chatID, mode)
+		return fmt.Errorf("outbound blocked by target firewall: chat=%s mode=%s", chatID, mode)
+	}
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	id, err := strconv.ParseInt(chatID, 10, 64)
+	if err != nil {
+		return err
+	}
+	if displayName == "" {
+		displayName = filepath.Base(localPath)
+	}
+	isPrivate := mode == "private" || mode == "master_private"
+
+	hostDir, containerDir := bridgeDirs()
+	uri, stagedPath, bridgeErr := prepareNapCatFileURI(localPath, hostDir, containerDir)
+	if stagedPath != "" {
+		defer func() { _ = os.Remove(stagedPath) }()
+	}
+	if bridgeErr != nil {
+		log.Printf("[OneBot] 文件共享桥不可用，将尝试回退通道 (%s): %v", displayName, bridgeErr)
+	}
+
+	var lastErr error
+	if uri != "" {
+		if size <= mediaDirectMaxBytes {
+			if err := g.sendFileAsMessage(ctx, id, isPrivate, uri, displayName); err == nil {
+				log.Printf("[OneBot] 文件直发成功（file:// 共享桥，%.2f MB）: chat=%s %s", float64(size)/(1024*1024), chatID, displayName)
+				return nil
+			} else {
+				lastErr = err
+				log.Printf("[OneBot] 文件消息直发失败，改走 upload 接口: chat=%s %s (%v)", chatID, displayName, err)
+			}
+		}
+		if err := g.uploadFileByURI(ctx, id, isPrivate, uri, displayName); err == nil {
+			log.Printf("[OneBot] 文件上传成功（file:// 共享桥，%.2f MB）: chat=%s %s", float64(size)/(1024*1024), chatID, displayName)
+			return nil
+		} else {
+			lastErr = err
+			log.Printf("[OneBot] 共享桥文件上传失败，准备回退 base64: chat=%s %s (%v)", chatID, displayName, err)
+		}
+	}
+
+	// 兜底：≤25MB 走 base64://（兼容无共享桥场景）
+	if size <= mediaBase64MaxBytes {
+		data, rerr := os.ReadFile(localPath)
+		if rerr != nil {
+			return rerr
+		}
+		b64URI := "base64://" + base64.StdEncoding.EncodeToString(data)
+		if err := g.uploadFileByURI(ctx, id, isPrivate, b64URI, displayName); err == nil {
+			log.Printf("[OneBot] 文件上传成功（base64 回退，%.2f MB）: chat=%s %s", float64(size)/(1024*1024), chatID, displayName)
+			return nil
+		} else {
+			lastErr = err
+		}
+		if err := g.sendFileAsMessage(ctx, id, isPrivate, b64URI, displayName); err == nil {
+			log.Printf("[OneBot] 文件直发成功（base64 回退，%.2f MB）: chat=%s %s", float64(size)/(1024*1024), chatID, displayName)
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("file send failed (size=%.1f MB, bridgeErr=%v)", float64(size)/(1024*1024), bridgeErr)
+}
+
+// GetMsg 查询被引用消息的原始内容与消息段（用于解析引用图片/视频/语音/文件）。
+func (g *OneBotGateway) GetMsg(ctx context.Context, messageID int64) (map[string]any, error) {
+	resp, err := g.Call(ctx, "get_msg", map[string]any{"message_id": messageID}, 12*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return nil, fmt.Errorf("get_msg failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	}
+	return resp.Data, nil
+}
+
+// GetFile 拉取视频/语音/群文件的直链、本地路径或 base64 数据。
+func (g *OneBotGateway) GetFile(ctx context.Context, fileID string) (map[string]any, error) {
+	resp, err := g.Call(ctx, "get_file", map[string]any{"file_id": fileID, "file": fileID}, 25*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return nil, fmt.Errorf("get_file failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	}
+	return resp.Data, nil
+}
+
+// GetGroupFileURL 群文件专用直链兜底。
+func (g *OneBotGateway) GetGroupFileURL(ctx context.Context, groupID int64, fileID string, busid int64) (string, error) {
+	params := map[string]any{"group_id": groupID, "file_id": fileID}
+	if busid > 0 {
+		params["busid"] = busid
+	}
+	resp, err := g.Call(ctx, "get_group_file_url", params, 20*time.Second)
+	if err != nil {
+		return "", err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return "", fmt.Errorf("get_group_file_url failed: %d", resp.Retcode)
+	}
+	u := strings.TrimSpace(fmt.Sprint(resp.Data["url"]))
+	if u == "" || u == "<nil>" {
+		return "", fmt.Errorf("empty group file url")
+	}
+	return u, nil
+}
+
+// GetGroupMemberList 查询群成员列表（内置 2 分钟群级缓存；forceRefresh=true 时强制拉取最新列表）。
+func (g *OneBotGateway) GetGroupMemberList(ctx context.Context, groupID int64, forceRefresh bool) ([]GroupMember, error) {
+	if groupID <= 0 {
+		return nil, fmt.Errorf("invalid group_id")
+	}
+	if !forceRefresh {
+		g.memberMu.Lock()
+		if entry, ok := g.memberCache[groupID]; ok && time.Since(entry.fetchedAt) < 2*time.Minute && len(entry.members) > 0 {
+			cp := make([]GroupMember, len(entry.members))
+			copy(cp, entry.members)
+			g.memberMu.Unlock()
+			return cp, nil
+		}
+		g.memberMu.Unlock()
+	}
+
+	// 注意：OneBot get_group_member_list 的响应 data 是数组，用原始 CallRaw 解析
+	raw, err := g.callRawData(ctx, "get_group_member_list", map[string]any{
+		"group_id": groupID,
+		"no_cache": forceRefresh,
+	}, 12*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var items []struct {
+		UserID   int64  `json:"user_id"`
+		Nickname string `json:"nickname"`
+		Card     string `json:"card"`
+		Role     string `json:"role"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("decode group member list: %w", err)
+	}
+	members := make([]GroupMember, 0, len(items))
+	for _, it := range items {
+		if it.UserID <= 0 {
+			continue
+		}
+		members = append(members, GroupMember{
+			UserID:   it.UserID,
+			Nickname: strings.TrimSpace(it.Nickname),
+			Card:     strings.TrimSpace(it.Card),
+			Role:     strings.TrimSpace(it.Role),
+		})
+	}
+	g.memberMu.Lock()
+	g.memberCache[groupID] = memberCacheEntry{fetchedAt: time.Now(), members: members}
+	g.memberMu.Unlock()
+	cp := make([]GroupMember, len(members))
+	copy(cp, members)
+	return cp, nil
+}
+
+// GetGroupMemberInfo 查询群成员名片与昵称（供戳一戳等无 sender 字段的通知事件展示称呼）。
+func (g *OneBotGateway) GetGroupMemberInfo(ctx context.Context, groupID, userID int64) (card, nickname string) {
+	if groupID <= 0 || userID <= 0 {
+		return "", ""
+	}
+	resp, err := g.Call(ctx, "get_group_member_info", map[string]any{
+		"group_id": groupID,
+		"user_id":  userID,
+		"no_cache": false,
+	}, 5*time.Second)
+	if err != nil || (resp.Status != "ok" && resp.Retcode != 0) || resp.Data == nil {
+		return "", ""
+	}
+	if v, ok := resp.Data["card"].(string); ok {
+		card = strings.TrimSpace(v)
+	}
+	if v, ok := resp.Data["nickname"].(string); ok {
+		nickname = strings.TrimSpace(v)
+	}
+	return card, nickname
+}
+
+// GetStrangerInfo 查询好友/陌生人昵称（供私聊戳一戳展示称呼）。
+func (g *OneBotGateway) GetStrangerInfo(ctx context.Context, userID int64) string {
+	if userID <= 0 {
+		return ""
+	}
+	resp, err := g.Call(ctx, "get_stranger_info", map[string]any{
+		"user_id":  userID,
+		"no_cache": false,
+	}, 5*time.Second)
+	if err != nil || (resp.Status != "ok" && resp.Retcode != 0) || resp.Data == nil {
+		return ""
+	}
+	if v, ok := resp.Data["nickname"].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// SendStickerByTag 满足 sender.Transport 接口：经双池表情包管理器选图后以 base64 发送。
+func (g *OneBotGateway) SendStickerByTag(ctx context.Context, chatID, mode, rawTag, fullText string) error {
+	if g.StickerResolver == nil {
+		return nil
+	}
+	path := g.StickerResolver(chatID, rawTag, fullText)
+	if path == "" {
+		return nil
+	}
+	return g.SendLocalImage(ctx, chatID, mode, path, 1)
+}

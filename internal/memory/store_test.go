@@ -1,0 +1,85 @@
+package memory
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	chatctx "AstrumYouye/internal/context"
+	"AstrumYouye/internal/embed"
+)
+
+func TestSQLiteMemoryDiariesProfilesJargonAndHistory(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "youye.db")
+	st, err := Open(dbPath, embed.NewHashedNgramEmbedder(256), "幽夜")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 历史持久化
+	if err := st.AppendHistory("1057020972",
+		chatctx.HistoryEntry{Role: "user", Content: "晚安幽夜", Time: "2026年12月07日23:00"},
+		chatctx.HistoryEntry{Role: "assistant", Content: "晚安主人(*/ω\\*)", Time: "2026年12月07日23:00"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	hist, err := st.GetHistory("1057020972", 10)
+	if err != nil || len(hist) != 2 || hist[1].Content != "晚安主人(*/ω\\*)" {
+		t.Fatalf("unexpected history: %+v err=%v", hist, err)
+	}
+
+	// 2. 日记混合检索 + scope 隔离 + 虚词不误召回
+	_ = st.UpsertDiary(DiaryRecord{ID: "d1", Scope: "group:1057020972", Content: "今天主人在吉林滑雪摔了一跤，还买了热奶茶。", SummaryTime: "2026-12-06"})
+	_ = st.UpsertDiary(DiaryRecord{ID: "d2", Scope: "group:999999999", Content: "别的群去吉林滑雪的事，不该串到当前群。", SummaryTime: "2026-12-06"})
+	_ = st.UpsertDiary(DiaryRecord{ID: "d3", Scope: "group:1057020972", Content: "晚上在宿舍写 Go 代码调通了控制台。", SummaryTime: "2026-12-07"})
+
+	hits, err := st.SearchDiaries([]string{"group:1057020972"}, "去吉林滑雪摔跤喝奶茶", 3, false)
+	if err != nil || len(hits) == 0 || hits[0].ID != "d1" {
+		t.Fatalf("expected d1 top hit, got %+v err=%v", hits, err)
+	}
+	for _, h := range hits {
+		if h.ID == "d2" {
+			t.Fatalf("cross-group diary d2 leaked into group:1057020972")
+		}
+	}
+
+	// 2b. 时间回忆直达 + 主人私聊严格不串隔壁群日记（只读 private:<Master> + shared + default）
+	yest := time.Now().AddDate(0, 0, -1)
+	_ = st.UpsertDiary(DiaryRecord{
+		ID: "d_yest", Scope: "private:2364852749", Content: "昨天主人和幽夜私聊把防抖补丁打通了。",
+		SummaryTime: yest.Format("2006-01-02 15:04"), CreatedAt: yest.Unix(),
+	})
+	_ = st.UpsertDiary(DiaryRecord{
+		ID: "d_other_group_yest", Scope: "group:999999999", Content: "昨天隔壁群在画图，绝对不能串到主人私聊。",
+		SummaryTime: yest.Format("2006-01-02 15:05"), CreatedAt: yest.Unix() + 60,
+	})
+	yHits, err := st.SearchDiaries([]string{"private:2364852749", "shared", "default"}, "幽夜 还记得昨天我们干什么了吗", 5, false)
+	if err != nil || len(yHits) != 1 || yHits[0].ID != "d_yest" {
+		t.Fatalf("expected ONLY private d_yest (no group leakage), got %+v err=%v", yHits, err)
+	}
+
+	// 3. 群友画像格式化
+	_ = st.UpsertProfile(UserProfile{
+		UserID: "3858767912", Scope: "group:1057020972", PrimaryName: "砂狼白子",
+		Birthday: "10-30", Preferences: []string{"喜欢点赞"}, Facts: []string{"称呼幽夜为老师"},
+	})
+	profTxt := st.FormatProfilesForSpeakers("1057020972", []string{"3858767912"}, 5)
+	if !strings.Contains(profTxt, "砂狼白子") || !strings.Contains(profTxt, "10-30") {
+		t.Fatalf("unexpected profile block: %s", profTxt)
+	}
+
+	// 4. 分群黑话严格隔离 + 冷却
+	yes := true
+	_ = st.UpsertJargon(JargonRecord{ChatID: "1057020972", Content: "散味喵", Meaning: "群里对猫咪表情包的爱称", Count: 10, IsJargon: &yes, Enabled: true})
+	_ = st.UpsertJargon(JargonRecord{ChatID: "888888888", Content: "散味喵", Meaning: "其他群的释义", Count: 10, IsJargon: &yes, Enabled: true})
+	jh := st.MatchJargonHint("1057020972", "快发个散味喵看看", 3, 600)
+	if !strings.Contains(jh, "爱称") || strings.Contains(jh, "其他群") {
+		t.Fatalf("unexpected jargon hint: %s", jh)
+	}
+	// 冷却期内二次匹配返回空
+	if jh2 := st.MatchJargonHint("1057020972", "再来个散味喵", 3, 600); jh2 != "" {
+		t.Fatalf("expected cooldown block, got %q", jh2)
+	}
+}

@@ -1,0 +1,229 @@
+package sender
+
+import (
+	"context"
+	"log"
+	"regexp"
+	"strings"
+	"time"
+
+	"AstrumYouye/internal/config"
+	"AstrumYouye/internal/llm"
+)
+
+var (
+	layoutTagRe = regexp.MustCompile(`(?is)<\s*layout\s*>.*?</\s*layout\s*>`)
+	skipReplyRe = regexp.MustCompile(`(?i)^\s*(?:<\s*skip\s*/?\s*>|[\[［【]\s*skip\s*[\]］】])\s*$`)
+	memeSplitRe = regexp.MustCompile(`(?s)(\[MEME:.*?\])`)
+	memeFullRe  = regexp.MustCompile(`(?s)^\[MEME:(.+?)\]$`)
+)
+
+// CleanVisibleReply 剥离 <layout> 内部思考块并规整空白。
+func CleanVisibleReply(raw string) string {
+	s := layoutTagRe.ReplaceAllString(raw, "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.TrimSpace(s)
+}
+
+func IsSkipReply(text string) bool {
+	return skipReplyRe.MatchString(strings.TrimSpace(text))
+}
+
+// Transport 抽象发送通道（对接 OneBot Gateway，便于单测 mock）。
+type Transport interface {
+	SendText(ctx context.Context, chatID, mode, text string) error
+	SendStickerByTag(ctx context.Context, chatID, mode, rawTag, fullText string) error
+}
+
+type OutboundSender struct {
+	cfg       *config.Config
+	transport Transport
+}
+
+func NewOutboundSender(cfg *config.Config, transport Transport) *OutboundSender {
+	return &OutboundSender{cfg: cfg, transport: transport}
+}
+
+type SendParams struct {
+	ChatID          string
+	Mode            string
+	RawAnswer       string
+	ForceReply      bool
+	SuppressMeme    bool
+	StreamedPrefix  string
+	StreamedSentAt  time.Time
+}
+
+type sendItem struct {
+	kind    string // "text" | "meme"
+	payload string
+}
+
+// SendReply 统一处理 [SKIP]、流式首句扣除、0ms 规则续分、拟人敲字停顿与表情包发送。
+func (s *OutboundSender) SendReply(ctx context.Context, p SendParams) (skipped bool, err error) {
+	answer := CleanVisibleReply(p.RawAnswer)
+	if p.Mode != "private" && p.Mode != "master_private" && IsSkipReply(answer) {
+		return true, nil
+	}
+	if answer == "" {
+		if p.StreamedPrefix != "" {
+			return false, nil
+		}
+		return false, s.transport.SendText(ctx, p.ChatID, p.Mode, s.cfg.RobotName+"回复了空字符")
+	}
+
+	remaining := answer
+	if p.StreamedPrefix != "" {
+		remaining = llm.StripCommittedPrefix(answer, p.StreamedPrefix)
+	}
+
+	parts := splitMemeAndText(remaining)
+	maxBubbles := s.cfg.ReplyStyle.MaxTextBubbles
+	if maxBubbles <= 0 {
+		maxBubbles = 2
+	}
+	alreadySent := 0
+	if p.StreamedPrefix != "" {
+		alreadySent = 1
+	}
+	remCap := maxBubbles - alreadySent
+	if remCap < 1 {
+		remCap = 1
+	}
+
+	var items []sendItem
+	textCount := alreadySent
+	for _, part := range parts {
+		if m := memeFullRe.FindStringSubmatch(part); m != nil {
+			if !p.SuppressMeme {
+				items = append(items, sendItem{kind: "meme", payload: strings.TrimSpace(m[1])})
+			}
+			continue
+		}
+		var subs []string
+		if s.cfg.Timing.SentenceSplitEnabled && remCap > 1 {
+			subs = llm.SplitBubblesFast(part, s.cfg.Timing.SentenceSplitMinLength, remCap)
+		} else {
+			subs = []string{part}
+		}
+		for _, sub := range subs {
+			sub = strings.TrimSpace(sub)
+			if sub != "" {
+				items = append(items, sendItem{kind: "text", payload: sub})
+				textCount++
+				remCap = maxBubbles - textCount
+				if remCap < 1 {
+					remCap = 1
+				}
+			}
+		}
+	}
+
+	// 多气泡时最多保留最后 1 张表情包，防止文字+双图刷屏
+	if textCount > 1 {
+		items = keepLastNMemes(items, max(0, s.cfg.ReplyStyle.MultiBubbleMemes))
+	}
+
+	if p.StreamedPrefix != "" && len(items) > 0 {
+		targetGap := llm.CalcBubbleDelay(
+			items[0].kind, items[0].payload, "text",
+			s.cfg.Timing.BubbleDelayBase, s.cfg.Timing.BubbleDelayPerChar, s.cfg.Timing.BubbleDelayMax,
+		)
+		var elapsed time.Duration
+		if !p.StreamedSentAt.IsZero() {
+			elapsed = time.Since(p.StreamedSentAt)
+		}
+		wait := targetGap - elapsed
+		if wait < 250*time.Millisecond {
+			wait = 250 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+
+	for i, it := range items {
+		if it.kind == "meme" {
+			log.Printf("[Sender] [%s] 发送表情包 (%d/%d): [MEME:%s]", p.ChatID, i+1, len(items), it.payload)
+			if err := s.transport.SendStickerByTag(ctx, p.ChatID, p.Mode, it.payload, answer); err != nil {
+				return false, err
+			}
+		} else {
+			prev := it.payload
+			if r := []rune(prev); len(r) > 60 {
+				prev = string(r[:60]) + "…"
+			}
+			log.Printf("[Sender] [%s] 发送气泡 (%d/%d): %s", p.ChatID, i+1, len(items), prev)
+			if err := s.transport.SendText(ctx, p.ChatID, p.Mode, it.payload); err != nil {
+				return false, err
+			}
+		}
+		if i < len(items)-1 {
+			next := items[i+1]
+			gap := llm.CalcBubbleDelay(
+				next.kind, next.payload, it.kind,
+				s.cfg.Timing.BubbleDelayBase, s.cfg.Timing.BubbleDelayPerChar, s.cfg.Timing.BubbleDelayMax,
+			)
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(gap):
+			}
+		}
+	}
+	return false, nil
+}
+
+func splitMemeAndText(s string) []string {
+	indices := memeSplitRe.FindAllStringIndex(s, -1)
+	if len(indices) == 0 {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return nil
+		}
+		return []string{t}
+	}
+	var out []string
+	prev := 0
+	for _, loc := range indices {
+		if t := strings.TrimSpace(s[prev:loc[0]]); t != "" {
+			out = append(out, t)
+		}
+		if m := strings.TrimSpace(s[loc[0]:loc[1]]); m != "" {
+			out = append(out, m)
+		}
+		prev = loc[1]
+	}
+	if t := strings.TrimSpace(s[prev:]); t != "" {
+		out = append(out, t)
+	}
+	return out
+}
+
+func keepLastNMemes(items []sendItem, n int) []sendItem {
+	var memePositions []int
+	for i, it := range items {
+		if it.kind == "meme" {
+			memePositions = append(memePositions, i)
+		}
+	}
+	keep := map[int]bool{}
+	if n > 0 && len(memePositions) > 0 {
+		start := len(memePositions) - n
+		if start < 0 {
+			start = 0
+		}
+		for _, pos := range memePositions[start:] {
+			keep[pos] = true
+		}
+	}
+	out := make([]sendItem, 0, len(items))
+	for i, it := range items {
+		if it.kind != "meme" || keep[i] {
+			out = append(out, it)
+		}
+	}
+	return out
+}

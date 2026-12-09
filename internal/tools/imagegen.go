@@ -1,0 +1,461 @@
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxReferenceImages     = 4
+	maxReferenceImageBytes = 5 * 1024 * 1024
+)
+
+var (
+	personaKeywords = []string{
+		"幽夜", "魅魔", "你自己", "你本人", "你的样子", "你的自设", "你的人设",
+		"你的立绘", "你的形象", "画你", "画的是你", "幽夜自设", "幽夜人设",
+	}
+	personaComboTraits = []string{"恶魔角", "蝙蝠翅膀", "哥特女仆", "恶魔尾巴", "双马尾", "红瞳"}
+	otherGenderHints   = []string{"男性角色", "男角色", "男性", "男生", "帅哥", "美少年", "男人"}
+	conflictReplaces   = [][2]string{
+		{"白发", "黑发"}, {"银发", "黑发"}, {"白毛", "黑发"}, {"金发", "黑发"},
+		{"蓝紫色眼睛", "红色眼睛"}, {"蓝紫色眼眸", "红色眼眸"},
+		{"蓝瞳", "红瞳"}, {"蓝眼", "红眼"},
+		{"紫色眼睛", "红色眼睛"}, {"紫瞳", "红瞳"}, {"紫眼", "红眼"},
+	}
+	personaStyleAnchor = "（角色形象严格参考附图：黑色长发双马尾、红色发带、红瞳、黑色小恶魔角、蝙蝠翅膀、黑色哥特女仆裙、红色十字架装饰、恶魔尾巴；发色与瞳色以附图为准，不得改动。）"
+	referenceHintRe    = regexp.MustCompile(`参考图|仿照|参照|照着|这张图|原图|同样(的)?(风格|画风)|(风格|画风)一致|保持(这个|该|原)(风格|画风)|按(这个|该|原)(风格|画风)|(这个|原图)的(风格|画风|构图)`)
+	imgTagRe           = regexp.MustCompile(`\[img:(\d{1,3})\]`)
+)
+
+// ImageIndexStore 管理每个会话的近期图片索引 [img:001] -> 本地绝对路径，供画图/发说说/发文件复用。
+type ImageIndexStore struct {
+	dir string
+	mu  sync.RWMutex
+	seq map[string]int
+	idx map[string]map[string]string // chatID -> "001" -> absPath
+	rec map[string][]string          // chatID -> recent absPaths
+}
+
+func NewImageIndexStore(projectRoot string) *ImageIndexStore {
+	dir := filepath.Join(projectRoot, "data", "image_store")
+	_ = os.MkdirAll(dir, 0o755)
+	return &ImageIndexStore{
+		dir: dir,
+		seq: map[string]int{},
+		idx: map[string]map[string]string{},
+		rec: map[string][]string{},
+	}
+}
+
+func (s *ImageIndexStore) Save(chatID string, data []byte, mime string) (indexTag, absPath string) {
+	ext := ".jpg"
+	switch strings.ToLower(mime) {
+	case "image/png":
+		ext = ".png"
+	case "image/webp":
+		ext = ".webp"
+	case "image/gif":
+		ext = ".gif"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq[chatID]++
+	n := s.seq[chatID]
+	code := fmt.Sprintf("%03d", n)
+	name := fmt.Sprintf("%s_%s_%d%s", chatID, code, time.Now().UnixMilli(), ext)
+	full := filepath.Join(s.dir, name)
+	if err := os.WriteFile(full, data, 0o644); err != nil {
+		return "", ""
+	}
+	if s.idx[chatID] == nil {
+		s.idx[chatID] = map[string]string{}
+	}
+	s.idx[chatID][code] = full
+	s.rec[chatID] = append(s.rec[chatID], full)
+	if len(s.rec[chatID]) > 40 {
+		s.rec[chatID] = s.rec[chatID][len(s.rec[chatID])-40:]
+	}
+	return fmt.Sprintf("[img:%s]", code), full
+}
+
+func (s *ImageIndexStore) Resolve(chatID, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if m := imgTagRe.FindStringSubmatch(ref); m != nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if mp := s.idx[chatID]; mp != nil {
+			return mp[m[1]]
+		}
+	}
+	return ""
+}
+
+func (s *ImageIndexStore) Latest(chatID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.rec[chatID]
+	if len(list) == 0 {
+		return ""
+	}
+	return list[len(list)-1]
+}
+
+// IsPersonaPrompt 1:1 复刻 Python tools_media._is_persona_prompt：判断画图是否明确在画幽夜自己。
+func IsPersonaPrompt(prompt, robotName string) bool {
+	low := strings.ToLower(strings.TrimSpace(prompt))
+	if low == "" {
+		return false
+	}
+	for _, kw := range personaKeywords {
+		if strings.Contains(low, strings.ToLower(kw)) {
+			return true
+		}
+	}
+	if rn := strings.ToLower(strings.TrimSpace(robotName)); rn != "" && strings.Contains(low, rn) {
+		return true
+	}
+	for _, mh := range otherGenderHints {
+		if strings.Contains(low, mh) {
+			return false
+		}
+	}
+	coreHit := false
+	for _, k := range []string{"恶魔角", "蝙蝠翅膀", "哥特女仆", "恶魔尾巴"} {
+		if strings.Contains(low, k) {
+			coreHit = true
+			break
+		}
+	}
+	if !coreHit {
+		return false
+	}
+	cnt := 0
+	for _, k := range personaComboTraits {
+		if strings.Contains(low, k) {
+			cnt++
+		}
+	}
+	return cnt >= 2
+}
+
+// ApplyPersonaPrompt 纠偏冲突发色/瞳色并追加幽夜参考图形象锚点。
+func ApplyPersonaPrompt(prompt string) string {
+	out := prompt
+	for _, pair := range conflictReplaces {
+		out = strings.ReplaceAll(out, pair[0], pair[1])
+	}
+	return out + "\n" + personaStyleAnchor
+}
+
+func personaRefImagePath(projectRoot string) string {
+	for _, name := range []string{"1.jpg", "1.png"} {
+		p := filepath.Join(projectRoot, "assets", "youye", name)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(projectRoot, "assets", "youye"))
+	if err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				ext := strings.ToLower(filepath.Ext(ent.Name()))
+				if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" {
+					return filepath.Join(projectRoot, "assets", "youye", ent.Name())
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// findMemberPersonaImages 在 data/user_personas/ 或 user_profiles.json 中查找目标群友的自设参考图。
+func findMemberPersonaImages(projectRoot, targetUser string) []string {
+	tu := strings.TrimSpace(targetUser)
+	if tu == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(projectRoot, "data", "user_profiles.json"))
+	if err != nil {
+		return nil
+	}
+	var parsed struct {
+		Profiles map[string]struct {
+			UserID        string   `json:"user_id"`
+			PrimaryName   string   `json:"primary_name"`
+			Aliases       []string `json:"aliases"`
+			PersonaImages []any    `json:"persona_images"`
+		} `json:"profiles"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return nil
+	}
+	low := strings.ToLower(tu)
+	var out []string
+	for _, p := range parsed.Profiles {
+		if len(p.PersonaImages) == 0 {
+			continue
+		}
+		matched := p.UserID == tu || strings.ToLower(p.PrimaryName) == low
+		if !matched {
+			for _, al := range p.Aliases {
+				if strings.ToLower(al) == low {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		for _, item := range p.PersonaImages {
+			var rel string
+			switch v := item.(type) {
+			case string:
+				rel = v
+			case map[string]any:
+				rel = fmt.Sprint(v["path"])
+			}
+			if rel == "" || rel == "<nil>" {
+				continue
+			}
+			if full, err := resolveSafeProjectFile(projectRoot, rel); err == nil {
+				out = append(out, full)
+			}
+		}
+	}
+	return out
+}
+
+func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawArgs string) ToolResult {
+	var args struct {
+		Prompt     string `json:"prompt"`
+		Size       string `json:"size"`
+		ImagePaths any    `json:"image_paths"`
+		TargetUser string `json:"target_user"`
+	}
+	_ = json.Unmarshal([]byte(rawArgs), &args)
+	rawPrompt := strings.TrimSpace(args.Prompt)
+	if rawPrompt == "" {
+		return ToolResult{Success: false, Error: "missing_prompt", Content: "缺少画面描述"}
+	}
+
+	var refInputs []string
+	switch v := args.ImagePaths.(type) {
+	case string:
+		if strings.TrimSpace(v) != "" {
+			refInputs = append(refInputs, strings.TrimSpace(v))
+		}
+	case []any:
+		for _, it := range v {
+			if s := strings.TrimSpace(fmt.Sprint(it)); s != "" && s != "<nil>" {
+				refInputs = append(refInputs, s)
+			}
+		}
+	}
+
+	// 1. “按这张图/参考图的风格”却没传 image_paths：自动挑当前会话最新一张图
+	if len(refInputs) == 0 && referenceHintRe.MatchString(rawPrompt) && deps.ImageStore != nil {
+		if latest := deps.ImageStore.Latest(tc.ChatID); latest != "" {
+			refInputs = append(refInputs, latest)
+			log.Printf("[ImageGen] 自动附带最近图片作为参考图: %s", filepath.Base(latest))
+		}
+	}
+
+	// 2. 群友自设参考图自动挂载
+	if strings.TrimSpace(args.TargetUser) != "" {
+		memberRefs := findMemberPersonaImages(deps.ProjectRoot, args.TargetUser)
+		refInputs = append(refInputs, memberRefs...)
+	}
+
+	// 3. 幽夜自设场景强制挂载 assets/youye/1.jpg 并纠偏发色/瞳色！
+	prompt := rawPrompt
+	if IsPersonaPrompt(rawPrompt, deps.Config.RobotName) {
+		prompt = ApplyPersonaPrompt(prompt)
+		if selfRef := personaRefImagePath(deps.ProjectRoot); selfRef != "" {
+			hasSelf := false
+			for _, r := range refInputs {
+				if strings.Contains(filepath.ToSlash(r), "assets/youye") {
+					hasSelf = true
+					break
+				}
+			}
+			if !hasSelf {
+				if len(refInputs) >= maxReferenceImages {
+					refInputs = refInputs[:maxReferenceImages-1]
+				}
+				refInputs = append(refInputs, selfRef)
+				log.Printf("[ImageGen] 画面涉及幽夜自设，强制挂载参考图: %s", selfRef)
+			}
+		}
+	}
+
+	// 解析并校验所有参考图路径（[img:XXX] + 白名单目录 + 5MB 大小限制）
+	var refPaths []string
+	seen := map[string]bool{}
+	for _, ref := range refInputs {
+		if len(refPaths) >= maxReferenceImages {
+			break
+		}
+		candidate := ref
+		if deps.ImageStore != nil {
+			if resolved := deps.ImageStore.Resolve(tc.ChatID, ref); resolved != "" {
+				candidate = resolved
+			}
+		}
+		safePath, err := resolveSafeProjectFile(deps.ProjectRoot, candidate)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(safePath)
+		if err != nil || info.Size() == 0 || info.Size() > maxReferenceImageBytes {
+			continue
+		}
+		if !seen[safePath] {
+			seen[safePath] = true
+			refPaths = append(refPaths, safePath)
+		}
+	}
+
+	apiKey := strings.TrimSpace(deps.Config.API.ImageGenAPIKey)
+	baseURL := strings.TrimRight(strings.TrimSpace(deps.Config.API.ImageGenURL), "/")
+	model := strings.TrimSpace(deps.Config.Model.ImageGen)
+	if apiKey == "" || baseURL == "" || model == "" {
+		return ToolResult{Success: false, Error: "missing_image_gen_config", Content: "未配置画图接口或模型"}
+	}
+	size := strings.ReplaceAll(strings.TrimSpace(args.Size), "*", "x")
+	if size == "" {
+		size = "1024x1024"
+	}
+
+	var imgBytes []byte
+	var genErr error
+	if len(refPaths) > 0 {
+		log.Printf("[ImageGen] 图生图模式（%d 张参考图）: model=%s refs=%v", len(refPaths), model, refPaths)
+		imgBytes, genErr = callOpenAIImageEdit(ctx, baseURL, apiKey, model, prompt, size, refPaths)
+	} else {
+		imgBytes, genErr = callOpenAIImageGenerate(ctx, baseURL, apiKey, model, prompt, size)
+	}
+	if genErr != nil {
+		return ToolResult{Success: false, Error: genErr.Error(), Content: "画图失败：" + genErr.Error()}
+	}
+
+	outDir := filepath.Join(deps.ProjectRoot, "output")
+	_ = os.MkdirAll(outDir, 0o755)
+	outPath := filepath.Join(outDir, fmt.Sprintf("youye_gen_%d.png", time.Now().UnixMilli()))
+	if err := os.WriteFile(outPath, imgBytes, 0o644); err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "保存画图结果失败"}
+	}
+
+	refNote := ""
+	if len(refPaths) > 0 {
+		refNote = fmt.Sprintf("（已带 %d 张参考图图生图）", len(refPaths))
+	}
+	if deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+		if err := deps.Gateway.SendLocalImage(ctx, tc.ChatID, tc.Mode, outPath, 0); err != nil {
+			return ToolResult{Success: true, Content: fmt.Sprintf("图片已生成%s并保存到 %s，但发 QQ 失败：%v", refNote, outPath, err)}
+		}
+		return ToolResult{Success: true, Content: fmt.Sprintf("画好啦%s！已发到聊天并保存至 output/%s。", refNote, filepath.Base(outPath))}
+	}
+	return ToolResult{Success: true, Content: fmt.Sprintf("图片已生成%s并保存至 output/%s（沙盒模式不发 QQ）。", refNote, filepath.Base(outPath))}
+}
+
+func callOpenAIImageGenerate(ctx context.Context, baseURL, apiKey, model, prompt, size string) ([]byte, error) {
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":           model,
+		"prompt":          prompt,
+		"size":            size,
+		"n":               1,
+		"response_format": "b64_json",
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/images/generations", bytes.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	return execImageAPIRequest(req)
+}
+
+// callOpenAIImageEdit 使用 multipart/form-data 调用 /images/edits，1:1 复刻 OpenAI SDK client.images.edit(image=handles)。
+func callOpenAIImageEdit(ctx context.Context, baseURL, apiKey, model, prompt, size string, refPaths []string) ([]byte, error) {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("model", model)
+	_ = mw.WriteField("prompt", prompt)
+	_ = mw.WriteField("size", size)
+	_ = mw.WriteField("n", "1")
+	_ = mw.WriteField("response_format", "b64_json")
+
+	fieldName := "image"
+	if len(refPaths) > 1 {
+		fieldName = "image[]"
+	}
+	for _, p := range refPaths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		mime := http.DetectContentType(data)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, filepath.Base(p)))
+		h.Set("Content-Type", mime)
+		part, err := mw.CreatePart(h)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := part.Write(data); err != nil {
+			return nil, err
+		}
+	}
+	_ = mw.Close()
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/images/edits", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	return execImageAPIRequest(req)
+}
+
+func execImageAPIRequest(req *http.Request) ([]byte, error) {
+	resp, err := httpClientWithTimeout(120 * time.Second).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Data []struct {
+			B64JSON string `json:"b64_json"`
+			URL     string `json:"url"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&parsed); err != nil || len(parsed.Data) == 0 {
+		return nil, fmt.Errorf("画图接口未返回有效图片数据")
+	}
+	if parsed.Data[0].B64JSON != "" {
+		return base64.StdEncoding.DecodeString(parsed.Data[0].B64JSON)
+	}
+	if parsed.Data[0].URL != "" {
+		r2, err := httpClientWithTimeout(30 * time.Second).Get(parsed.Data[0].URL)
+		if err != nil {
+			return nil, err
+		}
+		defer r2.Body.Close()
+		return io.ReadAll(io.LimitReader(r2.Body, 25<<20))
+	}
+	return nil, fmt.Errorf("模型未返回图片内容")
+}

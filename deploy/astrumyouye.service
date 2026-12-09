@@ -1,0 +1,26 @@
+[Unit]
+Description=AstrumYouye QQ Bot (幽夜纯 Go 架构)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/AstrumYouye
+ExecStartPre=/bin/chmod +x /root/AstrumYouye/bin/AstrumYouye-linux-amd64
+ExecStart=/root/AstrumYouye/bin/AstrumYouye-linux-amd64 --webui-addr :8777
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+KillMode=mixed
+LimitNOFILE=65535
+Environment=TZ=Asia/Shanghai
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=astrumyouye
+
+[Install]
+WantedBy=multi-user.target

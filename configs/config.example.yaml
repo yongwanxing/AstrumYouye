@@ -1,0 +1,176 @@
+# AstrumYouye 配置文件模板
+# 复制本文件为 configs/config.yaml 并填入你自己的密钥与 QQ 信息（真实配置已在 .gitignore 忽略）
+
+robot_name: 幽夜
+master_name: 你的昵称
+max_message_length: 150
+received_message_max_chars: 8000
+
+api:
+  llm_base_url: http://127.0.0.1:8317/v1
+  backup_base_url: https://api.deepseek.com/v1
+  image_process_url: https://api.deepseek.com/v1
+  llm_api_key: sk-your-primary-api-key
+  backup_api_key: sk-your-backup-api-key
+  image_process_api_key: sk-your-vision-api-key
+  image_gen_url: http://127.0.0.1:8317/v1
+  image_gen_api_key: sk-your-image-gen-api-key
+
+model:
+  llm: gemini-4-hydrogen-xhigh
+  backup: deepseek-flash
+  vision: deepseek-flash
+  llm_native_vision_enabled: true
+  backup_native_vision_enabled: true
+  llm_native_media_enabled: true
+  backup_native_media_enabled: false
+  native_media_max_mb: 18
+  native_vision_max_images: 12
+  native_vision_history_turns: 4
+  native_vision_max_size: 1600
+  native_vision_quality: 90
+  vision_download_max_bytes: 20971520
+  vision_download_timeout: 15.0
+  image_prefetch_enabled: true
+  image_prefetch_ttl: 60.0
+  image_prefetch_max_entries: 64
+  image_gen: gpt-image-2.6-sunburst
+  disable_thinking: true
+  llm_max_retries: 3
+  diary_max_tokens: 1024
+  main_chat_thinking: false
+  main_chat_max_tokens: 2048
+  sticker_pool_dir: ''
+  sticker_online_enabled: false
+  sticker_collect_incoming: false
+  sticker_auto_ingest: true
+
+connection:
+  napcat_ws_url: ws://127.0.0.1:3100
+  napcat_ws_token: your-napcat-ws-token
+  max_retries: 3
+  qq: 1000000000
+
+target:
+  qq: 2000000000
+  groups:
+    - 123456789
+  whitelist: []
+  common_active_members: []
+  group_members: {}
+  bot_qqs: []
+
+diary:
+  idle_seconds: 600
+  min_turns: 24
+  max_length: 80
+  shared_scope: false
+
+search:
+  amap_api_key: ''
+  tavily_api_key: ''
+  deepseek_api_key: ''
+
+rag:
+  enabled: true
+  retrieval_top_k: 20
+  keep_last_dialogue: 24
+
+user_profile:
+  enabled: true
+  auto_extract: true
+  cross_group: true
+  max_profiles: 5
+  max_items_per_user: 10
+  birthday_lookahead_days: 3
+
+jargon:
+  enabled: true
+  max_per_turn: 3
+  cooldown_seconds: 600
+  infer_thresholds:
+    - 4
+    - 8
+    - 25
+    - 100
+
+reply_style:
+  multi_bubble_enabled: true
+  max_text_bubbles: 2
+  multi_bubble_max_memes: 1
+  echo_enabled: true
+  echo_min_humans: 2
+  echo_window_seconds: 120
+  echo_group_cooldown: 600
+  echo_phrase_cooldown: 1800
+  echo_probability: 0.55
+
+energy:
+  initial: 100
+  max: 100.0
+  recovery_per_min: 0.7
+  cost_per_reply: 9
+  min_active: 35
+
+attention:
+  sensitivity: 0.12
+  decay_level: 0.65
+  sigmoid_centre: 50.0
+  sigmoid_alpha: 0.08
+  keywords:
+    - 主人
+    - 哥哥
+
+paths:
+  vector_db: ./yuki_memory
+  embed_model: ./models/youye_embed_int8.bin
+  history_file: ./data/chat_history.json
+  log_file: ./logs/yuki.log
+  cache_dir: ./data
+  cache_file: ./data/meme_cache.json
+  ncm_cookie_file: ~/.cache/ncm_cookie.txt
+  ncm_download_dir: ./output/ncm
+  kg_cookie_file: ~/.cache/kg_cookie.txt
+  kg_download_dir: ./output/kg
+
+timing:
+  debounce_time: 32
+  force_reply_debounce_seconds: 1.8
+  tool_call_delay_seconds: 1.2
+  tool_call_max_rounds: 8
+  sentence_split_enabled: true
+  sentence_split_min_length: 18
+  bubble_delay_base: 1.0
+  bubble_delay_per_char: 0.06
+  bubble_delay_max: 2.8
+  request_timeout:
+    total: 60
+    connect: 10
+    sock_read: 30
+
+github_monitor:
+  enabled: false
+  github_token: ''
+  default_chat_ids: []
+  poll_interval: 300
+  repos: []
+
+qzone_monitor:
+  enabled: false
+
+daily_jobs:
+  sign_enabled: true
+  sign_time: '00:00'
+  sign_groups: []
+  like_enabled: true
+  like_time: '09:00'
+  likes_per_user: 50
+  blacklist_users: []
+
+status_pull_enabled: false
+status_pull_url: http://127.0.0.1:18730
+status_pull_token: ''
+status_pull_timeout: 2.0
+status_pull_cache_ttl: 60
+max_concurrent_meme: 3
+debug: false

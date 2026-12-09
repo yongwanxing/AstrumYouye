@@ -1,0 +1,846 @@
+package media
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"AstrumYouye/internal/config"
+)
+
+// OneBotFetcher 抽象 NapCat 媒体/引用查询，便于单测 mock。
+type OneBotFetcher interface {
+	GetMsg(ctx context.Context, messageID int64) (map[string]any, error)
+	GetFile(ctx context.Context, fileID string) (map[string]any, error)
+	GetGroupFileURL(ctx context.Context, groupID int64, fileID string, busid int64) (string, error)
+}
+
+// InboundBundle 是一条或多条入站消息经引用展开、媒体拉取与文本文件提取后的完整产物。
+type InboundBundle struct {
+	Images    []ImageItem
+	Media     []MediaItem
+	ExtraNote string // 引用消息摘要 + 文本文件内容 + 无法直传媒体的提示
+}
+
+type rawSegment struct {
+	Type string         `json:"type"`
+	Data map[string]any `json:"data"`
+}
+
+var replyCQRe = regexp.MustCompile(`\[CQ:reply,id=(-?\d+)\]`)
+
+// ExtractInboundBundle 解析 OneBot v11 消息段（支持 reply 引用展开 + image + video + record 语音 + file 文件）。
+func ExtractInboundBundle(
+	ctx context.Context,
+	fetcher OneBotFetcher,
+	groupID int64,
+	rawText string,
+	rawSegs json.RawMessage,
+	maxImages int,
+	maxMediaMB int,
+) InboundBundle {
+	if maxImages <= 0 {
+		maxImages = 6
+	}
+	if maxMediaMB <= 0 {
+		maxMediaMB = 18
+	}
+	maxMediaBytes := int64(maxMediaMB) * 1024 * 1024
+	client := &http.Client{Timeout: 25 * time.Second}
+
+	var segs []rawSegment
+	if len(rawSegs) > 0 {
+		_ = json.Unmarshal(rawSegs, &segs)
+	}
+
+	var bundle InboundBundle
+	var notes []string
+
+	// 1. 展开引用消息（reply）：既拉取被引用文本，也把被引用消息里的图片/视频/语音/文件一起提取进来！
+	seenReply := map[int64]bool{}
+	var replyIDs []int64
+	for _, s := range segs {
+		if s.Type == "reply" {
+			if id, err := strconv.ParseInt(strings.TrimSpace(fmt.Sprint(s.Data["id"])), 10, 64); err == nil && id != 0 && !seenReply[id] {
+				seenReply[id] = true
+				replyIDs = append(replyIDs, id)
+			}
+		}
+	}
+	for _, m := range replyCQRe.FindAllStringSubmatch(rawText, -1) {
+		if len(m) >= 2 {
+			if id, err := strconv.ParseInt(m[1], 10, 64); err == nil && id != 0 && !seenReply[id] {
+				seenReply[id] = true
+				replyIDs = append(replyIDs, id)
+			}
+		}
+	}
+
+	if fetcher != nil {
+		for _, rid := range replyIDs {
+			msgData, err := fetcher.GetMsg(ctx, rid)
+			if err != nil || msgData == nil {
+				log.Printf("[Media] 展开引用消息 id=%d 失败: %v", rid, err)
+				continue
+			}
+			qSender := extractQuotedSender(msgData)
+			qSegs := extractQuotedSegments(msgData)
+			qText := summarizeQuotedText(qSegs, fmt.Sprint(msgData["raw_message"]))
+			if qText != "" {
+				notes = append(notes, fmt.Sprintf("【引用 %s 的消息】%s", qSender, qText))
+			}
+			// 把被引用消息的媒体段并入当前提取列表（图片/视频/语音/文件全都能看到！）
+			segs = append(segs, qSegs...)
+			log.Printf("[Media] 已展开引用消息 id=%d sender=%s segs=%d", rid, qSender, len(qSegs))
+		}
+	}
+
+	// 2. 逐段提取图片、视频、语音、群/私聊文件
+	for _, seg := range segs {
+		switch seg.Type {
+		case "image":
+			if len(bundle.Images) >= maxImages {
+				continue
+			}
+			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, 10<<20)
+			if !ok || len(data) == 0 {
+				continue
+			}
+			if !strings.HasPrefix(mime, "image/") {
+				mime = detectImageMime(data)
+			}
+			subType := strings.TrimSpace(fmt.Sprint(seg.Data["sub_type"]))
+			sum := sha256.Sum256(data)
+			bundle.Images = append(bundle.Images, ImageItem{
+				Hash:   hex.EncodeToString(sum[:8]),
+				Data:   data,
+				Mime:   mime,
+				IsMeme: subType == "1" || subType == "1.0",
+			})
+
+		case "video":
+			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, maxMediaBytes*2)
+			if !ok || len(data) == 0 {
+				notes = append(notes, "[收到视频，但 NapCat 未能拉取到视频文件数据]")
+				continue
+			}
+			comp, cMime, err := prepareMediaForLLM(ctx, data, "video", mime, maxMediaBytes)
+			if err != nil {
+				notes = append(notes, fmt.Sprintf("[收到视频，处理失败：%v]", err))
+				continue
+			}
+			bundle.Media = append(bundle.Media, MediaItem{Kind: "video", Mime: cMime, Data: comp})
+			log.Printf("[Media] 已拉取视频 (%d KB -> %d KB, %s)", len(data)/1024, len(comp)/1024, cMime)
+
+		case "record":
+			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, maxMediaBytes)
+			if !ok || len(data) == 0 {
+				notes = append(notes, "[收到语音，但未能拉取到音频文件]")
+				continue
+			}
+			comp, cMime, err := prepareMediaForLLM(ctx, data, "audio", mime, maxMediaBytes)
+			if err != nil {
+				notes = append(notes, fmt.Sprintf("[收到语音，转码失败：%v]", err))
+				continue
+			}
+			bundle.Media = append(bundle.Media, MediaItem{Kind: "audio", Mime: cMime, Data: comp})
+			log.Printf("[Media] 已拉取语音 (%d KB -> %d KB, %s)", len(data)/1024, len(comp)/1024, cMime)
+
+		case "file":
+			fname := strField(seg.Data, "file", "name")
+			ext := strings.ToLower(filepath.Ext(fname))
+			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, maxMediaBytes*2)
+			if !ok || len(data) == 0 {
+				notes = append(notes, fmt.Sprintf("[收到文件 %s，但未能拉取到文件内容]", fname))
+				continue
+			}
+			switch ext {
+			case ".mp4", ".mov", ".webm", ".mkv", ".m4v":
+				if comp, cMime, err := prepareMediaForLLM(ctx, data, "video", mime, maxMediaBytes); err == nil {
+					bundle.Media = append(bundle.Media, MediaItem{Kind: "video", Mime: cMime, Data: comp})
+				}
+			case ".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".amr":
+				if comp, cMime, err := prepareMediaForLLM(ctx, data, "audio", mime, maxMediaBytes); err == nil {
+					bundle.Media = append(bundle.Media, MediaItem{Kind: "audio", Mime: cMime, Data: comp})
+				}
+			case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+				if len(bundle.Images) < maxImages {
+					sum := sha256.Sum256(data)
+					bundle.Images = append(bundle.Images, ImageItem{
+						Hash: hex.EncodeToString(sum[:8]), Data: data, Mime: detectImageMime(data),
+					})
+				}
+			case ".txt", ".md", ".json", ".yaml", ".yml", ".py", ".go", ".js", ".ts", ".log", ".csv", ".ini", ".toml", ".sh", ".html", ".css", ".xml":
+				preview := string(data)
+				if r := []rune(preview); len(r) > 3000 {
+					preview = string(r[:3000]) + "\n…（文件内容过长已截断）"
+				}
+				notes = append(notes, fmt.Sprintf("【收到文本文件 %s】\n%s", fname, preview))
+			default:
+				notes = append(notes, fmt.Sprintf("[收到文件 %s (%.1f KB)]", fname, float64(len(data))/1024.0))
+			}
+		}
+	}
+
+	bundle.ExtraNote = strings.Join(notes, "\n")
+	return bundle
+}
+
+// ExtractOneBotImages 兼容旧调用，只返回图片列表。
+func ExtractOneBotImages(ctx context.Context, rawSegs json.RawMessage, maxImages int) []ImageItem {
+	return ExtractInboundBundle(ctx, nil, 0, "", rawSegs, maxImages, 18).Images
+}
+
+func strField(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s != "" && s != "<nil>" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func extractQuotedSender(msgData map[string]any) string {
+	if sm, ok := msgData["sender"].(map[string]any); ok {
+		if card := strField(sm, "card"); card != "" {
+			return card
+		}
+		if nick := strField(sm, "nickname"); nick != "" {
+			return nick
+		}
+	}
+	return "群友"
+}
+
+func extractQuotedSegments(msgData map[string]any) []rawSegment {
+	raw, ok := msgData["message"]
+	if !ok || raw == nil {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var segs []rawSegment
+	_ = json.Unmarshal(b, &segs)
+	return segs
+}
+
+func summarizeQuotedText(segs []rawSegment, fallbackRaw string) string {
+	var parts []string
+	for _, s := range segs {
+		switch s.Type {
+		case "text":
+			if t := strField(s.Data, "text"); t != "" {
+				parts = append(parts, t)
+			}
+		case "image":
+			parts = append(parts, "[图片]")
+		case "video":
+			parts = append(parts, "[视频]")
+		case "record":
+			parts = append(parts, "[语音]")
+		case "file":
+			parts = append(parts, "[文件:"+strField(s.Data, "file", "name")+"]")
+		}
+	}
+	out := strings.TrimSpace(strings.Join(parts, " "))
+	if out == "" && fallbackRaw != "" && fallbackRaw != "<nil>" {
+		out = fallbackRaw
+	}
+	if r := []rune(out); len(r) > 200 {
+		out = string(r[:200]) + "…"
+	}
+	return out
+}
+
+// fetchSegmentBytes 依次尝试：1) segment.url 直下；2) 本地可读路径；3) NapCat get_file (base64/url/file)；4) 群文件 get_group_file_url。
+func fetchSegmentBytes(
+	ctx context.Context,
+	client *http.Client,
+	fetcher OneBotFetcher,
+	groupID int64,
+	data map[string]any,
+	maxBytes int64,
+) ([]byte, string, bool) {
+	// 1. 直接 HTTP URL
+	if u := strField(data, "url"); strings.HasPrefix(u, "http") {
+		if b, mime, err := downloadBytes(ctx, client, u, maxBytes); err == nil && len(b) > 0 {
+			return b, mime, true
+		}
+	}
+	// 2. 本地文件可读（宿主机同路径）
+	if lp := strField(data, "path", "file"); lp != "" && !strings.HasPrefix(lp, "http") {
+		if info, err := os.Stat(lp); err == nil && !info.IsDir() && info.Size() > 0 && info.Size() <= maxBytes {
+			if b, err := os.ReadFile(lp); err == nil {
+				return b, http.DetectContentType(b), true
+			}
+		}
+	}
+	if fetcher == nil {
+		return nil, "", false
+	}
+	// 3. 调用 NapCat get_file
+	fileID := strField(data, "file_id", "file")
+	if fileID != "" {
+		if res, err := fetcher.GetFile(ctx, fileID); err == nil && res != nil {
+			if b64 := strField(res, "base64"); b64 != "" {
+				if raw, err := base64.StdEncoding.DecodeString(b64); err == nil && len(raw) > 0 {
+					return raw, http.DetectContentType(raw), true
+				}
+			}
+			if u := strField(res, "url"); strings.HasPrefix(u, "http") {
+				if b, mime, err := downloadBytes(ctx, client, u, maxBytes); err == nil && len(b) > 0 {
+					return b, mime, true
+				}
+			}
+			if lp := strField(res, "file"); lp != "" {
+				if info, err := os.Stat(lp); err == nil && !info.IsDir() && info.Size() > 0 && info.Size() <= maxBytes {
+					if b, err := os.ReadFile(lp); err == nil {
+						return b, http.DetectContentType(b), true
+					}
+				}
+			}
+		}
+	}
+	// 4. 群文件专用直链兜底
+	if groupID > 0 && fileID != "" {
+		var busid int64
+		if bv := strField(data, "busid"); bv != "" {
+			busid, _ = strconv.ParseInt(strings.TrimSuffix(bv, ".0"), 10, 64)
+		}
+		if u, err := fetcher.GetGroupFileURL(ctx, groupID, fileID, busid); err == nil && strings.HasPrefix(u, "http") {
+			if b, mime, err := downloadBytes(ctx, client, u, maxBytes); err == nil && len(b) > 0 {
+				return b, mime, true
+			}
+		}
+	}
+	return nil, "", false
+}
+
+func downloadBytes(ctx context.Context, client *http.Client, targetURL string, maxBytes int64) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return nil, "", err
+	}
+	mime := resp.Header.Get("Content-Type")
+	if idx := strings.IndexByte(mime, ';'); idx > 0 {
+		mime = mime[:idx]
+	}
+	return data, strings.TrimSpace(mime), nil
+}
+
+func detectImageMime(data []byte) string {
+	mime := http.DetectContentType(data)
+	if strings.HasPrefix(mime, "image/") {
+		return mime
+	}
+	return "image/jpeg"
+}
+
+// prepareMediaForLLM 若视频/音频超过 maxBytes 或为 .amr/.silk 等不常见格式，调用宿主 ffmpeg 轻量压制转码。
+func prepareMediaForLLM(ctx context.Context, raw []byte, kind, mime string, maxBytes int64) ([]byte, string, error) {
+	if kind == "video" {
+		if int64(len(raw)) <= maxBytes && (strings.Contains(mime, "mp4") || strings.Contains(mime, "webm") || strings.Contains(mime, "quicktime")) {
+			return raw, "video/mp4", nil
+		}
+		ffmpeg, err := exec.LookPath("ffmpeg")
+		if err != nil {
+			if int64(len(raw)) <= maxBytes {
+				return raw, "video/mp4", nil
+			}
+			return nil, "", fmt.Errorf("视频超过上限且缺少 ffmpeg")
+		}
+		tmpIn, err := os.CreateTemp("", "youye_vid_in_*")
+		if err != nil {
+			return nil, "", err
+		}
+		inPath := tmpIn.Name()
+		_, _ = tmpIn.Write(raw)
+		tmpIn.Close()
+		defer os.Remove(inPath)
+		outPath := inPath + ".mp4"
+		defer os.Remove(outPath)
+
+		tctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(tctx, ffmpeg, "-y", "-v", "error", "-i", inPath,
+			"-vf", "scale='min(640,iw)':-2", "-r", "2",
+			"-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+			"-c:a", "aac", "-b:a", "64k", "-ac", "1", "-movflags", "+faststart", outPath)
+		if err := cmd.Run(); err != nil {
+			return nil, "", err
+		}
+		out, err := os.ReadFile(outPath)
+		return out, "video/mp4", err
+	}
+
+	// audio
+	if int64(len(raw)) <= maxBytes && (strings.Contains(mime, "mpeg") || strings.Contains(mime, "mp3") || strings.Contains(mime, "wav") || strings.Contains(mime, "ogg")) {
+		m := "audio/mp3"
+		if strings.Contains(mime, "wav") {
+			m = "audio/wav"
+		} else if strings.Contains(mime, "ogg") {
+			m = "audio/ogg"
+		}
+		return raw, m, nil
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return raw, "audio/mp3", nil
+	}
+	tmpIn, err := os.CreateTemp("", "youye_aud_in_*")
+	if err != nil {
+		return nil, "", err
+	}
+	inPath := tmpIn.Name()
+	_, _ = tmpIn.Write(raw)
+	tmpIn.Close()
+	defer os.Remove(inPath)
+	outPath := inPath + ".mp3"
+	defer os.Remove(outPath)
+
+	tctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, ffmpeg, "-y", "-v", "error", "-i", inPath,
+		"-vn", "-ac", "1", "-ar", "22050", "-b:a", "64k", outPath)
+	if err := cmd.Run(); err != nil {
+		return nil, "", err
+	}
+	out, err := os.ReadFile(outPath)
+	return out, "audio/mp3", err
+}
+
+type cachedMedia struct {
+	Text    string
+	Channel string
+}
+
+// VisionFallbackAnalyzer 实现全能媒体解析器：
+// - 图片缓存 + 视觉模型二次识图；
+// - 视频/语音按当前激活线路（支持 /切换模型 与熔断联动）走 3 层瀑布流：
+//   1) Gemini 原生 v1beta/models/{model}:generateContent (inline_data)；
+//   2) 网关未开放 v1beta 时自动兼容 OpenAI /v1/chat/completions 多模态格式；
+//   3) 备线（DeepSeek）或原生均不可用时，视频自动走 ffmpeg 抽 4 帧给视觉模型兜底。
+type VisionFallbackAnalyzer struct {
+	cfg    *config.Config
+	client *http.Client
+
+	mu         sync.RWMutex
+	cache      map[string]string
+	mediaCache map[string]cachedMedia
+}
+
+func NewVisionFallbackAnalyzer(cfg *config.Config) *VisionFallbackAnalyzer {
+	return &VisionFallbackAnalyzer{
+		cfg:        cfg,
+		client:     &http.Client{Timeout: 60 * time.Second},
+		cache:      map[string]string{},
+		mediaCache: map[string]cachedMedia{},
+	}
+}
+
+func (a *VisionFallbackAnalyzer) LookupImageCache(hash string) (string, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	v, ok := a.cache[hash]
+	return v, ok
+}
+
+func (a *VisionFallbackAnalyzer) DescribeImage(ctx context.Context, img ImageItem) (string, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.API.ImageProcessURL), "/")
+	apiKey := strings.TrimSpace(a.cfg.API.ImageProcessAPIKey)
+	model := strings.TrimSpace(a.cfg.Model.Vision)
+	if baseURL == "" || apiKey == "" || model == "" {
+		return "", fmt.Errorf("vision fallback not configured")
+	}
+	mime := img.Mime
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	prompt := "用 30 字以内客观描述这张图片的主要画面与文字。"
+	if img.IsMeme {
+		prompt = "用 20 字以内客观描述这张表情包的画面动作和配文，不要替我下情绪结论。"
+	}
+	return a.callVisionSingle(ctx, baseURL, apiKey, model, prompt, mime, img.Data, img.Hash)
+}
+
+func (a *VisionFallbackAnalyzer) callVisionSingle(ctx context.Context, baseURL, apiKey, model, prompt, mime string, data []byte, cacheHash string) (string, error) {
+	payload := map[string]any{
+		"model":      model,
+		"max_tokens": 180,
+		"messages": []map[string]any{
+			{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "text", "text": prompt},
+					{"type": "image_url", "image_url": map[string]any{
+						"url": fmt.Sprintf("data:%s;base64,%s", mime, base64.StdEncoding.EncodeToString(data)),
+					}},
+				},
+			},
+		},
+	}
+	body, _ := json.Marshal(payload)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed); err != nil || len(parsed.Choices) == 0 {
+		return "", fmt.Errorf("vision decode failed")
+	}
+	desc := strings.TrimSpace(parsed.Choices[0].Message.Content)
+	if cacheHash != "" && desc != "" {
+		a.mu.Lock()
+		if len(a.cache) > 512 {
+			a.cache = map[string]string{}
+		}
+		a.cache[cacheHash] = desc
+		a.mu.Unlock()
+	}
+	return desc, nil
+}
+
+// AnalyzeNativeMedia 兼容旧签名：自动按当前 ActiveProfile 解析视频/语音。
+func (a *VisionFallbackAnalyzer) AnalyzeNativeMedia(ctx context.Context, item MediaItem) (string, error) {
+	primary, backup := a.cfg.PrimaryAndBackupRoutes()
+	route := primary
+	if a.cfg.ActiveProfile() == "backup" && backup.Model != "" {
+		route = backup
+	}
+	text, _, err := a.AnalyzeMedia(ctx, item, route)
+	return text, err
+}
+
+// AnalyzeMedia 按当前激活模型线路执行 3 层音视频解析瀑布流，并返回命中的渠道标签：
+// 1. Gemini原生(v1beta)：v1beta/models/{model}:generateContent (inline_data)
+// 2. OpenAI原生兼容：/v1/chat/completions 多模态格式（网关未开放 v1beta 时自动兼容）
+// 3. ffmpeg抽帧兜底：备线（如 DeepSeek）或原生均不可用时，视频抽 4 帧给视觉模型
+func (a *VisionFallbackAnalyzer) AnalyzeMedia(ctx context.Context, item MediaItem, route config.ModelRoute) (string, string, error) {
+	kind := strings.ToLower(strings.TrimSpace(item.Kind))
+	nativeSupported := (kind == "video" && route.Capabilities.NativeVideo) || (kind == "audio" && route.Capabilities.NativeAudio)
+	sum := sha256.Sum256(item.Data)
+	modeKey := "fallback"
+	if nativeSupported {
+		modeKey = "native:" + route.Model
+	}
+	ck := modeKey + ":" + kind + ":" + hex.EncodeToString(sum[:10])
+	a.mu.RLock()
+	if hit, ok := a.mediaCache[ck]; ok && hit.Text != "" {
+		a.mu.RUnlock()
+		return hit.Text, hit.Channel + "·缓存", nil
+	}
+	a.mu.RUnlock()
+
+	saveCache := func(text, ch string) {
+		if text == "" {
+			return
+		}
+		a.mu.Lock()
+		if len(a.mediaCache) > 256 {
+			a.mediaCache = map[string]cachedMedia{}
+		}
+		a.mediaCache[ck] = cachedMedia{Text: text, Channel: ch}
+		a.mu.Unlock()
+	}
+
+	if !nativeSupported {
+		log.Printf("[Media] 当前模型 %s 不支持原生%s，走非原生兜底", route.Model, kind)
+		if kind == "video" {
+			text, err := a.AnalyzeVideo(ctx, item)
+			if err == nil {
+				saveCache(text, "ffmpeg抽帧兜底")
+			}
+			return text, "ffmpeg抽帧兜底", err
+		}
+		text, err := a.TranscribeAudio(ctx, item)
+		return text, "非原生语音", err
+	}
+
+	prompt := "请仔细看这段视频（含画面与声音），用简洁客观的中文概括：1)画面主体、动作与变化；2)听清的对白、歌词或画面文字（没听清别编）；3)背景音或语气氛围。总计120字以内。"
+	if kind == "audio" {
+		prompt = "请仔细听这段音频，用简洁客观的中文说明：1)是说话、唱歌还是音乐；2)听清的说话内容或歌词（没听清别编）；3)声音语气与背景音。总计100字以内。"
+	}
+
+	// Tier 1: Gemini 原生 v1beta inline_data
+	text, v1Err := callGeminiV1BetaInline(ctx, a.client, route.BaseURL, route.APIKey, route.Model, item.Mime, item.Data, prompt)
+	if v1Err == nil && strings.TrimSpace(text) != "" {
+		saveCache(text, "Gemini原生(v1beta)")
+		return text, "Gemini原生(v1beta)", nil
+	}
+
+	// Tier 2: 网关未开放 v1beta 时，回退 OpenAI 兼容多模态格式（1:1 对齐 Python media_native.py）
+	log.Printf("[Media] Gemini v1beta %s 不可用 (%v)，尝试 OpenAI 兼容多模态格式 (model=%s)", kind, v1Err, route.Model)
+	oaiText, oaiErr := callOpenAINativeMedia(ctx, a.client, route.BaseURL, route.APIKey, route.Model, kind, item.Mime, item.Data, prompt)
+	if oaiErr == nil && strings.TrimSpace(oaiText) != "" {
+		saveCache(oaiText, "OpenAI原生兼容")
+		return oaiText, "OpenAI原生兼容", nil
+	}
+
+	// Tier 3: 原生均失败时降级本地抽帧兜底
+	log.Printf("[Media] 原生 %s 渠道均失败 (v1beta=%v | openai=%v)，降级本地兜底", kind, v1Err, oaiErr)
+	if kind == "video" {
+		fbText, fbErr := a.AnalyzeVideo(ctx, item)
+		if fbErr == nil {
+			saveCache(fbText, "ffmpeg抽帧兜底")
+		}
+		return fbText, "ffmpeg抽帧兜底", fbErr
+	}
+	return "", "原生失败", fmt.Errorf("v1beta=%v; openai=%v", v1Err, oaiErr)
+}
+
+func callOpenAINativeMedia(ctx context.Context, client *http.Client, baseURL, apiKey, model, kind, mime string, data []byte, prompt string) (string, error) {
+	b64 := base64.StdEncoding.EncodeToString(data)
+	var mediaBlock map[string]any
+	if kind == "audio" {
+		shortFmt := "mp3"
+		if strings.Contains(strings.ToLower(mime), "wav") {
+			shortFmt = "wav"
+		}
+		mediaBlock = map[string]any{
+			"type": "input_audio",
+			"input_audio": map[string]any{
+				"data":   b64,
+				"format": shortFmt,
+			},
+		}
+	} else {
+		if mime == "" {
+			mime = "video/mp4"
+		}
+		mediaBlock = map[string]any{
+			"type": "image_url",
+			"image_url": map[string]any{
+				"url": fmt.Sprintf("data:%s;base64,%s", mime, b64),
+			},
+		}
+	}
+	payload := map[string]any{
+		"model":       model,
+		"temperature": 0.2,
+		"max_tokens":  600,
+		"messages": []map[string]any{
+			{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "text", "text": prompt},
+					mediaBlock,
+				},
+			},
+		},
+	}
+	body, _ := json.Marshal(payload)
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return "", fmt.Errorf("openai media HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		return "", fmt.Errorf("empty openai media response")
+	}
+	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+}
+
+func callGeminiV1BetaInline(ctx context.Context, client *http.Client, baseURL, apiKey, model, mime string, data []byte, prompt string) (string, error) {
+	root := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	root = strings.TrimSuffix(root, "/v1")
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", root, model)
+	payload := map[string]any{
+		"contents": []map[string]any{
+			{
+				"role": "user",
+				"parts": []map[string]any{
+					{"inline_data": map[string]any{
+						"mime_type": mime,
+						"data":      base64.StdEncoding.EncodeToString(data),
+					}},
+					{"text": prompt},
+				},
+			},
+		},
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("x-goog-api-key", apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return "", fmt.Errorf("v1beta HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&parsed); err != nil {
+		return "", err
+	}
+	var out []string
+	if len(parsed.Candidates) > 0 {
+		for _, p := range parsed.Candidates[0].Content.Parts {
+			if t := strings.TrimSpace(p.Text); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return "", fmt.Errorf("empty v1beta response")
+	}
+	return strings.Join(out, "\n"), nil
+}
+
+func (a *VisionFallbackAnalyzer) TranscribeAudio(_ context.Context, _ MediaItem) (string, error) {
+	return "", fmt.Errorf("当前备线不支持原生语音且未配置本地 Whisper，切回 Gemini 主线可原生听语音")
+}
+
+// AnalyzeVideo 非原生视频线路（例如 DeepSeek）兜底：用 ffmpeg 抽取 4 帧关键画面交给视觉模型概括。
+func (a *VisionFallbackAnalyzer) AnalyzeVideo(ctx context.Context, item MediaItem) (string, error) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return "", fmt.Errorf("未安装 ffmpeg，无法对非原生模型抽帧解析视频")
+	}
+	tmpDir, err := os.MkdirTemp("", "youye_frames_*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmpDir)
+	inPath := filepath.Join(tmpDir, "in.mp4")
+	if err := os.WriteFile(inPath, item.Data, 0o600); err != nil {
+		return "", err
+	}
+	tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, ffmpeg, "-y", "-v", "error", "-i", inPath,
+		"-vf", "fps=0.5,scale='min(640,iw)':-2", "-frames:v", "4", filepath.Join(tmpDir, "f_%02d.jpg"))
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	matches, _ := filepath.Glob(filepath.Join(tmpDir, "f_*.jpg"))
+	if len(matches) == 0 {
+		return "", fmt.Errorf("视频抽帧为空")
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.API.ImageProcessURL), "/")
+	apiKey := strings.TrimSpace(a.cfg.API.ImageProcessAPIKey)
+	model := strings.TrimSpace(a.cfg.Model.Vision)
+	if baseURL == "" || apiKey == "" || model == "" {
+		return "", fmt.Errorf("未配置视觉兜底模型")
+	}
+	parts := []map[string]any{{"type": "text", "text": "以下是同一段短视频按时间顺序抽取的几张关键帧，请用80字以内概括视频发生了什么画面和内容。"}}
+	for _, fp := range matches {
+		b, err := os.ReadFile(fp)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		parts = append(parts, map[string]any{
+			"type": "image_url",
+			"image_url": map[string]any{
+				"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(b),
+			},
+		})
+	}
+	payload := map[string]any{
+		"model":      model,
+		"max_tokens": 200,
+		"messages":   []map[string]any{{"role": "user", "content": parts}},
+	}
+	body, _ := json.Marshal(payload)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed); err != nil || len(parsed.Choices) == 0 {
+		return "", fmt.Errorf("video keyframes vision decode failed")
+	}
+	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+}

@@ -1,0 +1,108 @@
+package chatctx
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func TestBuildMessagesUniversalKVCacheAndIceBreak(t *testing.T) {
+	a := NewAssembler(8000, 0.65)
+	msgs := a.BuildMessages(AssembleInput{
+		ChatID:       "1057020972",
+		StaticSystem: "静态人设\n\n静态规则",
+		History: []HistoryEntry{
+			{Role: "user", Content: "旧问题1", Time: "2026年12月07日20:00"},
+			{Role: "assistant", Content: "旧回答1", Time: "2026年12月07日20:01"},
+		},
+		CurrentText: "人家才没有在等你呢",
+		CurrentTime: "2026年12月07日20:05",
+		Dynamic: DynamicContext{
+			Notebook: "答应主人早点睡",
+			Diaries:  []string{"昨天主人去滑雪了"},
+		},
+	})
+
+	// 整个 messages 数组只能有 index 0 唯一一条静态 system
+	sysCount := 0
+	for i, m := range msgs {
+		if m.Role == "system" {
+			sysCount++
+			if i != 0 {
+				t.Fatalf("system message must only be at index 0, found at %d", i)
+			}
+		}
+	}
+	if sysCount != 1 {
+		t.Fatalf("expected exactly 1 system message, got %d", sysCount)
+	}
+	lastTxt, _ := msgs[len(msgs)-1].Content.(string)
+	if !strings.Contains(lastTxt, "<background_reference") || !strings.Contains(lastTxt, "<current_message>") {
+		t.Fatalf("expected XML isolation in trailing user message, got:\n%s", lastTxt)
+	}
+	if !strings.Contains(lastTxt, "昨天主人去滑雪了") || !strings.Contains(lastTxt, "人家才没有在等你呢") {
+		t.Fatalf("missing diary or current message in trailing user message")
+	}
+
+	// 破冰模式保留全部历史，不丢弃最后一条
+	iceMsgs := a.BuildMessages(AssembleInput{
+		ChatID:       "309168793",
+		StaticSystem: "静态人设",
+		History: []HistoryEntry{
+			{Role: "user", Content: "最后一条真实聊天"},
+		},
+		IceBreak: true,
+		Dynamic:  DynamicContext{IceBreakPrompt: "--- 破冰模式指令 ---"},
+	})
+	if len(iceMsgs) != 3 {
+		t.Fatalf("expected [system, user(hist), user(ice_break)], got %d", len(iceMsgs))
+	}
+	if iceMsgs[1].Content != "最后一条真实聊天" {
+		t.Fatalf("ice break should retain all real history, got %v", iceMsgs[1].Content)
+	}
+}
+
+func TestAnchoredHistoryWindowPreservesPrefix(t *testing.T) {
+	a := NewAssembler(1200, 0.65)
+	var hist []HistoryEntry
+	for i := 0; i < 20; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		hist = append(hist, HistoryEntry{
+			Role:    role,
+			Content: fmt.Sprintf("第%d条%s", i, strings.Repeat("历史聊天内容", 30)),
+		})
+	}
+	m1 := a.BuildMessages(AssembleInput{ChatID: "G1", StaticSystem: "sys", History: hist[:14], CurrentText: "q1"})
+	m2 := a.BuildMessages(AssembleInput{ChatID: "G1", StaticSystem: "sys", History: hist[:15], CurrentText: "q2"})
+	if len(m1) >= 16 {
+		t.Fatalf("expected budget trim, got %d msgs", len(m1))
+	}
+	// 新增 1 条后仍在 budget 内，锚定起点保持不变（保 KV Cache 命中）
+	if m1[1].Content != m2[1].Content {
+		t.Fatalf("expected anchored first history message unchanged, got %v vs %v", m1[1].Content, m2[1].Content)
+	}
+}
+
+func TestSummarizeToolResultForHistory(t *testing.T) {
+	big, _ := json.Marshal(map[string]any{
+		"success": true,
+		"content": strings.Repeat("搜索结果正文详情", 2000),
+	})
+	summary := SummarizeToolResultForHistory(string(big), "search_web", 360)
+	if len([]rune(summary)) > 420 {
+		t.Fatalf("expected compact summary <= 420 runes, got %d", len([]rune(summary)))
+	}
+	if !strings.Contains(summary, "search_web") || !strings.Contains(summary, "历史摘要") {
+		t.Fatalf("unexpected summary format: %q", summary)
+	}
+	// 大量空白折叠后短于 limit 时绝不能发生切片越界 panic
+	ws := "hello" + strings.Repeat("   \n\t  ", 200) + "world"
+	wsSummary := SummarizeToolResultForHistory(ws, "raw", 360)
+	if !strings.Contains(wsSummary, "hello world") {
+		t.Fatalf("unexpected whitespace summary: %q", wsSummary)
+	}
+}

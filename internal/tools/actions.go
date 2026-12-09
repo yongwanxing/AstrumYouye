@@ -1,0 +1,383 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"AstrumYouye/internal/config"
+	"AstrumYouye/internal/gateway"
+	"AstrumYouye/internal/memory"
+)
+
+// ActionDeps 汇聚动作类工具所需的网关、存储与安全开关。
+type ActionDeps struct {
+	Config      *config.Config
+	Gateway     *gateway.OneBotGateway
+	Memory      *memory.Store
+	ImageStore  *ImageIndexStore
+	ProjectRoot string
+	NoNapCat    bool
+}
+
+// RegisterActionTools 注册画图（含强制自设参考图）、发图/发文件、戳一戳、记忆用户画像、定时提醒、打卡/点赞与仅限主人的 Shell 工具。
+func RegisterActionTools(reg *Registry, deps ActionDeps) {
+	// 1. generate_image（1:1 复刻强制自设图 assets/youye/1.jpg、群友人设图、自动参考图与 /images/edits multipart 图生图）
+	reg.Register(Spec{
+		Name:        "generate_image",
+		Description: "根据画面描述生成或编辑图片，自动强制附带幽夜自设参考图/群友人设图走图生图，保存到 output 目录并自动发送到当前聊天。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"prompt":      map[string]any{"type": "string", "description": "详细的画面描述（含风格、人物外貌、光线、构图）"},
+				"size":        map[string]any{"type": "string", "description": "分辨率，默认 1024x1024"},
+				"image_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：参考图路径或 [img:XXX] 索引列表（最多 4 张）"},
+				"target_user": map[string]any{"type": "string", "description": "可选：要画某位群友的自设形象时传对方 QQ 号或昵称，自动附带其人设图"},
+			},
+			"required": []string{"prompt"},
+		},
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
+			return runGenerateImage(ctx, deps, tc, rawArgs)
+		},
+	})
+
+	// 2. send_qq_file（支持图片、[img:XXX] 索引、以及下载的歌曲/音频/普通文件，经白名单目录 + 防火墙发送）
+	reg.Register(Spec{
+		Name:        "send_qq_file",
+		Description: "发送项目白名单目录（output / assets / data/stickers / data/image_store）中的本地图片、音频或文件到当前聊天，支持 [img:XXX] 索引。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"file_path": map[string]any{"type": "string", "description": "相对或绝对文件路径，或 [img:XXX] 索引"},
+			},
+			"required": []string{"file_path"},
+		},
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
+			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				return ToolResult{Success: false, Error: "sandbox_mode", Content: "当前处于沙盒模式，不向 QQ 发送文件。"}
+			}
+			var args struct {
+				FilePath string `json:"file_path"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			target := strings.TrimSpace(args.FilePath)
+			if deps.ImageStore != nil {
+				if idxPath := deps.ImageStore.Resolve(tc.ChatID, target); idxPath != "" {
+					target = idxPath
+				}
+			}
+			resolved, err := resolveSafeProjectFile(deps.ProjectRoot, target)
+			if err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: "拒绝发送该路径：" + err.Error()}
+			}
+			ext := strings.ToLower(filepath.Ext(resolved))
+			switch ext {
+			case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp":
+				if err := deps.Gateway.SendLocalImage(ctx, tc.ChatID, tc.Mode, resolved, 0); err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "发送图片失败：" + err.Error()}
+				}
+				return ToolResult{Success: true, Content: "图片已发送：" + filepath.Base(resolved)}
+			default:
+				if err := deps.Gateway.SendLocalFile(ctx, tc.ChatID, tc.Mode, resolved, filepath.Base(resolved)); err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "发送文件失败：" + err.Error()}
+				}
+				return ToolResult{Success: true, Content: "文件已发送：" + filepath.Base(resolved)}
+			}
+		},
+	})
+
+	// 3. poke_user（群聊/私聊戳一戳，支持填 QQ 号或群友昵称/外号，经出站防火墙校验）
+	reg.Register(Spec{
+		Name:        "poke_user",
+		Description: "在当前群聊或私聊里戳一戳指定 QQ 号或昵称/外号的群友或主人。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"user_id": map[string]any{"type": "string", "description": "目标 QQ 号（群聊里也可直接填群友昵称、群名片或外号）"},
+			},
+			"required": []string{"user_id"},
+		},
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
+			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				return ToolResult{Success: true, Content: "（沙盒模式模拟戳了戳对方）"}
+			}
+			if deps.Gateway.AllowSend != nil && !deps.Gateway.AllowSend(tc.ChatID, tc.Mode) {
+				return ToolResult{Success: false, Error: "firewall", Content: "出站防火墙拦截了本次戳一戳"}
+			}
+			var args struct {
+				UserID any `json:"user_id"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			rawTarget := strings.TrimSpace(fmt.Sprint(args.UserID))
+			uid, err := strconv.ParseInt(rawTarget, 10, 64)
+			if (err != nil || uid <= 0) && tc.Mode == "group" {
+				if gid, gerr := strconv.ParseInt(tc.ChatID, 10, 64); gerr == nil && gid > 0 {
+					if matched, merr := resolveMemberInGroup(ctx, deps, gid, rawTarget); merr == nil && len(matched) > 0 {
+						uid = matched[0].Member.UserID
+						err = nil
+					}
+				}
+			}
+			if err != nil || uid <= 0 {
+				return ToolResult{Success: false, Error: "invalid_user_id", Content: "没找到对应的目标 QQ 号，可以先调用 list_group_members 查一下名单"}
+			}
+			action := "friend_poke"
+			params := map[string]any{"user_id": uid}
+			if tc.Mode == "group" {
+				gid, err := strconv.ParseInt(tc.ChatID, 10, 64)
+				if err != nil {
+					return ToolResult{Success: false, Error: "invalid_group_id", Content: "无效群号"}
+				}
+				action = "send_poke"
+				params["group_id"] = gid
+			}
+			if resp, err := deps.Gateway.Call(ctx, action, params, 8*time.Second); err != nil || (resp.Status != "ok" && resp.Retcode != 0) {
+				// 兜底尝试 group_poke / friend_poke
+				fallbackAction := "friend_poke"
+				if tc.Mode == "group" {
+					fallbackAction = "group_poke"
+				}
+				if fallbackAction != action {
+					if resp2, err2 := deps.Gateway.Call(ctx, fallbackAction, params, 8*time.Second); err2 == nil && (resp2.Status == "ok" || resp2.Retcode == 0) {
+						return ToolResult{Success: true, Content: fmt.Sprintf("已经戳了戳 %d 啦！", uid)}
+					}
+				}
+				errMsg := "接口返回失败"
+				if err != nil {
+					errMsg = err.Error()
+				} else {
+					errMsg = fmt.Sprintf("status=%s retcode=%d", resp.Status, resp.Retcode)
+				}
+				return ToolResult{Success: false, Error: errMsg, Content: "戳一戳失败：" + errMsg}
+			}
+			return ToolResult{Success: true, Content: fmt.Sprintf("已经戳了戳 %d 啦！", uid)}
+		},
+	})
+
+	// 3b. list_group_members & at_group_member（群成员名单查看 + 智能查 QQ 艾特）
+	registerGroupMemberTools(reg, deps)
+
+	// 4. remember_user_profile（实时沉淀群友/主人喜好、忌口、生日、特征进 SQLite）
+	reg.Register(Spec{
+		Name:        "remember_user_profile",
+		Description: "把群友或主人的重要信息（生日、喜好、忌口、特点或事实）长期记入 SQLite 档案。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"user_id":    map[string]any{"type": "string", "description": "对方 QQ 号"},
+				"name":       map[string]any{"type": "string", "description": "对方昵称"},
+				"birthday":   map[string]any{"type": "string", "description": "可选：生日 MM-DD"},
+				"preference": map[string]any{"type": "string", "description": "可选：新增一条喜好"},
+				"dislike":    map[string]any{"type": "string", "description": "可选：新增一条忌口/雷点"},
+				"fact":       map[string]any{"type": "string", "description": "可选：新增一条印象或事实"},
+			},
+			"required": []string{"user_id"},
+		},
+		Handler: func(_ context.Context, tc ToolContext, rawArgs string) ToolResult {
+			if deps.Memory == nil {
+				return ToolResult{Success: false, Error: "no_memory", Content: "记忆库未就绪"}
+			}
+			var args struct {
+				UserID     string `json:"user_id"`
+				Name       string `json:"name"`
+				Birthday   string `json:"birthday"`
+				Preference string `json:"preference"`
+				Dislike    string `json:"dislike"`
+				Fact       string `json:"fact"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			uid := strings.TrimSpace(args.UserID)
+			if uid == "" {
+				return ToolResult{Success: false, Error: "missing_user_id", Content: "缺少用户 QQ 号"}
+			}
+			scope := "group:" + tc.ChatID
+			if tc.Mode != "group" {
+				scope = "private:" + tc.ChatID
+			}
+			key := scope + ":" + uid
+			p := memory.UserProfile{
+				ProfileKey:       key,
+				UserID:           uid,
+				Scope:            scope,
+				PrimaryName:      strings.TrimSpace(args.Name),
+				Birthday:         strings.TrimSpace(args.Birthday),
+				InteractionCount: 1,
+				LastSeen:         time.Now().Format("2006-01-02 15:04:05"),
+			}
+			if list, err := deps.Memory.ListProfiles(scope, 200); err == nil {
+				for _, old := range list {
+					if old.UserID == uid {
+						p = old
+						if args.Name != "" {
+							p.PrimaryName = strings.TrimSpace(args.Name)
+						}
+						if args.Birthday != "" {
+							p.Birthday = strings.TrimSpace(args.Birthday)
+						}
+						p.InteractionCount++
+						p.LastSeen = time.Now().Format("2006-01-02 15:04:05")
+						break
+					}
+				}
+			}
+			appendUnique := func(sl []string, v string) []string {
+				v = strings.TrimSpace(v)
+				if v == "" {
+					return sl
+				}
+				for _, ex := range sl {
+					if ex == v {
+						return sl
+					}
+				}
+				return append(sl, v)
+			}
+			p.Preferences = appendUnique(p.Preferences, args.Preference)
+			p.Dislikes = appendUnique(p.Dislikes, args.Dislike)
+			p.Facts = appendUnique(p.Facts, args.Fact)
+			if err := deps.Memory.UpsertProfile(p); err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: "更新档案失败：" + err.Error()}
+			}
+			return ToolResult{Success: true, Content: "已经认真记进档案本里啦！"}
+		},
+	})
+
+	// 5. set_reminder（轻量进程内定时提醒，到点通过防火墙发回原会话）
+	reg.Register(Spec{
+		Name:        "set_reminder",
+		Description: "设置一个定时提醒，在指定秒数或分钟后自动提醒当前会话。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"delay_seconds": map[string]any{"type": "integer", "description": "延迟秒数（10 到 86400）"},
+				"message":       map[string]any{"type": "string", "description": "到点提醒的内容"},
+			},
+			"required": []string{"delay_seconds", "message"},
+		},
+		Handler: func(_ context.Context, tc ToolContext, rawArgs string) ToolResult {
+			var args struct {
+				DelaySeconds int    `json:"delay_seconds"`
+				Message      string `json:"message"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			if args.DelaySeconds < 5 || args.DelaySeconds > 86400 {
+				return ToolResult{Success: false, Error: "invalid_delay", Content: "提醒时长需在 5 秒到 24 小时之间"}
+			}
+			msg := strings.TrimSpace(args.Message)
+			if msg == "" {
+				return ToolResult{Success: false, Error: "missing_message", Content: "提醒内容不能为空"}
+			}
+			if deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				chatID, mode := tc.ChatID, tc.Mode
+				time.AfterFunc(time.Duration(args.DelaySeconds)*time.Second, func() {
+					_ = deps.Gateway.SendText(context.Background(), chatID, mode, "⏰ 幽夜定时提醒："+msg)
+				})
+			}
+			due := time.Now().Add(time.Duration(args.DelaySeconds) * time.Second).Format("15:04:05")
+			return ToolResult{Success: true, Content: fmt.Sprintf("记好啦！会在 %s（%d 秒后）提醒你：%s", due, args.DelaySeconds, msg)}
+		},
+	})
+
+	// 6. run_bash（严格仅限主人私聊/授权群调用，沙盒禁跑，20 秒超时 + 输出截断）
+	reg.Register(Spec{
+		Name:        "run_bash",
+		Description: "仅限主人使用：在宿主机执行只读/诊断类 Shell 命令（20 秒超时）。非主人调用将被拒绝。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command": map[string]any{"type": "string", "description": "要执行的命令"},
+			},
+			"required": []string{"command"},
+		},
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
+			if !tc.IsMaster {
+				return ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能让我执行系统命令哦！"}
+			}
+			if deps.NoNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				return ToolResult{Success: false, Error: "sandbox_blocked", Content: "纯沙盒模式已禁用宿主机 Shell 命令执行。"}
+			}
+			var args struct {
+				Command string `json:"command"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			cmdStr := strings.TrimSpace(args.Command)
+			if cmdStr == "" {
+				return ToolResult{Success: false, Error: "empty_command", Content: "命令不能为空"}
+			}
+			execCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			var cmd *exec.Cmd
+			if runtime.GOOS == "windows" {
+				cmd = exec.CommandContext(execCtx, "powershell", "-NoProfile", "-Command", cmdStr)
+			} else {
+				cmd = exec.CommandContext(execCtx, "bash", "-c", cmdStr)
+			}
+			cmd.Dir = deps.ProjectRoot
+			out, err := cmd.CombinedOutput()
+			txt := strings.TrimSpace(string(out))
+			if r := []rune(txt); len(r) > 2000 {
+				txt = string(r[:2000]) + "\n…（输出已截断）"
+			}
+			if err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: fmt.Sprintf("命令退出异常 (%v)：\n%s", err, txt)}
+			}
+			if txt == "" {
+				txt = "(无输出，执行成功)"
+			}
+			return ToolResult{Success: true, Content: txt}
+		},
+	})
+}
+
+var allowedSendFileRoots = []string{
+	"output",
+	"assets",
+	"data/stickers",
+	"data/sticker_packs",
+	"data/user_personas",
+	"data/image_store",
+	"workspace",
+}
+
+func resolveSafeProjectFile(projectRoot, raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", fmt.Errorf("路径为空")
+	}
+	absRoot, err := filepath.Abs(projectRoot)
+	if err != nil {
+		return "", err
+	}
+	var full string
+	if filepath.IsAbs(p) {
+		full = filepath.Clean(p)
+	} else {
+		full = filepath.Clean(filepath.Join(absRoot, filepath.FromSlash(strings.TrimPrefix(p, "./"))))
+	}
+	rel, err := filepath.Rel(absRoot, full)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("禁止访问项目根目录之外的文件")
+	}
+	relSlash := filepath.ToSlash(rel)
+	allowed := false
+	for _, root := range allowedSendFileRoots {
+		if strings.HasPrefix(relSlash, root+"/") {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return "", fmt.Errorf("仅允许发送 output / assets / data/stickers 等白名单目录内的文件")
+	}
+	if _, err := os.Stat(full); err != nil {
+		return "", fmt.Errorf("文件不存在")
+	}
+	return full, nil
+}

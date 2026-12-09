@@ -1,0 +1,241 @@
+package pipeline
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"AstrumYouye/internal/config"
+)
+
+func TestDebounceForceReplyMergesFollowupAndDoesNotLeak(t *testing.T) {
+	type callRecord struct {
+		batch []IncomingMessage
+		force bool
+	}
+	var mu sync.Mutex
+	var calls []callRecord
+
+	q := NewDebounceQueue(450*time.Millisecond, 150*time.Millisecond, func(_ context.Context, _, _ string, batch []IncomingMessage, forceReply, _ bool) {
+		mu.Lock()
+		calls = append(calls, callRecord{batch: batch, force: forceReply})
+		mu.Unlock()
+	})
+
+	ctx := context.Background()
+	// 先发强呼「给幽夜加了流式」，30ms 后紧接着补充「然后再观察一下速度」（未重复点名）
+	q.Enqueue(ctx, &IncomingMessage{RawText: "给幽夜加了流式", Called: true}, "G", "group", true, true, false)
+	time.Sleep(30 * time.Millisecond)
+	q.Enqueue(ctx, &IncomingMessage{RawText: "然后再观察一下速度", Called: false}, "G", "group", true, false, false)
+
+	// 等待短窗口结束（远小于 450ms 完整防抖）
+	time.Sleep(240 * time.Millisecond)
+	mu.Lock()
+	if len(calls) != 1 || len(calls[0].batch) != 2 || !calls[0].force {
+		t.Fatalf("expected 1 merged force batch of 2 msgs within short window, got %+v", calls)
+	}
+	mu.Unlock()
+
+	// 后续普通闲聊绝不继承上一轮强呼，必须等满 450ms
+	q.Enqueue(ctx, &IncomingMessage{RawText: "随便聊聊"}, "G", "group", true, false, false)
+	time.Sleep(180 * time.Millisecond)
+	mu.Lock()
+	if len(calls) != 1 {
+		t.Fatalf("normal message should wait full debounce, fired early: %d", len(calls))
+	}
+	mu.Unlock()
+	time.Sleep(360 * time.Millisecond)
+	mu.Lock()
+	if len(calls) != 2 || calls[1].force {
+		t.Fatalf("expected 2nd call as non-force after full debounce, got %+v", calls)
+	}
+	mu.Unlock()
+}
+
+func TestDecisionEngineAndIceBreak(t *testing.T) {
+	cfg := config.Default()
+	eng := NewDecisionEngine(cfg)
+
+	// 叫其他 bot 必须静默
+	r := eng.Decide("G1", "group", []IncomingMessage{{RawText: "月白画图"}}, false, false, true)
+	if r.ShouldReply {
+		t.Fatalf("should stay silent when calling other bot")
+	}
+	// 强呼直通
+	r2 := eng.Decide("G1", "group", []IncomingMessage{{RawText: "幽夜"}}, true, false, false)
+	if !r2.ShouldReply {
+		t.Fatalf("force reply should pass")
+	}
+	// 破冰文案包含时段与最近发言防复读提示
+	prompt := BuildIceBreakInstructions(time.Date(2026, 12, 7, 23, 15, 0, 0, time.Local), []string{"刚才聊到显卡了"})
+	if !strings.Contains(prompt, "破冰模式指令") || !strings.Contains(prompt, "刚才聊到显卡了") {
+		t.Fatalf("unexpected ice break prompt: %s", prompt)
+	}
+}
+
+func TestGroupEchoDetector(t *testing.T) {
+	det := NewGroupEchoDetector(2, 2*time.Minute, 10*time.Minute, 30*time.Minute)
+	now := time.Now()
+	// BOT 不计入队形
+	if p := det.ObserveBatch("G", []IncomingMessage{{UserID: 1, IsBot: true, RawText: "草"}, {UserID: 2, IsBot: true, RawText: "草"}}, now); p != "" {
+		t.Fatalf("bots should not trigger echo, got %q", p)
+	}
+	// 2 位不同真人触发
+	if p := det.ObserveBatch("G", []IncomingMessage{{UserID: 10, RawText: "好耶"}, {UserID: 20, RawText: "好耶"}}, now); p != "好耶" {
+		t.Fatalf("expected echo '好耶', got %q", p)
+	}
+	// 冷却期内不再触发
+	if p := det.ObserveBatch("G", []IncomingMessage{{UserID: 30, RawText: "好耶"}, {UserID: 40, RawText: "好耶"}}, now.Add(time.Minute)); p != "" {
+		t.Fatalf("expected cooldown suppression, got %q", p)
+	}
+}
+
+func TestSmoothTimeWeightBioclock(t *testing.T) {
+	sleep := SmoothTimeWeight(time.Date(2026, 12, 8, 3, 0, 0, 0, time.Local))
+	if sleep < 0.2 || sleep > 0.35 {
+		t.Fatalf("expected deep sleep bioclock ~0.25, got %.3f", sleep)
+	}
+	morning := SmoothTimeWeight(time.Date(2026, 12, 8, 8, 0, 0, 0, time.Local))
+	if morning < 1.2 || morning > 1.5 {
+		t.Fatalf("expected morning peak >1.2, got %.3f", morning)
+	}
+	evening := SmoothTimeWeight(time.Date(2026, 12, 8, 20, 0, 0, 0, time.Local))
+	if evening < 1.2 || evening > 1.5 {
+		t.Fatalf("expected evening peak >1.2, got %.3f", evening)
+	}
+	if evening <= sleep*3 {
+		t.Fatalf("expected evening peak >> deep sleep, got evening=%.3f sleep=%.3f", evening, sleep)
+	}
+}
+
+func TestDecisionEngineEnergyBotLoopAndSnapshot(t *testing.T) {
+	cfg := config.Default()
+	eng := NewDecisionEngine(cfg)
+
+	// 非线性活跃度收敛：永不超过 10.0，半衰生效
+	for i := 0; i < 60; i++ {
+		act := eng.BoostActivity("G2", 1)
+		if act > 10.0001 {
+			t.Fatalf("activity exceeded 10.0: %.4f", act)
+		}
+	}
+	beforeDecay := eng.Snapshot()
+	eng.DecayAllActivities()
+	afterDecay := eng.Snapshot()
+	if len(beforeDecay) != 1 || len(afterDecay) != 1 || afterDecay[0].Activity >= beforeDecay[0].Activity {
+		t.Fatalf("expected activity decay, before=%+v after=%+v", beforeDecay, afterDecay)
+	}
+	if afterDecay[0].BioWeight < 0.2 || afterDecay[0].BioWeight > 1.5 || afterDecay[0].DesirePct <= 0 {
+		t.Fatalf("unexpected snapshot telemetry: %+v", afterDecay[0])
+	}
+
+	// 低精力拦截普通人，但放行主人（高分）
+	eng.mu.Lock()
+	st := eng.getOrCreateLocked("G_LOW", time.Now())
+	st.Energy = cfg.Energy.MinActive - 5
+	eng.mu.Unlock()
+	rLow := eng.Decide("G_LOW", "group", []IncomingMessage{{UserID: 123, RawText: "今天天气不错"}}, false, false, false)
+	if rLow.ShouldReply || rLow.Reason != "low_energy_no_master" {
+		t.Fatalf("expected low_energy_no_master, got %+v", rLow)
+	}
+
+	// 防 Bot 套娃：连续 3 轮纯 Bot 回复后第 4 轮必须拦截，真人消息到来后清零
+	for i := 0; i < maxConsecutiveBotTurns; i++ {
+		r := eng.Decide("G_BOT", "group", []IncomingMessage{{UserID: 999, IsBot: true, RawText: "幽夜"}}, true, false, false)
+		if !r.ShouldReply {
+			t.Fatalf("turn %d should pass before limit, got %+v", i+1, r)
+		}
+	}
+	rBlocked := eng.Decide("G_BOT", "group", []IncomingMessage{{UserID: 999, IsBot: true, RawText: "幽夜"}}, true, false, false)
+	if rBlocked.ShouldReply || rBlocked.Reason != "consecutive_bot_limit" {
+		t.Fatalf("expected consecutive_bot_limit on turn 4, got %+v", rBlocked)
+	}
+	rReset := eng.Decide("G_BOT", "group", []IncomingMessage{{UserID: 1001, IsBot: false, RawText: "幽夜"}}, true, false, false)
+	if !rReset.ShouldReply {
+		t.Fatalf("human message should reset consecutive bot counter, got %+v", rReset)
+	}
+
+	// 校验 1:1 Python 数值：话题激素 0*0.6 + 0.5*80 = 40.0，非白名单 bot 门槛 = 58 + 40 = 98
+	rHormone := eng.Decide("G_PY", "group", []IncomingMessage{
+		{UserID: 1002, IsBot: false, RawText: "今天下雨了"},
+		{UserID: 8888, IsBot: true, RawText: "确实"},
+	}, false, false, false, 0.5)
+	if rHormone.Hormone < 39.9 || rHormone.Hormone > 40.1 {
+		t.Fatalf("expected Python hormone=40.0, got %.2f", rHormone.Hormone)
+	}
+	if rHormone.Threshold != 98.0 {
+		t.Fatalf("expected Python threshold=98 (58+40), got %.1f", rHormone.Threshold)
+	}
+	// 真人命中关键词（主人/哥哥）直接放行
+	rKw := eng.Decide("G_PY", "group", []IncomingMessage{{UserID: 1002, IsBot: false, RawText: "主人好呀"}}, false, false, false)
+	if !rKw.ShouldReply || rKw.Reason != "force_or_human_calling" {
+		t.Fatalf("expected human_calling pass, got %+v", rKw)
+	}
+}
+
+func TestReplyWatchExpectationAndCancel(t *testing.T) {
+	high := ExpectationScore("主人吃晚饭了吗？[MEME:委屈|拽衣角]", 0.8, 0.8, 0.6)
+	low := ExpectationScore("好的，我知道了。", 0.5, 0.5, 0.2)
+	if high < watchThreshold {
+		t.Fatalf("expected question expectation >= %.2f, got %.2f", watchThreshold, high)
+	}
+	if low >= watchThreshold {
+		t.Fatalf("expected statement expectation < %.2f, got %.2f", watchThreshold, low)
+	}
+
+	w := NewReplyWatch()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// 高分消息应大概率订阅成功（构造满分 0.90 避开 ±0.10 抖动边界）
+	ok := w.MaybeSubscribe(ctx, "G_WATCH", "group", "主人还在吗？回答我好不好？", 1.0, 1.0, 1.0, func(_, _ string, _ int) {})
+	if !ok {
+		t.Fatalf("expected ReplyWatch subscription to be created")
+	}
+	w.OnHumanMessage("G_WATCH")
+	w.mu.Lock()
+	_, stillActive := w.watches["G_WATCH"]
+	w.mu.Unlock()
+	if stillActive {
+		t.Fatalf("expected OnHumanMessage to cancel active watch")
+	}
+}
+
+func TestDebounceQueuePokeMerge(t *testing.T) {
+	done := make(chan []IncomingMessage, 1)
+	q := NewDebounceQueue(200*time.Millisecond, 60*time.Millisecond, func(_ context.Context, _, _ string, batch []IncomingMessage, _, _ bool) {
+		done <- batch
+	})
+	ctx := context.Background()
+	base := "[主人 戳了戳 幽夜]"
+	for i := 0; i < 3; i++ {
+		q.Enqueue(ctx, &IncomingMessage{
+			ChatID:    "1057020972",
+			Mode:      "group",
+			UserID:    2364852749,
+			Name:      "主人",
+			RawText:   base,
+			Content:   BuildSafeMessageXML("主人", 2364852749, 0, true, base),
+			IsMaster:  true,
+			Called:    true,
+			Source:    "napcat.notice.poke",
+			PokeBase:  base,
+			PokeCount: 1,
+		}, "1057020972", "group", true, true, false)
+	}
+	select {
+	case batch := <-done:
+		if len(batch) != 1 {
+			t.Fatalf("expected 3 consecutive pokes merged into 1 entry, got %d", len(batch))
+		}
+		if batch[0].PokeCount != 3 {
+			t.Fatalf("expected PokeCount=3, got %d", batch[0].PokeCount)
+		}
+		if !strings.Contains(batch[0].Content, "[主人 戳了戳 幽夜] x3") {
+			t.Fatalf("expected merged XML content to include x3, got %s", batch[0].Content)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for merged poke batch")
+	}
+}

@@ -1,0 +1,26 @@
+# 编译产物与运行时数据
+bin/
+data/
+output/
+models/
+tasks/
+logs/
+workspace/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# 敏感配置与备份（仅保留脱敏后的 configs/config.example.yaml）
+configs/*
+!configs/config.example.yaml
+
+# 小女仆凭证与运行时状态缓存
+deploy/dsh-home/.credentials.yaml
+deploy/dsh-home/.anonymous-user-id
+deploy/dsh-home/attachments/
+deploy/dsh-home/cache/
+deploy/dsh-home/llm-deepseek/
+deploy/dsh-home/sessions/
+deploy/dsh-home/storages/
+deploy/dsh-home/logs/

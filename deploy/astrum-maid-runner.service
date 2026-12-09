@@ -1,0 +1,26 @@
+[Unit]
+Description=AstrumYouye 小女仆执行器（纯 Go 宿主 dsh 轮询守护）
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/AstrumYouye
+ExecStartPre=/bin/chmod +x /root/AstrumYouye/bin/AstrumMaidRunner-linux-amd64
+ExecStart=/root/AstrumYouye/bin/AstrumMaidRunner-linux-amd64 --root /root/AstrumYouye
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+KillMode=process
+LimitNOFILE=65535
+Environment=TZ=Asia/Shanghai
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=astrum-maid-runner
+
+[Install]
+WantedBy=multi-user.target

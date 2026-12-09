@@ -1,0 +1,980 @@
+package memory
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	_ "modernc.org/sqlite"
+
+	chatctx "AstrumYouye/internal/context"
+	"AstrumYouye/internal/embed"
+)
+
+// DiaryRecord 表示一条长期回忆日记。
+type DiaryRecord struct {
+	ID          string    `json:"id"`
+	Scope       string    `json:"scope"`
+	Content     string    `json:"content"`
+	SummaryTime string    `json:"summary_time"`
+	CreatedAt   int64     `json:"created_at,omitempty"`
+	Score       float64   `json:"score,omitempty"`
+	Embedding   []float32 `json:"-"`
+}
+
+// UserProfile 表示群友长期档案。
+type UserProfile struct {
+	ProfileKey       string   `json:"profile_key"`
+	UserID           string   `json:"user_id"`
+	Scope            string   `json:"scope"`
+	PrimaryName      string   `json:"primary_name"`
+	Aliases          []string `json:"aliases"`
+	Birthday         string   `json:"birthday"`
+	Preferences      []string `json:"preferences"`
+	Dislikes         []string `json:"dislikes"`
+	Habits           []string `json:"habits"`
+	Traits           []string `json:"traits"`
+	Facts            []string `json:"facts"`
+	Notes            []string `json:"notes"`
+	InteractionCount int      `json:"interaction_count"`
+	LastSeen         string   `json:"last_seen"`
+}
+
+// JargonRecord 表示一条分群隔离的黑话记录。
+type JargonRecord struct {
+	ID         int64   `json:"id"`
+	ChatID     string  `json:"chat_id"`
+	NormKey    string  `json:"norm_key"`
+	Content    string  `json:"content"`
+	Meaning    string  `json:"meaning"`
+	Count      int     `json:"count"`
+	IsJargon   *bool   `json:"is_jargon"`
+	Enabled    bool    `json:"enabled"`
+	Locked     bool    `json:"locked"`
+	LastUsedAt float64 `json:"last_used_at"`
+}
+
+// StickerRecord 表示 SQLite 中一条带向量与热度的表情包记录。
+type StickerRecord struct {
+	ID          string    `json:"id"`
+	Path        string    `json:"path"`
+	Emotion     string    `json:"emotion"`
+	Description string    `json:"description"`
+	Tags        []string  `json:"tags"`
+	Scenarios   []string  `json:"scenarios"`
+	Heat        float64   `json:"heat"`
+	Source      string    `json:"source"`
+	Embedding   []float32 `json:"-"`
+}
+
+// Store 是单文件 SQLite（WAL + FTS5 + 向量混合检索）统一存储引擎。
+type Store struct {
+	db       *sql.DB
+	embedder embed.Embedder
+	mu       sync.RWMutex
+	stopwords map[string]bool
+}
+
+var defaultStopwords = []string{
+	"没有", "才没有", "不是", "真的", "根本", "其实", "就是", "什么", "怎么", "这个", "那个",
+	"一下", "一点", "觉得", "应该", "可以", "可能", "还是", "但是", "然后", "因为", "所以",
+	"现在", "刚才", "已经", "如果", "虽然", "人家", "自己", "大家", "主人", "哥哥", "幽夜",
+}
+
+func Open(dbPath string, emb embed.Embedder, extraStopwords ...string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return nil, err
+	}
+	if emb == nil {
+		emb = embed.NewHashedNgramEmbedder(256)
+	}
+	dsn := dbPath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // SQLite 单连接最稳，杜绝 SQLITE_BUSY 写竞争
+	s := &Store{
+		db:        db,
+		embedder:  emb,
+		stopwords: map[string]bool{},
+	}
+	for _, w := range defaultStopwords {
+		s.stopwords[strings.ToLower(w)] = true
+	}
+	for _, w := range extraStopwords {
+		if w = strings.TrimSpace(w); w != "" {
+			s.stopwords[strings.ToLower(w)] = true
+		}
+	}
+	if err := s.initSchema(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	if s.embedder != nil {
+		s.embedder.Unload()
+	}
+	return s.db.Close()
+}
+
+func (s *Store) DB() *sql.DB                { return s.db }
+func (s *Store) Embedder() embed.Embedder   { return s.embedder }
+
+func (s *Store) initSchema() error {
+	ddl := `
+CREATE TABLE IF NOT EXISTS chat_history (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	chat_id TEXT NOT NULL,
+	role TEXT NOT NULL,
+	content TEXT NOT NULL,
+	msg_time TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_history_chat ON chat_history(chat_id, id);
+
+CREATE TABLE IF NOT EXISTS diaries (
+	id TEXT PRIMARY KEY,
+	scope TEXT NOT NULL DEFAULT 'global',
+	content TEXT NOT NULL,
+	summary_time TEXT NOT NULL DEFAULT '',
+	embedding BLOB,
+	embed_dim INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_diaries_scope ON diaries(scope, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_profiles (
+	profile_key TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	primary_name TEXT NOT NULL DEFAULT '',
+	aliases_json TEXT NOT NULL DEFAULT '[]',
+	birthday TEXT NOT NULL DEFAULT '',
+	preferences_json TEXT NOT NULL DEFAULT '[]',
+	dislikes_json TEXT NOT NULL DEFAULT '[]',
+	habits_json TEXT NOT NULL DEFAULT '[]',
+	traits_json TEXT NOT NULL DEFAULT '[]',
+	facts_json TEXT NOT NULL DEFAULT '[]',
+	notes_json TEXT NOT NULL DEFAULT '[]',
+	interaction_count INTEGER NOT NULL DEFAULT 0,
+	last_seen TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_profiles_user ON user_profiles(user_id);
+
+CREATE TABLE IF NOT EXISTS jargon (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	chat_id TEXT NOT NULL,
+	norm_key TEXT NOT NULL,
+	content TEXT NOT NULL,
+	meaning TEXT NOT NULL DEFAULT '',
+	count INTEGER NOT NULL DEFAULT 0,
+	is_jargon INTEGER,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	locked INTEGER NOT NULL DEFAULT 0,
+	last_used_at REAL NOT NULL DEFAULT 0,
+	UNIQUE(chat_id, norm_key)
+);
+CREATE INDEX IF NOT EXISTS idx_jargon_chat ON jargon(chat_id, is_jargon, enabled);
+
+CREATE TABLE IF NOT EXISTS stickers (
+	id TEXT PRIMARY KEY,
+	path TEXT NOT NULL,
+	emotion TEXT NOT NULL DEFAULT '中性',
+	description TEXT NOT NULL DEFAULT '',
+	tags_json TEXT NOT NULL DEFAULT '[]',
+	scenarios_json TEXT NOT NULL DEFAULT '[]',
+	heat REAL NOT NULL DEFAULT 0,
+	embedding BLOB,
+	embed_dim INTEGER NOT NULL DEFAULT 0,
+	source TEXT NOT NULL DEFAULT 'sqlite',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stickers_emotion ON stickers(emotion);
+
+CREATE TABLE IF NOT EXISTS notebook (
+	scope TEXT PRIMARY KEY,
+	content TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS group_state (
+	chat_id TEXT PRIMARY KEY,
+	active INTEGER NOT NULL DEFAULT 1,
+	updated_at TEXT NOT NULL DEFAULT ''
+);
+`
+	_, err := s.db.Exec(ddl)
+	return err
+}
+
+// --- 统计信息（供控制台大盘展示） ---
+
+type Stats struct {
+	Chats    int `json:"chats"`
+	Messages int `json:"messages"`
+	Diaries  int `json:"diaries"`
+	Profiles int `json:"profiles"`
+	Jargon   int `json:"jargon"`
+	Stickers int `json:"stickers"`
+}
+
+func (s *Store) Stats() Stats {
+	var st Stats
+	_ = s.db.QueryRow(`SELECT COUNT(DISTINCT chat_id), COUNT(*) FROM chat_history`).Scan(&st.Chats, &st.Messages)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM diaries`).Scan(&st.Diaries)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM user_profiles`).Scan(&st.Profiles)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM jargon WHERE is_jargon = 1 AND enabled = 1`).Scan(&st.Jargon)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM stickers`).Scan(&st.Stickers)
+	return st
+}
+
+// --- 聊天历史 ---
+
+func (s *Store) AppendHistory(chatID string, entries ...chatctx.HistoryEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`INSERT INTO chat_history(chat_id, role, content, msg_time, created_at) VALUES(?, ?, ?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now().Unix()
+	for _, e := range entries {
+		if _, err := stmt.Exec(chatID, e.Role, e.Content, e.Time, now); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) GetHistory(chatID string, limit int) ([]chatctx.HistoryEntry, error) {
+	if limit <= 0 {
+		limit = 60
+	}
+	rows, err := s.db.Query(`
+		SELECT role, content, msg_time FROM (
+			SELECT id, role, content, msg_time FROM chat_history
+			WHERE chat_id = ?
+			ORDER BY id DESC LIMIT ?
+		) ORDER BY id ASC
+	`, chatID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []chatctx.HistoryEntry
+	for rows.Next() {
+		var e chatctx.HistoryEntry
+		if err := rows.Scan(&e.Role, &e.Content, &e.Time); err == nil {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ListAllChats(perChatLimit int) map[string][]chatctx.HistoryEntry {
+	out := map[string][]chatctx.HistoryEntry{}
+	rows, err := s.db.Query(`SELECT DISTINCT chat_id FROM chat_history ORDER BY chat_id`)
+	if err != nil {
+		return out
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		if hist, err := s.GetHistory(id, perChatLimit); err == nil {
+			out[id] = hist
+		}
+	}
+	return out
+}
+
+func (s *Store) ClearHistory(chatID string) error {
+	_, err := s.db.Exec(`DELETE FROM chat_history WHERE chat_id = ?`, chatID)
+	return err
+}
+
+// --- 日记存储与混合检索（向量余弦 + 中文双字词法 + 停用词过滤） ---
+
+func (s *Store) UpsertDiary(d DiaryRecord) error {
+	if strings.TrimSpace(d.Content) == "" {
+		return nil
+	}
+	if d.ID == "" {
+		d.ID = fmt.Sprintf("diary_%d", time.Now().UnixNano())
+	}
+	if d.Scope == "" {
+		d.Scope = "global"
+	}
+	var vecBytes []byte
+	var dim int
+	if len(d.Embedding) > 0 {
+		vecBytes = embed.EncodeVec(d.Embedding)
+		dim = len(d.Embedding)
+	} else if s.embedder != nil {
+		if vec, err := s.embedder.Embed(d.Content); err == nil && len(vec) > 0 {
+			vecBytes = embed.EncodeVec(vec)
+			dim = len(vec)
+		}
+	}
+	created := d.CreatedAt
+	if created <= 0 {
+		created = time.Now().Unix()
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO diaries(id, scope, content, summary_time, embedding, embed_dim, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			scope=excluded.scope, content=excluded.content, summary_time=excluded.summary_time,
+			embedding=excluded.embedding, embed_dim=excluded.embed_dim, created_at=excluded.created_at
+	`, d.ID, d.Scope, d.Content, d.SummaryTime, vecBytes, dim, created)
+	return err
+}
+
+func (s *Store) ListDiaries(scope, keyword string, limit int) ([]DiaryRecord, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var args []any
+	var where []string
+	if scope != "" && scope != "all" {
+		where = append(where, "scope = ?")
+		args = append(args, scope)
+	}
+	if kw := strings.TrimSpace(keyword); kw != "" {
+		where = append(where, "content LIKE ?")
+		args = append(args, "%"+kw+"%")
+	}
+	q := `SELECT id, scope, content, summary_time FROM diaries`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY created_at DESC, summary_time DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DiaryRecord
+	for rows.Next() {
+		var d DiaryRecord
+		if rows.Scan(&d.ID, &d.Scope, &d.Content, &d.SummaryTime) == nil {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) extractTerms(text string) []string {
+	var clean []rune
+	for _, r := range strings.ToLower(text) {
+		if unicode.Is(unicode.Han, r) || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			clean = append(clean, r)
+		} else {
+			clean = append(clean, ' ')
+		}
+	}
+	seen := map[string]bool{}
+	var terms []string
+	for _, seg := range strings.Fields(string(clean)) {
+		rs := []rune(seg)
+		if len(rs) < 2 {
+			continue
+		}
+		if !s.stopwords[seg] && !seen[seg] {
+			seen[seg] = true
+			terms = append(terms, seg)
+		}
+		// 对长中文串提取 2-gram，提升无分词器下的精确匹配度
+		if len(rs) > 2 {
+			for i := 0; i < len(rs)-1; i++ {
+				if unicode.Is(unicode.Han, rs[i]) && unicode.Is(unicode.Han, rs[i+1]) {
+					bg := string(rs[i : i+2])
+					if !s.stopwords[bg] && !seen[bg] {
+						seen[bg] = true
+						terms = append(terms, bg)
+					}
+				}
+			}
+		}
+	}
+	return terms
+}
+
+// resolveTemporalDates 识别「昨天/前天/今天/最近」等时间回忆问法，返回目标日期前缀列表与是否按最新时间召回。
+func resolveTemporalDates(query string, now time.Time) (datePrefixes []string, wantRecent bool) {
+	if strings.Contains(query, "昨天") || strings.Contains(query, "昨日") || strings.Contains(query, "昨晚") {
+		y := now.AddDate(0, 0, -1)
+		datePrefixes = append(datePrefixes, y.Format("2006-01-02"), y.Format("2006年01月02日"))
+	}
+	if strings.Contains(query, "前天") {
+		d := now.AddDate(0, 0, -2)
+		datePrefixes = append(datePrefixes, d.Format("2006-01-02"), d.Format("2006年01月02日"))
+	}
+	if strings.Contains(query, "今天") || strings.Contains(query, "今晚") || strings.Contains(query, "刚才") {
+		datePrefixes = append(datePrefixes, now.Format("2006-01-02"), now.Format("2006年01月02日"))
+	}
+	if len(datePrefixes) > 0 {
+		return datePrefixes, true
+	}
+	for _, kw := range []string{"最近", "这几天", "上次", "干什么了", "干嘛了", "做了什么", "聊了什么", "还记得"} {
+		if strings.Contains(query, kw) {
+			return nil, true
+		}
+	}
+	return nil, false
+}
+
+// SearchDiaries 执行「时间日期直达 + 本地向量余弦 + 中文双字词法」混合检索，严格按 allowedScopes 隔离：
+// - 群聊：仅 ["group:<chatID>"]，绝不串隔壁群或主人私密档案；
+// - 主人私聊 / 沙盒（默认 shared_scope=false）：仅 ["private:<MasterQQ>", "shared", "default"]，绝不串隔壁群日记；
+// - 普通私聊：仅 ["private:<userID>"]；
+// - 仅当显式传入 allowAll=true（例如 config.yaml 开启 diary.shared_scope 或 WebUI 全局检索）时才跨全库检索。
+func (s *Store) SearchDiaries(allowedScopes []string, query string, topK int, allowAll bool) ([]DiaryRecord, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, nil
+	}
+	if topK <= 0 {
+		topK = 5
+	}
+	now := time.Now()
+	datePrefixes, wantRecent := resolveTemporalDates(query, now)
+
+	var rows *sql.Rows
+	var err error
+	if allowAll {
+		rows, err = s.db.Query(`SELECT id, scope, content, summary_time, created_at, embedding, embed_dim FROM diaries ORDER BY created_at DESC, summary_time DESC`)
+	} else {
+		if len(allowedScopes) == 0 {
+			return nil, nil
+		}
+		placeholders := make([]string, len(allowedScopes))
+		args := make([]any, len(allowedScopes))
+		for i, sc := range allowedScopes {
+			placeholders[i] = "?"
+			args[i] = sc
+		}
+		q := fmt.Sprintf(`SELECT id, scope, content, summary_time, created_at, embedding, embed_dim FROM diaries WHERE scope IN (%s) ORDER BY created_at DESC, summary_time DESC`, strings.Join(placeholders, ","))
+		rows, err = s.db.Query(q, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	// 1. 若命中明确日期（如“昨天”-> 2026-12-06），优先直达该日记忆，不再因无主题词漏检
+	var dateHits []DiaryRecord
+	var recentPool []DiaryRecord
+
+	terms := s.extractTerms(query)
+	var qVec []float32
+	if s.embedder != nil {
+		qVec, _ = s.embedder.Embed(query)
+	}
+
+	var scored []DiaryRecord
+	for rows.Next() {
+		var d DiaryRecord
+		var blob []byte
+		var dim int
+		if rows.Scan(&d.ID, &d.Scope, &d.Content, &d.SummaryTime, &d.CreatedAt, &blob, &dim) != nil {
+			continue
+		}
+		if len(recentPool) < topK {
+			cp := d
+			cp.Score = 0.55
+			recentPool = append(recentPool, cp)
+		}
+		var vecScore float64
+		if len(qVec) > 0 && dim == len(qVec) && len(blob) == dim*4 {
+			vecScore = float64(embed.Cosine(qVec, embed.DecodeVec(blob)))
+		}
+
+		var lexScore float64
+		if len(terms) > 0 {
+			low := strings.ToLower(d.Content)
+			hits := 0
+			for _, t := range terms {
+				if strings.Contains(low, t) {
+					hits++
+				}
+			}
+			lexScore = float64(hits) / float64(len(terms))
+		}
+
+		if len(datePrefixes) > 0 {
+			matchedDate := false
+			for _, pfx := range datePrefixes {
+				if strings.Contains(d.SummaryTime, pfx) || strings.Contains(d.Content, pfx) {
+					matchedDate = true
+					break
+				}
+			}
+			if matchedDate {
+				d.Score = 0.65 + vecScore*0.20 + lexScore*0.15
+				dateHits = append(dateHits, d)
+				continue
+			}
+		}
+
+		score := vecScore*0.65 + lexScore*0.35
+		if score < 0.18 {
+			continue
+		}
+		d.Score = score
+		scored = append(scored, d)
+	}
+	if len(dateHits) > 0 {
+		sort.Slice(dateHits, func(i, j int) bool { return dateHits[i].Score > dateHits[j].Score })
+		if len(dateHits) > topK {
+			dateHits = dateHits[:topK]
+		}
+		return dateHits, nil
+	}
+	sort.Slice(scored, func(i, j int) bool { return scored[i].Score > scored[j].Score })
+	if len(scored) > topK {
+		scored = scored[:topK]
+	}
+	if len(scored) == 0 && wantRecent && len(recentPool) > 0 {
+		return recentPool, nil
+	}
+	return scored, nil
+}
+
+// --- 群友画像 ---
+
+func (s *Store) UpsertProfile(p UserProfile) error {
+	if p.ProfileKey == "" {
+		p.ProfileKey = p.Scope + ":" + p.UserID
+	}
+	j := func(v []string) string {
+		if v == nil {
+			return "[]"
+		}
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO user_profiles(
+			profile_key, user_id, scope, primary_name, aliases_json, birthday,
+			preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json,
+			interaction_count, last_seen, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(profile_key) DO UPDATE SET
+			primary_name=excluded.primary_name, aliases_json=excluded.aliases_json,
+			birthday=excluded.birthday, preferences_json=excluded.preferences_json,
+			dislikes_json=excluded.dislikes_json, habits_json=excluded.habits_json,
+			traits_json=excluded.traits_json, facts_json=excluded.facts_json,
+			notes_json=excluded.notes_json, interaction_count=excluded.interaction_count,
+			last_seen=excluded.last_seen, updated_at=excluded.updated_at
+	`, p.ProfileKey, p.UserID, p.Scope, p.PrimaryName, j(p.Aliases), p.Birthday,
+		j(p.Preferences), j(p.Dislikes), j(p.Habits), j(p.Traits), j(p.Facts), j(p.Notes),
+		p.InteractionCount, p.LastSeen, time.Now().Format("2006-01-02 15:04:05"))
+	return err
+}
+
+func (s *Store) ListProfiles(scope string, limit int) ([]UserProfile, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var rows *sql.Rows
+	var err error
+	if scope != "" && scope != "all" {
+		rows, err = s.db.Query(`SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday, preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, interaction_count, last_seen FROM user_profiles WHERE scope = ? ORDER BY interaction_count DESC LIMIT ?`, scope, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday, preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, interaction_count, last_seen FROM user_profiles ORDER BY interaction_count DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanProfiles(rows), nil
+}
+
+func scanProfiles(rows *sql.Rows) []UserProfile {
+	var out []UserProfile
+	for rows.Next() {
+		var p UserProfile
+		var al, pr, di, ha, tr, fa, no string
+		if rows.Scan(&p.ProfileKey, &p.UserID, &p.Scope, &p.PrimaryName, &al, &p.Birthday, &pr, &di, &ha, &tr, &fa, &no, &p.InteractionCount, &p.LastSeen) != nil {
+			continue
+		}
+		_ = json.Unmarshal([]byte(al), &p.Aliases)
+		_ = json.Unmarshal([]byte(pr), &p.Preferences)
+		_ = json.Unmarshal([]byte(di), &p.Dislikes)
+		_ = json.Unmarshal([]byte(ha), &p.Habits)
+		_ = json.Unmarshal([]byte(tr), &p.Traits)
+		_ = json.Unmarshal([]byte(fa), &p.Facts)
+		_ = json.Unmarshal([]byte(no), &p.Notes)
+		out = append(out, p)
+	}
+	return out
+}
+
+// FormatProfilesForSpeakers 为当前发言的 QQ 用户提取简洁档案，注入 <background_reference>。
+func (s *Store) FormatProfilesForSpeakers(chatID string, userIDs []string, maxProfiles int) string {
+	if len(userIDs) == 0 {
+		return ""
+	}
+	if maxProfiles <= 0 {
+		maxProfiles = 5
+	}
+	scope := "group:" + chatID
+	seen := map[string]bool{}
+	var lines []string
+	for _, uid := range userIDs {
+		if uid == "" || seen[uid] || len(lines) >= maxProfiles {
+			continue
+		}
+		seen[uid] = true
+		rows, err := s.db.Query(`
+			SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday,
+				preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json,
+				interaction_count, last_seen
+			FROM user_profiles
+			WHERE user_id = ?
+			ORDER BY CASE WHEN scope = ? THEN 0 ELSE 1 END, interaction_count DESC
+			LIMIT 1
+		`, uid, scope)
+		if err != nil {
+			continue
+		}
+		ps := scanProfiles(rows)
+		rows.Close()
+		if len(ps) == 0 {
+			continue
+		}
+		p := ps[0]
+		var bits []string
+		if p.Birthday != "" {
+			bits = append(bits, "生日:"+p.Birthday)
+		}
+		if len(p.Preferences) > 0 {
+			bits = append(bits, "喜好:"+strings.Join(p.Preferences, "、"))
+		}
+		if len(p.Dislikes) > 0 {
+			bits = append(bits, "忌口/雷点:"+strings.Join(p.Dislikes, "、"))
+		}
+		if len(p.Traits) > 0 {
+			bits = append(bits, "特点:"+strings.Join(p.Traits, "、"))
+		}
+		if len(p.Facts) > 0 {
+			bits = append(bits, "印象:"+strings.Join(p.Facts, "；"))
+		}
+		if len(bits) == 0 {
+			continue
+		}
+		name := p.PrimaryName
+		if name == "" {
+			name = uid
+		}
+		lines = append(lines, fmt.Sprintf("- %s(%s)：%s", name, uid, strings.Join(bits, " | ")))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "【群友档案·长期记忆参考】\n" + strings.Join(lines, "\n")
+}
+
+// --- 群黑话（严格按 chat_id 隔离） ---
+
+func (s *Store) UpsertJargon(j JargonRecord) error {
+	norm := strings.ToLower(strings.TrimSpace(j.NormKey))
+	if norm == "" {
+		norm = strings.ToLower(strings.Join(strings.Fields(j.Content), " "))
+	}
+	var isJ any
+	if j.IsJargon != nil {
+		if *j.IsJargon {
+			isJ = 1
+		} else {
+			isJ = 0
+		}
+	}
+	en, lk := 0, 0
+	if j.Enabled {
+		en = 1
+	}
+	if j.Locked {
+		lk = 1
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO jargon(chat_id, norm_key, content, meaning, count, is_jargon, enabled, locked, last_used_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(chat_id, norm_key) DO UPDATE SET
+			content=excluded.content, meaning=excluded.meaning, count=excluded.count,
+			is_jargon=excluded.is_jargon, enabled=excluded.enabled, locked=excluded.locked,
+			last_used_at=excluded.last_used_at
+	`, j.ChatID, norm, j.Content, j.Meaning, j.Count, isJ, en, lk, j.LastUsedAt)
+	return err
+}
+
+func (s *Store) MatchJargonHint(chatID, text string, maxPerTurn int, cooldownSec float64) string {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" || chatID == "" {
+		return ""
+	}
+	if maxPerTurn <= 0 {
+		maxPerTurn = 3
+	}
+	rows, err := s.db.Query(`
+		SELECT id, content, meaning, last_used_at FROM jargon
+		WHERE chat_id = ? AND is_jargon = 1 AND enabled = 1 AND meaning != ''
+		ORDER BY count DESC
+	`, chatID)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+
+	now := float64(time.Now().Unix())
+	var lines []string
+	var usedIDs []int64
+	for rows.Next() {
+		var id int64
+		var content, meaning string
+		var lastUsed float64
+		if rows.Scan(&id, &content, &meaning, &lastUsed) != nil {
+			continue
+		}
+		if cooldownSec > 0 && now-lastUsed < cooldownSec {
+			continue
+		}
+		if strings.Contains(low, strings.ToLower(strings.TrimSpace(content))) {
+			lines = append(lines, fmt.Sprintf("- 「%s」：%s", content, meaning))
+			usedIDs = append(usedIDs, id)
+			if len(lines) >= maxPerTurn {
+				break
+			}
+		}
+	}
+	for _, id := range usedIDs {
+		_, _ = s.db.Exec(`UPDATE jargon SET last_used_at = ? WHERE id = ?`, now, id)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "【本群黑话释义】\n" + strings.Join(lines, "\n")
+}
+
+// --- 表情包元数据 ---
+
+func (s *Store) UpsertSticker(st StickerRecord) error {
+	if st.ID == "" {
+		st.ID = fmt.Sprintf("stk_%d", time.Now().UnixNano())
+	}
+	tagsB, _ := json.Marshal(st.Tags)
+	scenB, _ := json.Marshal(st.Scenarios)
+	var vecBytes []byte
+	var dim int
+	if len(st.Embedding) > 0 {
+		vecBytes = embed.EncodeVec(st.Embedding)
+		dim = len(st.Embedding)
+	} else if s.embedder != nil {
+		doc := strings.TrimSpace(st.Emotion + " " + st.Description + " " + strings.Join(st.Tags, " "))
+		if vec, err := s.embedder.Embed(doc); err == nil && len(vec) > 0 {
+			vecBytes = embed.EncodeVec(vec)
+			dim = len(vec)
+		}
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO stickers(id, path, emotion, description, tags_json, scenarios_json, heat, embedding, embed_dim, source, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			path=excluded.path, emotion=excluded.emotion, description=excluded.description,
+			tags_json=excluded.tags_json, scenarios_json=excluded.scenarios_json,
+			embedding=excluded.embedding, embed_dim=excluded.embed_dim
+	`, st.ID, st.Path, st.Emotion, st.Description, string(tagsB), string(scenB), st.Heat, vecBytes, dim, st.Source, time.Now().Unix())
+	return err
+}
+
+func (s *Store) ListStickers(emotion string, limit int) ([]StickerRecord, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var rows *sql.Rows
+	var err error
+	if emotion != "" && emotion != "all" {
+		rows, err = s.db.Query(`SELECT id, path, emotion, description, tags_json, scenarios_json, heat, embedding, embed_dim, source FROM stickers WHERE emotion = ? ORDER BY heat ASC, created_at DESC LIMIT ?`, emotion, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, path, emotion, description, tags_json, scenarios_json, heat, embedding, embed_dim, source FROM stickers ORDER BY heat ASC, created_at DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StickerRecord
+	for rows.Next() {
+		var st StickerRecord
+		var tagsS, scenS string
+		var blob []byte
+		var dim int
+		if rows.Scan(&st.ID, &st.Path, &st.Emotion, &st.Description, &tagsS, &scenS, &st.Heat, &blob, &dim, &st.Source) != nil {
+			continue
+		}
+		_ = json.Unmarshal([]byte(tagsS), &st.Tags)
+		_ = json.Unmarshal([]byte(scenS), &st.Scenarios)
+		if dim > 0 && len(blob) == dim*4 {
+			st.Embedding = embed.DecodeVec(blob)
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+func (s *Store) BumpStickerHeat(id string, delta, maxHeat float64) {
+	if maxHeat <= 0 {
+		maxHeat = 20.0
+	}
+	_, _ = s.db.Exec(`UPDATE stickers SET heat = MIN(?, heat + ?) WHERE id = ?`, maxHeat, delta, id)
+}
+
+// --- 小本本 ---
+
+func (s *Store) GetNotebook(scope string) string {
+	var content string
+	_ = s.db.QueryRow(`SELECT content FROM notebook WHERE scope = ?`, scope).Scan(&content)
+	return content
+}
+
+func (s *Store) SetNotebook(scope, content string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO notebook(scope, content, updated_at) VALUES(?, ?, ?)
+		ON CONFLICT(scope) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at
+	`, scope, content, time.Now().Format("2006-01-02 15:04:05"))
+	return err
+}
+
+// --- 群开关状态 (/开启 /关闭 持久化) ---
+
+func (s *Store) IsGroupActive(chatID string) bool {
+	var active int
+	if err := s.db.QueryRow(`SELECT active FROM group_state WHERE chat_id = ?`, chatID).Scan(&active); err != nil {
+		return true
+	}
+	return active != 0
+}
+
+func (s *Store) SetGroupActive(chatID string, active bool) error {
+	v := 0
+	if active {
+		v = 1
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO group_state(chat_id, active, updated_at) VALUES(?, ?, ?)
+		ON CONFLICT(chat_id) DO UPDATE SET active=excluded.active, updated_at=excluded.updated_at
+	`, chatID, v, time.Now().Format("2006-01-02 15:04:05"))
+	return err
+}
+
+// --- 控制台管理接口：黑话与表情包增删改查 ---
+
+func (s *Store) ListJargon(chatID string, limit int) ([]JargonRecord, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var rows *sql.Rows
+	var err error
+	if chatID != "" && chatID != "all" {
+		rows, err = s.db.Query(`SELECT id, chat_id, norm_key, content, meaning, count, is_jargon, enabled, locked, last_used_at FROM jargon WHERE chat_id = ? ORDER BY count DESC LIMIT ?`, chatID, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, chat_id, norm_key, content, meaning, count, is_jargon, enabled, locked, last_used_at FROM jargon ORDER BY count DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []JargonRecord
+	for rows.Next() {
+		var r JargonRecord
+		var isJ sql.NullInt64
+		var en, lk int
+		if rows.Scan(&r.ID, &r.ChatID, &r.NormKey, &r.Content, &r.Meaning, &r.Count, &isJ, &en, &lk, &r.LastUsedAt) != nil {
+			continue
+		}
+		if isJ.Valid {
+			b := isJ.Int64 != 0
+			r.IsJargon = &b
+		}
+		r.Enabled = en != 0
+		r.Locked = lk != 0
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s *Store) UpdateJargon(id int64, meaning string, enabled bool) error {
+	en := 0
+	if enabled {
+		en = 1
+	}
+	_, err := s.db.Exec(`UPDATE jargon SET meaning = ?, enabled = ?, is_jargon = 1, locked = 1 WHERE id = ?`, strings.TrimSpace(meaning), en, id)
+	return err
+}
+
+func (s *Store) DeleteJargon(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM jargon WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) UpdateSticker(id, emotion, description string) error {
+	_, err := s.db.Exec(`UPDATE stickers SET emotion = ?, description = ? WHERE id = ?`, strings.TrimSpace(emotion), strings.TrimSpace(description), id)
+	return err
+}
+
+func (s *Store) DeleteSticker(id string) error {
+	_, err := s.db.Exec(`DELETE FROM stickers WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) DeleteProfile(scope, userID string) error {
+	if scope != "" {
+		_, err := s.db.Exec(`DELETE FROM user_profiles WHERE scope = ? AND user_id = ?`, scope, userID)
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM user_profiles WHERE user_id = ?`, userID)
+	return err
+}
+
+func (s *Store) DeleteDiariesMatching(keywords []string) (int64, error) {
+	var total int64
+	for _, kw := range keywords {
+		kw = strings.TrimSpace(kw)
+		if len([]rune(kw)) < 2 {
+			continue
+		}
+		res, err := s.db.Exec(`DELETE FROM diaries WHERE content LIKE ?`, "%"+kw+"%")
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
+}
