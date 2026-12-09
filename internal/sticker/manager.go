@@ -84,18 +84,16 @@ var specificCaptionMarkers = []string{
 	"下班", "打卡", "牌子", "驳回", "准奏", "打劫", "举着", "手牌",
 }
 
-// 通用纯情绪/常见表情神态词：当 intent 仅表达这些通用神态时允许较平滑地匹配同情绪无配文通用图；
-// 若 intent 含有这些词之外的冷门道具或具体场景动作（如“递耳机”“改稿”“端茶”），则触发严格意图校验。
-var genericMoodKeywords = []string{
-	"开心", "高兴", "微笑", "笑", "偷笑", "得意", "骄傲", "自豪", "赞", "夸",
-	"撒娇", "贴贴", "卖萌", "蹭蹭", "抱抱", "求抱抱", "求夸", "表扬", "比心", "乖巧",
-	"害羞", "脸红", "捂脸", "低头", "扭头", "不好意思", "羞", "慌",
-	"傲娇", "叉腰", "哼", "撅嘴", "撇嘴", "别扭", "嘴硬", "鼓腮", "腮帮",
-	"委屈", "泪目", "想哭", "难过", "可怜", "拽衣角", "小声", "哭",
-	"无语", "无奈", "叹气", "发呆", "面无表情", "斜视", "翻白眼", "摆烂", "盯", "嫌弃",
-	"吐槽", "嘲讽", "调侃", "阴阳", "看戏", "吃瓜", "乐", "抽象",
-	"震惊", "惊讶", "懵", "疑惑", "问号", "困惑", "呆",
-	"生气", "愤怒", "炸毛", "凶", "挥手", "高冷", "冷淡", "摸鱼", "困",
+// 具体道具/场景动作词：当模型在 intent 里写了这类明确物件或具体事务动作（如「递耳机」「改稿」「敲代码」），
+// 若图库中既无词法命中又无极高语义匹配，宁缺毋滥跳过发图，防止随便凑图导致上下文出戏；
+// 而像「轻晃尾巴」「偷看主人」「捂脸」「心疼安慰」「叉腰」这类纯神态/情绪修饰，则允许正常匹配同情绪无配文通用图。
+var concretePropOrActionMarkers = []string{
+	"耳机", "递出", "递给", "递来", "递上", "递茶", "递水", "递纸", "递话筒", "递麦",
+	"改稿", "写稿", "写代码", "敲代码", "编程", "干活", "打工", "加班", "上班", "下班", "打卡",
+	"端茶", "倒水", "泡茶", "喝茶", "喝咖啡", "喝奶茶", "喝酒", "干杯", "吃饭", "做饭", "端碗", "喂饭",
+	"手机", "电脑", "键盘", "鼠标", "吉他", "钢琴", "相机", "拍照", "录像", "话筒", "唱歌", "听歌",
+	"画画", "画图", "写字", "看书", "读书", "作业", "考试", "开车", "出门", "逛街", "打游戏", "开黑",
+	"送花", "举牌", "打劫", "掏枪", "拿刀", "递烟", "点烟", "点歌", "搬砖",
 }
 
 func hasSpecificCaption(desc string) bool {
@@ -107,26 +105,18 @@ func hasSpecificCaption(desc string) bool {
 	return false
 }
 
-func isGenericMoodIntent(intent string) bool {
+// isConcretePropIntent 判断意图是否明确包含图库里通常没有的冷门道具或具体事务动作。
+func isConcretePropIntent(intent string) bool {
 	s := strings.TrimSpace(intent)
 	if s == "" {
-		return true
+		return false
 	}
-	rem := s
-	for _, kw := range genericMoodKeywords {
-		rem = strings.ReplaceAll(rem, kw, "")
-	}
-	// 去除常见修饰副词与助词后，若还剩 >=2 个实字，说明含具体场景/道具动作（如“递出耳机”“准备改稿”）
-	for _, filler := range []string{"轻轻", "微微", "小声", "有点", "一脸", "准备", "正在", "看着", "着", "的", "地", "得", "了", "一下", "一下下"} {
-		rem = strings.ReplaceAll(rem, filler, "")
-	}
-	remainRunes := 0
-	for _, r := range rem {
-		if unicode.Is(unicode.Han, r) || unicode.IsLetter(r) {
-			remainRunes++
+	for _, kw := range concretePropOrActionMarkers {
+		if strings.Contains(s, kw) {
+			return true
 		}
 	}
-	return remainRunes <= 1
+	return false
 }
 
 // extractIntentBigrams 提取意图的中文 2-gram 词片，用于衡量画面描述是否真正包含该意图要素。
@@ -299,7 +289,7 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 		}
 	}
 
-	specificIntent := intent != "" && !isGenericMoodIntent(intent)
+	specificIntent := isConcretePropIntent(intent)
 
 	type scored struct {
 		rec       memory.StickerRecord
@@ -384,30 +374,26 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 	best := cands[0]
 	bestName := filepath.Base(best.path)
 
-	// === 宁缺毋滥严格意图门限 ===
-	// A) 具体场景/道具意图（如「递出耳机」「准备改稿」「轻晃尾巴干活」）：
-	//    库里必须真的有对应画面词命中，或语义非常贴合，绝不随便拿一张同情绪无关图硬凑！
+	// === 平衡版宁缺毋滥门限 ===
+	// A) 明确包含冷门道具/事务动作（如「递耳机」「准备改稿」「敲代码」）：
+	//    库里必须真的有对应画面词命中，或同情绪极高语义，绝不拿无关图硬凑破坏上下文！
 	if specificIntent {
 		if isDenseBERT {
-			// BGE-small-zh-v1.5 语义刻度：
-			// - 有词法命中（>=1个实词2-gram重合）：要求 semCore >= 0.56 且情绪兼容
-			// - 完全无词法命中：必须同情绪且语义极高（>= 0.72），否则宁缺毋滥放弃发图
 			okByLex := best.lexHit >= 0.25 && best.semCore >= 0.56 && best.aff >= 0.55 && !best.hasCap
 			okByExact := best.exactLex && best.semCore >= 0.50
 			okByHighSem := best.aff >= 1.0 && best.semCore >= 0.72 && !best.hasCap
 			if !(okByLex || okByExact || okByHighSem) {
 				return SelectResult{
-					SkipReason:    fmt.Sprintf("具体意图「%s」库内无匹配画面(sem=%.2f lex=%.2f)", intent, best.semCore, best.lexHit),
+					SkipReason:    fmt.Sprintf("具体道具/动作「%s」库内无匹配画面(sem=%.2f lex=%.2f)", intent, best.semCore, best.lexHit),
 					SemScore:      best.semCore,
 					LexScore:      best.lexHit,
 					BestCandidate: bestName,
 				}, len(all)
 			}
 		} else {
-			// N-gram 兜底模式（主要供无模型环境与单测）：具体意图必须至少词法命中或高 N-gram 相似度
 			if best.lexHit == 0 && best.semCore < 0.45 {
 				return SelectResult{
-					SkipReason:    fmt.Sprintf("具体意图「%s」未命中词法且语义偏低(sem=%.2f)", intent, best.semCore),
+					SkipReason:    fmt.Sprintf("具体道具/动作「%s」未命中词法且语义偏低(sem=%.2f)", intent, best.semCore),
 					SemScore:      best.semCore,
 					LexScore:      best.lexHit,
 					BestCandidate: bestName,
@@ -415,8 +401,8 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 			}
 		}
 	} else if intent != "" {
-		// B) 通用纯情绪神态意图（如「害羞捂脸」「傲娇叉腰」「无语盯」）：
-		//    要求情绪准确且语义合理，同时过滤强限定配文图
+		// B) 日常情绪与神态描写（如「轻晃尾巴偷看主人」「捂脸偷看」「心疼安慰」「傲娇叉腰」）：
+		//    优先确保不发带无关强配文的梗图，同情绪平滑放行，让现有 77 张图自然活跃！
 		if isDenseBERT {
 			if best.hasCap && best.lexHit == 0 {
 				return SelectResult{
@@ -425,13 +411,13 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 					BestCandidate: bestName,
 				}, len(all)
 			}
-			minSem := 0.52
+			minSem := 0.45
 			if best.aff < 1.0 {
-				minSem = 0.62 // 跨近义情绪（如 傲娇->害羞）门槛更高
+				minSem = 0.55
 			}
 			if best.lexHit == 0 && best.semCore < minSem {
 				return SelectResult{
-					SkipReason:    fmt.Sprintf("语义贴合度不足(sem=%.2f < %.2f)", best.semCore, minSem),
+					SkipReason:    fmt.Sprintf("语义贴合度偏低(sem=%.2f < %.2f)", best.semCore, minSem),
 					SemScore:      best.semCore,
 					BestCandidate: bestName,
 				}, len(all)
