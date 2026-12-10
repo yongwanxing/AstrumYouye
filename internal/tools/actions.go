@@ -93,6 +93,36 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 		},
 	})
 
+	// 2b. list_recent_images（查看本会话近期 [img:XXX] 短图片索引，方便改图/发说说/发图精准引用）
+	reg.Register(Spec{
+		Name:        "list_recent_images",
+		Description: "列出当前会话最近入站或生成的图片短索引（如 [img:001]、[img:002]），方便在画图参考、发说说或发文件时直接引用，避免拼错路径。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"limit": map[string]any{"type": "integer", "description": "返回最近几张，默认 10"},
+			},
+		},
+		Handler: func(_ context.Context, tc ToolContext, rawArgs string) ToolResult {
+			if deps.ImageStore == nil {
+				return ToolResult{Success: false, Error: "no_image_store", Content: "图片索引库未就绪"}
+			}
+			var args struct {
+				Limit int `json:"limit"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			items := deps.ImageStore.ListRecent(tc.ChatID, args.Limit)
+			if len(items) == 0 {
+				return ToolResult{Success: true, Content: "当前会话最近还没有记录图片索引。"}
+			}
+			var lines []string
+			for _, it := range items {
+				lines = append(lines, fmt.Sprintf("- %s | %s | %s (%s)", it.Tag, it.Source, filepath.Base(it.Path), it.CreatedAt.Format("15:04:05")))
+			}
+			return ToolResult{Success: true, Content: "本会话近期图片索引（从新到旧）：\n" + strings.Join(lines, "\n")}
+		},
+	})
+
 	// 3. poke_user（群聊/私聊戳一戳，支持填 QQ 号或群友昵称/外号，经出站防火墙校验）
 	reg.Register(Spec{
 		Name:        "poke_user",
@@ -252,6 +282,43 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 				return ToolResult{Success: false, Error: err.Error(), Content: "更新档案失败：" + err.Error()}
 			}
 			return ToolResult{Success: true, Content: "已经认真记进档案本里啦！"}
+		},
+	})
+
+	// 4b. record_group_jargon（当群友科普本群黑话/内部梗时，幽夜当场记入本群 SQLite 黑话库）
+	reg.Register(Spec{
+		Name:        "record_group_jargon",
+		Description: "当群友解释或科普某个本群专属黑话、内部梗或外号简称时，立刻把它记入本群黑话库（严格按群隔离，不会串到其他群）。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"term":    map[string]any{"type": "string", "description": "黑话或群梗词条（2-16字）"},
+				"meaning": map[string]any{"type": "string", "description": "清晰简短的释义"},
+			},
+			"required": []string{"term", "meaning"},
+		},
+		Handler: func(_ context.Context, tc ToolContext, rawArgs string) ToolResult {
+			if tc.Mode != "group" {
+				return ToolResult{Success: false, Error: "group_only", Content: "群黑话只能在群聊里记录哦。"}
+			}
+			if deps.Memory == nil {
+				return ToolResult{Success: false, Error: "no_memory", Content: "记忆库未就绪"}
+			}
+			var args struct {
+				Term    string `json:"term"`
+				Meaning string `json:"meaning"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			term := strings.TrimSpace(args.Term)
+			meaning := strings.TrimSpace(args.Meaning)
+			if len([]rune(term)) < 2 || len([]rune(meaning)) < 2 {
+				return ToolResult{Success: false, Error: "invalid_args", Content: "词条和释义都不能为空哦"}
+			}
+			_, _, err := deps.Memory.UpsertJargonAuto(tc.ChatID, term, meaning, true)
+			if err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: "记录群黑话失败：" + err.Error()}
+			}
+			return ToolResult{Success: true, Content: fmt.Sprintf("记住啦！本群黑话「%s」= %s。", term, meaning)}
 		},
 	})
 

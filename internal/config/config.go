@@ -190,6 +190,41 @@ type QZoneMonitorConfig struct {
 	AutoCommentFriends bool `yaml:"auto_comment_friends"`
 }
 
+type JargonConfig struct {
+	Enabled         bool  `yaml:"enabled"`
+	MaxPerTurn      int   `yaml:"max_per_turn"`
+	CooldownSeconds int   `yaml:"cooldown_seconds"`
+	AutoMine        bool  `yaml:"auto_mine"`
+	MineMinMessages int   `yaml:"mine_min_messages"`
+	MineCooldownHrs int   `yaml:"mine_cooldown_hours"`
+	MineMaxPerRun   int   `yaml:"mine_max_per_run"`
+	InferThresholds []int `yaml:"infer_thresholds"`
+}
+
+type DailyPosterConfig struct {
+	Enabled     bool    `yaml:"enabled"`
+	Time        string  `yaml:"time"`
+	Groups      []int64 `yaml:"groups"`
+	MinMessages int     `yaml:"min_messages"`
+	Theme       string  `yaml:"theme"`
+}
+
+// MCPServerConfig 描述一个外部 MCP 工具服务端（支持 streamable HTTP / SSE 与懒加载 stdio 两种传输）。
+type MCPServerConfig struct {
+	Name              string            `yaml:"name"`
+	Enabled           bool              `yaml:"enabled"`
+	Transport         string            `yaml:"transport"` // "http" | "stdio"
+	URL               string            `yaml:"url"`       // transport=http 时必填
+	Command           string            `yaml:"command"`   // transport=stdio 时必填
+	Args              []string          `yaml:"args"`
+	Headers           map[string]string `yaml:"headers"`
+	Env               map[string]string `yaml:"env"`
+	Prefix            string            `yaml:"prefix"`              // 可选工具名前缀（防撞名）
+	TimeoutSeconds    int               `yaml:"timeout_seconds"`     // 单次工具调用超时，默认 30s
+	IdleTTLSeconds    int               `yaml:"idle_ttl_seconds"`    // stdio 空闲自动回收时间，默认 300s
+	MasterPrivateOnly bool              `yaml:"master_private_only"` // 设为 true 时仅主人私聊可见
+}
+
 // Config 与现有 configs/config.yaml 完全兼容。
 type Config struct {
 	RobotName               string           `yaml:"robot_name"`
@@ -202,14 +237,17 @@ type Config struct {
 	Target                  TargetConfig     `yaml:"target"`
 	Diary                   DiaryConfig      `yaml:"diary"`
 	Search                  SearchConfig     `yaml:"search"`
-	RAG                     RAGConfig        `yaml:"rag"`
-	ReplyStyle              ReplyStyleConfig `yaml:"reply_style"`
-	Energy                  EnergyConfig     `yaml:"energy"`
-	Attention               AttentionConfig  `yaml:"attention"`
-	Paths                   PathsConfig      `yaml:"paths"`
+	RAG                     RAGConfig           `yaml:"rag"`
+	Jargon                  JargonConfig        `yaml:"jargon"`
+	ReplyStyle              ReplyStyleConfig    `yaml:"reply_style"`
+	Energy                  EnergyConfig        `yaml:"energy"`
+	Attention               AttentionConfig     `yaml:"attention"`
+	Paths                   PathsConfig         `yaml:"paths"`
 	Timing                  TimingConfig        `yaml:"timing"`
 	GitHubMonitor           GitHubMonitorConfig `yaml:"github_monitor"`
 	QZoneMonitor            QZoneMonitorConfig  `yaml:"qzone_monitor"`
+	DailyPoster             DailyPosterConfig   `yaml:"daily_poster"`
+	MCPServers              []MCPServerConfig   `yaml:"mcp_servers"`
 	DailyJobs               DailyJobsConfig     `yaml:"daily_jobs"`
 	StatusPullEnabled       bool             `yaml:"status_pull_enabled"`
 	StatusPullURL           string           `yaml:"status_pull_url"`
@@ -264,6 +302,21 @@ func Default() *Config {
 			Enabled:          true,
 			RetrievalTopK:    20,
 			KeepLastDialogue: 24,
+		},
+		Jargon: JargonConfig{
+			Enabled:         true,
+			MaxPerTurn:      3,
+			CooldownSeconds: 600,
+			AutoMine:        true,
+			MineMinMessages: 30,
+			MineCooldownHrs: 8,
+			MineMaxPerRun:   3,
+		},
+		DailyPoster: DailyPosterConfig{
+			Enabled:     false,
+			Time:        "23:30",
+			MinMessages: 20,
+			Theme:       "gothic",
 		},
 		ReplyStyle: ReplyStyleConfig{
 			EchoEnabled:      true,

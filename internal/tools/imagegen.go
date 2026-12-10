@@ -42,27 +42,42 @@ var (
 	imgTagRe           = regexp.MustCompile(`\[img:(\d{1,3})\]`)
 )
 
+// ImageIndexEntry 记录单张索引图片的元信息，便于模型回看与复用。
+type ImageIndexEntry struct {
+	Tag       string
+	Path      string
+	Source    string
+	CreatedAt time.Time
+}
+
 // ImageIndexStore 管理每个会话的近期图片索引 [img:001] -> 本地绝对路径，供画图/发说说/发文件复用。
 type ImageIndexStore struct {
-	dir string
-	mu  sync.RWMutex
-	seq map[string]int
-	idx map[string]map[string]string // chatID -> "001" -> absPath
-	rec map[string][]string          // chatID -> recent absPaths
+	dir     string
+	mu      sync.RWMutex
+	seq     map[string]int
+	idx     map[string]map[string]string   // chatID -> "001" -> absPath
+	rec     map[string][]string            // chatID -> recent absPaths
+	entries map[string][]ImageIndexEntry   // chatID -> recent indexed entries
+	savedN  int
 }
 
 func NewImageIndexStore(projectRoot string) *ImageIndexStore {
 	dir := filepath.Join(projectRoot, "data", "image_store")
 	_ = os.MkdirAll(dir, 0o755)
 	return &ImageIndexStore{
-		dir: dir,
-		seq: map[string]int{},
-		idx: map[string]map[string]string{},
-		rec: map[string][]string{},
+		dir:     dir,
+		seq:     map[string]int{},
+		idx:     map[string]map[string]string{},
+		rec:     map[string][]string{},
+		entries: map[string][]ImageIndexEntry{},
 	}
 }
 
 func (s *ImageIndexStore) Save(chatID string, data []byte, mime string) (indexTag, absPath string) {
+	return s.SaveWithSource(chatID, data, mime, "入站图片")
+}
+
+func (s *ImageIndexStore) SaveWithSource(chatID string, data []byte, mime, source string) (indexTag, absPath string) {
 	ext := ".jpg"
 	switch strings.ToLower(mime) {
 	case "image/png":
@@ -82,6 +97,31 @@ func (s *ImageIndexStore) Save(chatID string, data []byte, mime string) (indexTa
 	if err := os.WriteFile(full, data, 0o644); err != nil {
 		return "", ""
 	}
+	tag := s.recordLocked(chatID, code, full, source)
+	s.savedN++
+	if s.savedN%20 == 0 {
+		s.pruneOldStoredFilesLocked(120)
+	}
+	return tag, full
+}
+
+// RegisterFile 将已落盘的生成图/手账图/海报图注册为本会话 [img:XXX] 短索引，不重复写盘。
+func (s *ImageIndexStore) RegisterFile(chatID, absPath, source string) string {
+	absPath = strings.TrimSpace(absPath)
+	if chatID == "" || absPath == "" {
+		return ""
+	}
+	if _, err := os.Stat(absPath); err != nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq[chatID]++
+	code := fmt.Sprintf("%03d", s.seq[chatID])
+	return s.recordLocked(chatID, code, absPath, source)
+}
+
+func (s *ImageIndexStore) recordLocked(chatID, code, full, source string) string {
 	if s.idx[chatID] == nil {
 		s.idx[chatID] = map[string]string{}
 	}
@@ -90,7 +130,80 @@ func (s *ImageIndexStore) Save(chatID string, data []byte, mime string) (indexTa
 	if len(s.rec[chatID]) > 40 {
 		s.rec[chatID] = s.rec[chatID][len(s.rec[chatID])-40:]
 	}
-	return fmt.Sprintf("[img:%s]", code), full
+	if strings.TrimSpace(source) == "" {
+		source = "图片"
+	}
+	tag := fmt.Sprintf("[img:%s]", code)
+	s.entries[chatID] = append(s.entries[chatID], ImageIndexEntry{
+		Tag:       tag,
+		Path:      full,
+		Source:    source,
+		CreatedAt: time.Now(),
+	})
+	if len(s.entries[chatID]) > 40 {
+		s.entries[chatID] = s.entries[chatID][len(s.entries[chatID])-40:]
+	}
+	return tag
+}
+
+// ListRecent 按从新到旧返回本会话最近注册的图片短索引列表（严格按 chatID 隔离）。
+func (s *ImageIndexStore) ListRecent(chatID string, limit int) []ImageIndexEntry {
+	if limit <= 0 {
+		limit = 10
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.entries[chatID]
+	if len(list) == 0 {
+		return nil
+	}
+	if limit > len(list) {
+		limit = len(list)
+	}
+	out := make([]ImageIndexEntry, 0, limit)
+	for i := len(list) - 1; i >= len(list)-limit; i-- {
+		out = append(out, list[i])
+	}
+	return out
+}
+
+func (s *ImageIndexStore) pruneOldStoredFilesLocked(maxFiles int) {
+	if maxFiles <= 0 || s.dir == "" {
+		return
+	}
+	ents, err := os.ReadDir(s.dir)
+	if err != nil || len(ents) <= maxFiles {
+		return
+	}
+	type fileAge struct {
+		path string
+		mod  time.Time
+	}
+	var files []fileAge
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, fileAge{path: filepath.Join(s.dir, e.Name()), mod: info.ModTime()})
+	}
+	if len(files) <= maxFiles {
+		return
+	}
+	// 简单冒泡/选择删除最旧的一批，避免额外引入 sort 以外负担
+	for i := 0; i < len(files)-1; i++ {
+		for j := i + 1; j < len(files); j++ {
+			if files[j].mod.Before(files[i].mod) {
+				files[i], files[j] = files[j], files[i]
+			}
+		}
+	}
+	for i := 0; i < len(files)-maxFiles; i++ {
+		_ = os.Remove(files[i].path)
+	}
 }
 
 func (s *ImageIndexStore) Resolve(chatID, ref string) string {
@@ -361,17 +474,23 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 		return ToolResult{Success: false, Error: err.Error(), Content: "保存画图结果失败"}
 	}
 
+	tagNote := ""
+	if deps.ImageStore != nil {
+		if tag := deps.ImageStore.RegisterFile(tc.ChatID, outPath, "画图生成"); tag != "" {
+			tagNote = "，短索引 " + tag
+		}
+	}
 	refNote := ""
 	if len(refPaths) > 0 {
 		refNote = fmt.Sprintf("（已带 %d 张参考图图生图）", len(refPaths))
 	}
 	if deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
 		if err := deps.Gateway.SendLocalImage(ctx, tc.ChatID, tc.Mode, outPath, 0); err != nil {
-			return ToolResult{Success: true, Content: fmt.Sprintf("图片已生成%s并保存到 %s，但发 QQ 失败：%v", refNote, outPath, err)}
+			return ToolResult{Success: true, Content: fmt.Sprintf("图片已生成%s并保存到 %s%s，但发 QQ 失败：%v", refNote, outPath, tagNote, err)}
 		}
-		return ToolResult{Success: true, Content: fmt.Sprintf("画好啦%s！已发到聊天并保存至 output/%s。", refNote, filepath.Base(outPath))}
+		return ToolResult{Success: true, Content: fmt.Sprintf("画好啦%s！已发到聊天并保存至 output/%s%s（后续改图或发说说可直接引用该短索引）。", refNote, filepath.Base(outPath), tagNote)}
 	}
-	return ToolResult{Success: true, Content: fmt.Sprintf("图片已生成%s并保存至 output/%s（沙盒模式不发 QQ）。", refNote, filepath.Base(outPath))}
+	return ToolResult{Success: true, Content: fmt.Sprintf("图片已生成%s并保存至 output/%s%s（沙盒模式不发 QQ）。", refNote, filepath.Base(outPath), tagNote)}
 }
 
 func callOpenAIImageGenerate(ctx context.Context, baseURL, apiKey, model, prompt, size string) ([]byte, error) {

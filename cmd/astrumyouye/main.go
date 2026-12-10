@@ -20,12 +20,15 @@ import (
 	chatctx "AstrumYouye/internal/context"
 	"AstrumYouye/internal/embed"
 	"AstrumYouye/internal/gateway"
+	"AstrumYouye/internal/jargon"
 	"AstrumYouye/internal/llm"
 	"AstrumYouye/internal/logger"
 	"AstrumYouye/internal/maid"
+	"AstrumYouye/internal/mcp"
 	"AstrumYouye/internal/media"
 	"AstrumYouye/internal/memory"
 	"AstrumYouye/internal/pipeline"
+	"AstrumYouye/internal/poster"
 	"AstrumYouye/internal/prompts"
 	"AstrumYouye/internal/scheduler"
 	"AstrumYouye/internal/sender"
@@ -132,6 +135,9 @@ func main() {
 	visionAnalyzer := media.NewVisionFallbackAnalyzer(cfg)
 	mediaRouter := media.NewRouter(cfg.Model.NativeVisionMaxImages, cfg.Model.NativeVisionHistoryTurns, visionAnalyzer)
 	llmClient := llm.NewClient(cfg)
+	jargonMiner := jargon.NewMiner(cfg, llmClient, memStore)
+	mcpMgr := mcp.NewManager(cfg.MCPServers)
+	defer mcpMgr.Close()
 	assembler := chatctx.NewAssembler(chatctx.DefaultHistoryTokenBudget, chatctx.DefaultHistoryLowWatermark)
 	decision := pipeline.NewDecisionEngine(cfg)
 	replyWatch := pipeline.NewReplyWatch()
@@ -396,7 +402,37 @@ func main() {
 				})
 			}
 
-			chatRes, _, err := tools.RunLoop(
+			midTurnDrain := func() string {
+				if iceBreak || queue == nil {
+					return ""
+				}
+				extraMsgs := queue.DrainMidTurn(chatID)
+				if len(extraMsgs) == 0 {
+					return ""
+				}
+				var parts []string
+				for _, em := range extraMsgs {
+					if em.Content != "" {
+						parts = append(parts, em.Content)
+					}
+					if mode == "group" && !em.IsBot {
+						jargonMiner.RecordMessage(chatID)
+					}
+				}
+				if len(parts) == 0 {
+					return ""
+				}
+				joined := strings.Join(parts, " | ")
+				if combinedText != "" {
+					combinedText += " | " + joined
+				} else {
+					combinedText = joined
+				}
+				log.Printf("[MidTurn] [%s] 回合中途感知到 %d 条新插话，已自然并入本轮思考", chatID, len(extraMsgs))
+				return "【回合中途刚收到的新补充，请顺带一起回应】\n" + joined
+			}
+
+			chatRes, _, err := tools.RunLoopWithMidTurn(
 				runCtx, llmClient, reg,
 				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, UserID: primaryUserID},
 				msgs, cfg.Timing.ToolCallMaxRounds, streamer,
@@ -406,6 +442,7 @@ func main() {
 						Role: "tool", Content: summary, Time: nowStr,
 					})
 				},
+				midTurnDrain,
 			)
 			if streamer != nil {
 				streamer.Settle()
@@ -678,6 +715,9 @@ func main() {
 		isKnownBot := cfg.IsKnownBot(ev.UserID)
 		if !isKnownBot {
 			replyWatch.OnHumanMessage(chatID)
+			if mode == "group" {
+				jargonMiner.RecordMessage(chatID)
+			}
 		}
 		cleanText := pipeline.SanitizeUserText(raw)
 		called := mode != "group" ||
@@ -734,9 +774,14 @@ func main() {
 	tools.RegisterActionTools(reg, actionDeps)
 	tools.RegisterMusicTools(reg, actionDeps)
 	tools.RegisterQZoneAndLifeTools(reg, actionDeps)
+	poster.RegisterPosterTool(reg, cfg, llmClient, memStore, imageStore, gw, projectRoot, *noNapCat)
+	if mcpCount := mcpMgr.RegisterAll(ctx, reg); mcpCount > 0 {
+		log.Printf("[MCP] 共挂载 %d 个外部 MCP 工具", mcpCount)
+	}
 	sched = scheduler.NewEngine(cfg, llmClient, memStore, promptMgr, decision, queue, gw, *testGroup)
+	sched.SetExtras(jargonMiner, imageStore, projectRoot)
 	qzoneMon := scheduler.NewQZoneMonitor(cfg, llmClient, promptMgr, gw, dataDir, *testGroup, isBlacklisted)
-	log.Printf("[Tools] 已注册 %d 个内置工具", len(reg.OpenAISchemas()))
+	log.Printf("[Tools] 已注册 %d 个内置/扩展工具", len(reg.OpenAISchemas()))
 
 	// 启动内嵌 Go Web 控制台
 	if strings.ToLower(strings.TrimSpace(*webuiAddr)) != "off" && strings.TrimSpace(*webuiAddr) != "" {

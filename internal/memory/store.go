@@ -735,6 +735,45 @@ func (s *Store) UpsertJargon(j JargonRecord) error {
 	return err
 }
 
+// UpsertJargonAuto 自动挖掘或当场学梗写入本群黑话：
+// - 若条目已被主人在 WebUI 锁定（locked=1）且非手动强制写入，则严格跳过绝不覆盖；
+// - 已存在未锁定条目则累加出现次数并刷新释义，严格按 chat_id 隔离不串群。
+func (s *Store) UpsertJargonAuto(chatID, term, meaning string, manualLock bool) (inserted bool, skippedLocked bool, err error) {
+	chatID = strings.TrimSpace(chatID)
+	term = strings.TrimSpace(term)
+	meaning = strings.TrimSpace(meaning)
+	if chatID == "" || term == "" || meaning == "" {
+		return false, false, nil
+	}
+	norm := strings.ToLower(strings.Join(strings.Fields(term), " "))
+	var id int64
+	var count, locked int
+	qErr := s.db.QueryRow(`SELECT id, count, locked FROM jargon WHERE chat_id = ? AND norm_key = ?`, chatID, norm).Scan(&id, &count, &locked)
+	if qErr == nil {
+		if locked != 0 && !manualLock {
+			return false, true, nil
+		}
+		lk := locked
+		if manualLock {
+			lk = 1
+		}
+		_, err = s.db.Exec(
+			`UPDATE jargon SET content = ?, meaning = ?, count = ?, is_jargon = 1, enabled = 1, locked = ? WHERE id = ?`,
+			term, meaning, count+1, lk, id,
+		)
+		return false, false, err
+	}
+	lk := 0
+	if manualLock {
+		lk = 1
+	}
+	_, err = s.db.Exec(`
+		INSERT INTO jargon(chat_id, norm_key, content, meaning, count, is_jargon, enabled, locked, last_used_at)
+		VALUES(?, ?, ?, ?, 1, 1, 1, ?, 0)
+	`, chatID, norm, term, meaning, lk)
+	return true, false, err
+}
+
 func (s *Store) MatchJargonHint(chatID, text string, maxPerTurn int, cooldownSec float64) string {
 	low := strings.ToLower(strings.TrimSpace(text))
 	if low == "" || chatID == "" {

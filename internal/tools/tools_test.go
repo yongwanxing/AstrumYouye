@@ -475,3 +475,29 @@ func TestMarkdownCardRendererAndTrim(t *testing.T) {
 		t.Fatalf("unexpected forward nodes: %+v", nodes)
 	}
 }
+
+func TestImageIndexRegisterFileAndIsolation(t *testing.T) {
+	root := t.TempDir()
+	store := NewImageIndexStore(root)
+
+	outDir := filepath.Join(root, "output")
+	_ = os.MkdirAll(outDir, 0o755)
+	p1 := filepath.Join(outDir, "gen1.png")
+	_ = os.WriteFile(p1, []byte("fake-png-bytes"), 0o644)
+
+	tag1 := store.RegisterFile("G_A", p1, "画图生成")
+	if tag1 != "[img:001]" {
+		t.Fatalf("expected [img:001], got %q", tag1)
+	}
+	if resolved := store.Resolve("G_A", "[img:001]"); resolved != p1 {
+		t.Fatalf("expected resolve to %q, got %q", p1, resolved)
+	}
+	// 严格按会话隔离：隔壁群不能解析 G_A 的短索引
+	if leak := store.Resolve("G_B", "[img:001]"); leak != "" {
+		t.Fatalf("expected cross-chat isolation, got %q", leak)
+	}
+	recent := store.ListRecent("G_A", 5)
+	if len(recent) != 1 || recent[0].Tag != "[img:001]" || recent[0].Source != "画图生成" {
+		t.Fatalf("unexpected ListRecent: %+v", recent)
+	}
+}

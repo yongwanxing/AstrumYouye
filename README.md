@@ -175,6 +175,16 @@ AstrumYouye/
 
 ---
 
+## 🙏 致谢（Acknowledgements）
+
+**AstrumYouye** 的诞生与演进离不开开源社区优秀项目的设计启发与生态支持，在此诚挚致谢：
+
+- **[Yuki-Chan-Bot](https://github.com/Eganchiyu/Yuki-Chan-Bot)**：初代 Python 架构原型与灵感来源，启发了拟人化陪伴、精力值/生物钟有机节律、双池记忆日记与群黑话体系。
+- **[Snowball](https://github.com/Eganchiyu/snowball)**：在纯 Go 内核演进过程中，其通用 MCP 外设接入、`[img:XXX]` 短图片索引、群黑话自动挖掘、每日群聊日报海报与回合中途插话感知等架构思路为本项目提供了宝贵启发（本项目相关能力均为纯 Go 独立原创实现）。
+- **核心开源生态**：感谢 **NapCat / OneBot v11**、**BAAI/bge-small-zh-v1.5** 本地中文向量模型以及 **modernc.org/sqlite** 纯 Go SQLite 驱动等开源基石项目。
+
+---
+
 <div align="center">
   <p>
     <i>「既然都看到这里了，不给人家点个 ⭐ Star 再走吗？<s>才、才没有很期待呢！</s>」</i>

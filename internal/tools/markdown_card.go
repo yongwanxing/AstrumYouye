@@ -562,6 +562,11 @@ func trimBottomUniformBackground(pngPath string, padPx int) error {
 	return os.Rename(tmp, pngPath)
 }
 
+// RenderHTMLToPNG 复用本地无头 Chrome 2x 截图与纯 Go 底部留白裁切，供手账卡片和每日群报海报共用。
+func RenderHTMLToPNG(ctx context.Context, htmlContent, outPNG string) error {
+	return renderHTMLToCardPNG(ctx, htmlContent, outPNG)
+}
+
 func renderHTMLToCardPNG(ctx context.Context, htmlContent, outPNG string) error {
 	chromeBin := findHeadlessBrowser()
 	if chromeBin == "" {
@@ -748,8 +753,14 @@ func registerMarkdownCardTool(reg *Registry, deps ActionDeps) {
 			if err := renderHTMLToCardPNG(ctx, htmlDoc, outPath); err != nil {
 				return ToolResult{Success: false, Error: err.Error(), Content: "渲染手账卡片失败：" + err.Error()}
 			}
+			tagNote := ""
+			if deps.ImageStore != nil {
+				if tag := deps.ImageStore.RegisterFile(tc.ChatID, outPath, "手账卡片"); tag != "" {
+					tagNote = "（短索引 " + tag + "）"
+				}
+			}
 			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				return ToolResult{Success: true, Content: fmt.Sprintf("（沙盒模式）手账卡片已渲染保存到 %s", outPath)}
+				return ToolResult{Success: true, Content: fmt.Sprintf("（沙盒模式）手账卡片已渲染保存到 %s%s", outPath, tagNote)}
 			}
 			if err := deps.Gateway.SendLocalImage(ctx, tc.ChatID, tc.Mode, outPath, 0); err != nil {
 				return ToolResult{Success: false, Error: err.Error(), Content: "卡片已渲染但发 QQ 失败：" + err.Error()}
@@ -770,7 +781,7 @@ func registerMarkdownCardTool(reg *Registry, deps ActionDeps) {
 			}
 			return ToolResult{
 				Success: true,
-				Content: fmt.Sprintf("已将《%s》渲染成精致手账卡片发到聊天里啦%s！接下来只需简单说一两句收尾，不用把长正文再文字复述一遍。", strings.TrimSpace(args.Title), fwdNote),
+				Content: fmt.Sprintf("已将《%s》渲染成精致手账卡片发到聊天里啦%s%s！接下来只需简单说一两句收尾，不用把长正文再文字复述一遍。", strings.TrimSpace(args.Title), tagNote, fwdNote),
 			}
 		},
 	})

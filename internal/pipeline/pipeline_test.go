@@ -239,3 +239,41 @@ func TestDebounceQueuePokeMerge(t *testing.T) {
 		t.Fatalf("timed out waiting for merged poke batch")
 	}
 }
+
+func TestDebounceQueueDrainMidTurn(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var drained []IncomingMessage
+	runs := 0
+	done := make(chan struct{}, 2)
+
+	var q *DebounceQueue
+	q = NewDebounceQueue(120*time.Millisecond, 40*time.Millisecond, func(_ context.Context, chatID, _ string, _ []IncomingMessage, _, _ bool) {
+		runs++
+		if runs == 1 {
+			close(started)
+			<-release
+			drained = q.DrainMidTurn(chatID)
+		}
+		done <- struct{}{}
+	})
+
+	ctx := context.Background()
+	q.Enqueue(ctx, &IncomingMessage{ChatID: "G_MID", Mode: "group", RawText: "第一句"}, "G_MID", "group", false, true, false)
+	<-started
+
+	// 回合进行期间又进来了新插话
+	q.Enqueue(ctx, &IncomingMessage{ChatID: "G_MID", Mode: "group", RawText: "顺便补充一句"}, "G_MID", "group", true, true, false)
+	close(release)
+	<-done
+
+	if len(drained) != 1 || drained[0].RawText != "顺便补充一句" {
+		t.Fatalf("expected 1 mid-turn message drained, got %+v", drained)
+	}
+	// 确认被 DrainMidTurn 吸收的插话不会再重复触发第二轮
+	select {
+	case <-done:
+		t.Fatalf("drained mid-turn message should not trigger duplicate turn")
+	case <-time.After(180 * time.Millisecond):
+	}
+}

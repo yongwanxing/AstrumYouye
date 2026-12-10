@@ -198,3 +198,27 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 	st.timer = time.AfterFunc(delay, run)
 	st.bufMu.Unlock()
 }
+
+// DrainMidTurn 在当前回合已持有群串行锁（例如工具调用间隙）时，无阻塞拉取新落入缓冲的群友插话，
+// 并立刻取消它们的重复定时触发，从而自然并入本轮思考而绝不重跑一轮。
+func (q *DebounceQueue) DrainMidTurn(chatID string) []IncomingMessage {
+	if q == nil || chatID == "" {
+		return nil
+	}
+	st := q.state(chatID)
+	st.bufMu.Lock()
+	defer st.bufMu.Unlock()
+	if len(st.buffer) == 0 {
+		return nil
+	}
+	out := make([]IncomingMessage, len(st.buffer))
+	copy(out, st.buffer)
+	st.buffer = nil
+	st.pendingForce = false
+	if st.timer != nil {
+		st.timer.Stop()
+		st.timer = nil
+	}
+	st.gen++
+	return out
+}

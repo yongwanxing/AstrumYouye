@@ -11,10 +11,13 @@ import (
 
 	"AstrumYouye/internal/config"
 	"AstrumYouye/internal/gateway"
+	"AstrumYouye/internal/jargon"
 	"AstrumYouye/internal/llm"
 	"AstrumYouye/internal/memory"
 	"AstrumYouye/internal/pipeline"
+	"AstrumYouye/internal/poster"
 	"AstrumYouye/internal/prompts"
+	"AstrumYouye/internal/tools"
 )
 
 type chatActivity struct {
@@ -29,19 +32,30 @@ type chatActivity struct {
 // 2. 群聊自然破冰：群安静达标且精力充沛时触发无污染破冰；
 // 3. 每日群打卡与点赞：按 daily_jobs 配置定时执行（灰度与沙盒模式自动收口防误触）。
 type Engine struct {
-	cfg       *config.Config
-	llm       *llm.Client
-	memory    *memory.Store
-	prompts   *prompts.Manager
-	decision  *pipeline.DecisionEngine
-	queue     *pipeline.DebounceQueue
-	gw        *gateway.OneBotGateway
-	testGroup int64
+	cfg         *config.Config
+	llm         *llm.Client
+	memory      *memory.Store
+	prompts     *prompts.Manager
+	decision    *pipeline.DecisionEngine
+	queue       *pipeline.DebounceQueue
+	gw          *gateway.OneBotGateway
+	jargonMiner *jargon.Miner
+	imageStore  *tools.ImageIndexStore
+	projectRoot string
+	testGroup   int64
 
-	mu        sync.Mutex
-	chats     map[string]*chatActivity
-	lastSignD string
-	lastLikeD string
+	mu          sync.Mutex
+	chats       map[string]*chatActivity
+	lastSignD   string
+	lastLikeD   string
+	lastPosterD string
+}
+
+// SetExtras 挂载可选的群黑话自动矿工与每日群报海报渲染依赖。
+func (e *Engine) SetExtras(jm *jargon.Miner, imgStore *tools.ImageIndexStore, projectRoot string) {
+	e.jargonMiner = jm
+	e.imageStore = imgStore
+	e.projectRoot = projectRoot
 }
 
 func NewEngine(
@@ -95,6 +109,10 @@ func (e *Engine) Run(ctx context.Context) {
 			e.tickAutoDiary(ctx, now)
 			e.tickIceBreak(ctx, now)
 			e.tickDailyJobs(ctx, now)
+			e.tickDailyPoster(ctx, now)
+			if e.jargonMiner != nil {
+				e.jargonMiner.Tick(ctx, now)
+			}
 		}
 	}
 }
@@ -242,6 +260,57 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 			} else {
 				log.Printf("[DailyJobs] 给主人每日点赞 %d 次完成", times)
 			}
+		}
+	}
+}
+
+// tickDailyPoster 按 daily_poster 配置定时渲染并发送群聊日报海报（默认 enabled=false，需手动开启）。
+func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
+	if e.cfg == nil || !e.cfg.DailyPoster.Enabled || e.gw == nil || !e.gw.IsConnected() || e.testGroup > 0 {
+		return
+	}
+	targetTime := strings.TrimSpace(e.cfg.DailyPoster.Time)
+	if targetTime == "" {
+		targetTime = "23:30"
+	}
+	today := now.Format("2006-01-02")
+	if now.Format("15:04") != targetTime || e.lastPosterD == today {
+		return
+	}
+	e.lastPosterD = today
+
+	groups := e.cfg.DailyPoster.Groups
+	if len(groups) == 0 {
+		groups = e.cfg.Target.Groups
+	}
+	minMsgs := e.cfg.DailyPoster.MinMessages
+	if minMsgs <= 0 {
+		minMsgs = 20
+	}
+	for _, gid := range groups {
+		gidStr := strconv.FormatInt(gid, 10)
+		if e.gw.AllowSend != nil && !e.gw.AllowSend(gidStr, "group") {
+			continue
+		}
+		if e.memory != nil && !e.memory.IsGroupActive(gidStr) {
+			continue
+		}
+		outPath, _, stats, err := poster.GenerateGroupPoster(
+			ctx, e.cfg, e.llm, e.memory, e.imageStore, e.projectRoot,
+			gidStr, "", e.cfg.DailyPoster.Theme, minMsgs, false,
+		)
+		if err != nil {
+			log.Printf("[DailyPoster] 群 %s 渲染群报失败: %v", gidStr, err)
+			continue
+		}
+		if outPath == "" {
+			log.Printf("[DailyPoster] 群 %s 今日消息不足 (%d < %d)，跳过发送", gidStr, stats.HumanMessages, minMsgs)
+			continue
+		}
+		if err := e.gw.SendLocalImage(ctx, gidStr, "group", outPath, 0); err != nil {
+			log.Printf("[DailyPoster] 群 %s 发送群报失败: %v", gidStr, err)
+		} else {
+			log.Printf("[DailyPoster] 群 %s 今日月夜群报发送成功（统计 %d 条消息）", gidStr, stats.HumanMessages)
 		}
 	}
 }

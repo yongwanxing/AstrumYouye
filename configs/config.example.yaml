@@ -88,6 +88,10 @@ jargon:
   enabled: true
   max_per_turn: 3
   cooldown_seconds: 600
+  auto_mine: true
+  mine_min_messages: 30
+  mine_cooldown_hours: 8
+  mine_max_per_run: 3
   infer_thresholds:
     - 4
     - 8
@@ -161,6 +165,24 @@ qzone_monitor:
   auto_reply_comments: true
   auto_like_friends: true
   auto_comment_friends: false
+
+# 每日群聊日报海报（默认关闭自动定时推送；随时可让幽夜手动调用 generate_group_poster 预览）
+daily_poster:
+  enabled: false
+  time: '23:30'
+  groups: []
+  min_messages: 20
+  theme: gothic
+
+# 通用 MCP 客户端（支持 streamable HTTP 与懒加载 stdio，空闲自动释放进程）
+mcp_servers: []
+#  - name: phone
+#    enabled: false
+#    transport: http
+#    url: http://127.0.0.1:8080/mcp
+#    prefix: phone_
+#    timeout_seconds: 30
+#    master_private_only: true
 
 daily_jobs:
   sign_enabled: true

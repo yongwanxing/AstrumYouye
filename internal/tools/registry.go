@@ -114,11 +114,7 @@ func (r *Registry) Execute(ctx context.Context, tc ToolContext, name, rawArgs st
 	return res
 }
 
-// RunLoop 执行多轮 ReAct 工具循环：
-// - 工具完整结果仅留在当轮 toolMessages 中供模型消费；
-// - 回调 onPersistToolResult 用于把精简摘要（<=360 字）写入长期历史，绝不膨胀；
-// - 同轮重复调用「同工具+同参数」自动去重；
-// - 支持传入 FirstSentenceStreamer，命中工具调用时自动静音重置。
+// RunLoop 执行多轮 ReAct 工具循环（默认不注入回合中途插话检查）。
 func RunLoop(
 	ctx context.Context,
 	client *llm.Client,
@@ -128,6 +124,26 @@ func RunLoop(
 	maxRounds int,
 	streamer *llm.FirstSentenceStreamer,
 	onPersistToolResult func(toolName, rawJSON string),
+) (*llm.ChatResult, bool, error) {
+	return RunLoopWithMidTurn(ctx, client, reg, tc, messages, maxRounds, streamer, onPersistToolResult, nil)
+}
+
+// RunLoopWithMidTurn 执行多轮 ReAct 工具循环，并在每轮工具调用落盘后检查回合中途新插话：
+// - 工具完整结果仅留在当轮 toolMessages 中供模型消费；
+// - 回调 onPersistToolResult 用于把精简摘要（<=360 字）写入长期历史，绝不膨胀；
+// - 回调 onMidTurnDrain 若返回非空新插话，则以尾部 user 消息追加，绝不破坏 system/历史 KV-Cache 前缀；
+// - 同轮重复调用「同工具+同参数」自动去重；
+// - 支持传入 FirstSentenceStreamer，命中工具调用时自动静音重置。
+func RunLoopWithMidTurn(
+	ctx context.Context,
+	client *llm.Client,
+	reg *Registry,
+	tc ToolContext,
+	messages []llm.ChatMessage,
+	maxRounds int,
+	streamer *llm.FirstSentenceStreamer,
+	onPersistToolResult func(toolName, rawJSON string),
+	onMidTurnDrain func() string,
 ) (*llm.ChatResult, bool, error) {
 	if maxRounds <= 0 {
 		maxRounds = 8
@@ -194,6 +210,16 @@ func RunLoop(
 				ToolCallID: call.ID,
 				Content:    rawJSON,
 			})
+		}
+
+		// 回合中途插话感知：工具执行间隙若本群刚来了新消息，顺手以尾部 user 补充并入本轮
+		if onMidTurnDrain != nil {
+			if extra := strings.TrimSpace(onMidTurnDrain()); extra != "" {
+				toolMsgs = append(toolMsgs, llm.ChatMessage{
+					Role:    "user",
+					Content: extra,
+				})
+			}
 		}
 	}
 
