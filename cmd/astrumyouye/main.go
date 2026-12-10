@@ -338,9 +338,7 @@ func main() {
 
 			ragInterest := 0.0
 			if mode == "group" && !forceReply && !iceBreak && !otherBotMentioned && cfg.RAG.Enabled && strings.TrimSpace(plainBatch) != "" {
-				if hits, err := memStore.SearchDiaries([]string{"group:" + chatID}, plainBatch, 1, false); err == nil && len(hits) > 0 {
-					ragInterest = hits[0].Score
-				}
+				ragInterest = memStore.ComputeTopicInterest("group:"+chatID, plainBatch)
 			}
 			if echoHint != "" && ragInterest < 0.85 {
 				ragInterest = 0.85
@@ -509,23 +507,32 @@ func main() {
 				Dynamic:      dyn,
 			})
 
-			// 全模态多轮视觉路由：还原最近 native_vision_history_turns（默认 4 轮）含图历史 + 当前轮新图！
-			// mediaRouter 会按逆序分配 12 张原生视觉预算，确保当前轮 100% 优先高清直传，剩余额度喂给最近历史轮（含旁听图）。
+			// 全模态多轮视觉路由：优先直传本轮新图 + 最多附带最近 2 轮（25 分钟内、最多 3 张）历史近图！
+			// 既保证「刚发的图下一轮亲眼可见」，又杜绝老截图长期拖爆 20k token 与首字延迟。
 			if len(msgs) > 0 {
 				var allTurnMedia []media.TurnMedia
 				histTurnCap := cfg.Model.NativeVisionHistoryTurns
-				if histTurnCap <= 0 {
-					histTurnCap = 4
+				if histTurnCap <= 0 || histTurnCap > 2 {
+					histTurnCap = 2
 				}
 				startRef := 0
 				if len(histImageRefs) > histTurnCap {
 					startRef = len(histImageRefs) - histTurnCap
 				}
+				const maxHistImgs = 3
+				const histImgTTL = 25 * time.Minute
 				histLoaded := 0
 				for _, ref := range histImageRefs[startRef:] {
+					if histLoaded >= maxHistImgs {
+						break
+					}
 					var items []media.ImageItem
 					for _, att := range ref.Attachments {
-						if att.Path == "" {
+						if histLoaded >= maxHistImgs || att.Path == "" {
+							break
+						}
+						info, serr := os.Stat(att.Path)
+						if serr != nil || info.IsDir() || time.Since(info.ModTime()) > histImgTTL {
 							continue
 						}
 						rawBytes, rerr := os.ReadFile(att.Path)

@@ -71,11 +71,14 @@ func NewEngine(
 	chats := map[string]*chatActivity{}
 	now := time.Now()
 	if cfg != nil {
-		for _, gid := range cfg.Target.Groups {
+		for idx, gid := range cfg.Target.Groups {
 			if gid > 0 {
+				// 错峰初始化各群冷却时间，杜绝刚启动满 45 分钟后所有安静群在同一秒齐射破冰
+				stagger := time.Duration(idx+1) * 20 * time.Minute
 				chats[strconv.FormatInt(gid, 10)] = &chatActivity{
 					mode:      "group",
 					lastMsgAt: now,
+					lastIceAt: now.Add(-3*time.Hour + stagger),
 				}
 			}
 		}

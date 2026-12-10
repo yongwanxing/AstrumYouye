@@ -142,4 +142,15 @@ func TestHistoryAttachmentsUnarchivedDiaryTouchSpeakerAndRecallCache(t *testing.
 	if len(r2) != 1 || r2[0].ID != "d_top1" {
 		t.Fatalf("expected top-1 diary carried over when next turn has pronoun query, got %+v", r2)
 	}
+
+	// 4. ComputeTopicInterest：包含「今天/时间」的无关闲聊绝不应触发 dateHits 0.65 保底拉爆激素
+	_ = st.UpsertDiary(DiaryRecord{ID: "d_ski", Scope: "group:G_TOPIC", Content: "今天在吉林滑雪摔了一跤还喝了热奶茶", SummaryTime: time.Now().Format("2006-01-02 15:04")})
+	unrelated := st.ComputeTopicInterest("group:G_TOPIC", "时间还真快啊 今天同学婚礼")
+	related := st.ComputeTopicInterest("group:G_TOPIC", "在吉林滑雪摔跤喝热奶茶")
+	if unrelated >= 0.45 {
+		t.Fatalf("unrelated chat with time words should stay low interest, got %.3f", unrelated)
+	}
+	if related <= unrelated {
+		t.Fatalf("related topic interest (%.3f) should exceed unrelated (%.3f)", related, unrelated)
+	}
 }

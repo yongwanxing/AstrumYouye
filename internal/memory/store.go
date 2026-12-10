@@ -699,6 +699,90 @@ func (s *Store) SearchDiaries(allowedScopes []string, query string, topK int, al
 	return scored, nil
 }
 
+// ComputeTopicInterest 专供群聊决策引擎计算纯话题兴趣度（0.0~0.65）：
+// - 彻底剔除 dateHits（如「时间/今天/最近」）的人为 0.65 保底分与 recentPool 兜底；
+// - 针对 bge-small-zh-v1.5 中文余弦天生偏高（无关句也有 0.55~0.68）做基线扣减与重映射，
+//   并取 Top-5 均值（对齐原版 session_pipeline），让话题激素回归原版舒适区间（15~45），
+//   不再因普通闲聊或纯其他 Bot 独白把激素顶爆到 80+ 导致话痨插话。
+func (s *Store) ComputeTopicInterest(scope, query string) float64 {
+	query = strings.TrimSpace(query)
+	if scope == "" || query == "" {
+		return 0
+	}
+	rows, err := s.db.Query(
+		`SELECT content, embedding, embed_dim FROM diaries WHERE scope = ? ORDER BY created_at DESC LIMIT 400`,
+		scope,
+	)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+
+	terms := s.extractTerms(query)
+	var qVec []float32
+	vecFloor := 0.15
+	vecSpan := 0.70
+	if s.embedder != nil {
+		qVec, _ = s.embedder.Embed(query)
+		if strings.Contains(strings.ToLower(s.embedder.Name()), "bge") {
+			vecFloor = 0.60
+			vecSpan = 0.32
+		}
+	}
+
+	var scores []float64
+	for rows.Next() {
+		var content string
+		var blob []byte
+		var dim int
+		if rows.Scan(&content, &blob, &dim) != nil {
+			continue
+		}
+		var calVec float64
+		if len(qVec) > 0 && dim == len(qVec) && len(blob) == dim*4 {
+			rawCos := float64(embed.Cosine(qVec, embed.DecodeVec(blob)))
+			if rawCos > vecFloor {
+				calVec = (rawCos - vecFloor) / vecSpan
+				if calVec > 1.0 {
+					calVec = 1.0
+				}
+			}
+		}
+		var lexScore float64
+		if len(terms) > 0 {
+			low := strings.ToLower(content)
+			hits := 0
+			for _, t := range terms {
+				if strings.Contains(low, t) {
+					hits++
+				}
+			}
+			lexScore = float64(hits) / float64(len(terms))
+		}
+		rel := calVec*0.65 + lexScore*0.35
+		if rel > 0.05 {
+			scores = append(scores, rel)
+		}
+	}
+	if len(scores) == 0 {
+		return 0
+	}
+	sort.Slice(scores, func(i, j int) bool { return scores[i] > scores[j] })
+	n := len(scores)
+	if n > 5 {
+		n = 5
+	}
+	var sum float64
+	for i := 0; i < n; i++ {
+		sum += scores[i]
+	}
+	avg := sum / float64(n)
+	if avg > 0.65 {
+		avg = 0.65
+	}
+	return avg
+}
+
 // --- 群友画像 ---
 
 func (s *Store) UpsertProfile(p UserProfile) error {

@@ -1,9 +1,14 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"strings"
 	"sync"
 
@@ -133,11 +138,12 @@ func (r *Router) renderTurn(
 			if mime == "" {
 				mime = "image/jpeg"
 			}
-			b64 := base64.StdEncoding.EncodeToString(img.Data)
+			sendData, sendMime := compressImageForVision(img.Data, mime, 1280, 82)
+			b64 := base64.StdEncoding.EncodeToString(sendData)
 			blocks = append(blocks, map[string]any{
 				"type": "image_url",
 				"image_url": map[string]any{
-					"url": fmt.Sprintf("data:%s;base64,%s", mime, b64),
+					"url": fmt.Sprintf("data:%s;base64,%s", sendMime, b64),
 				},
 			})
 			budget--
@@ -268,4 +274,58 @@ func formatImageDesc(desc string, img ImageItem) string {
 		return fmt.Sprintf("[表情画面:%s]%s（仅画面描述，不含情绪结论；情绪请结合最近聊天上下文判断）", desc, idxTag)
 	}
 	return fmt.Sprintf("[图片:%s]%s", desc, idxTag)
+}
+
+// compressImageForVision 纯 Go 轻量压缩超大截图/高清原图（>220KB 时缩放到 maxEdge 并转 JPEG q82），
+// 大幅降低发往视觉模型的请求体积与首字延迟，同时保持清晰度（动图 GIF 或解码失败则原样返回）。
+func compressImageForVision(data []byte, mime string, maxEdge, quality int) ([]byte, string) {
+	if len(data) <= 220*1024 || strings.EqualFold(mime, "image/gif") {
+		return data, mime
+	}
+	src, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return data, mime
+	}
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return data, mime
+	}
+	dst := src
+	if maxEdge > 0 && (w > maxEdge || h > maxEdge) {
+		nw, nh := w, h
+		if w >= h {
+			nw = maxEdge
+			nh = h * maxEdge / w
+		} else {
+			nh = maxEdge
+			nw = w * maxEdge / h
+		}
+		if nw < 1 {
+			nw = 1
+		}
+		if nh < 1 {
+			nh = 1
+		}
+		scaled := image.NewRGBA(image.Rect(0, 0, nw, nh))
+		for y := 0; y < nh; y++ {
+			sy := bounds.Min.Y + y*h/nh
+			for x := 0; x < nw; x++ {
+				sx := bounds.Min.X + x*w/nw
+				scaled.Set(x, y, src.At(sx, sy))
+			}
+		}
+		dst = scaled
+	}
+	var buf bytes.Buffer
+	if quality <= 0 || quality > 95 {
+		quality = 82
+	}
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: quality}); err != nil {
+		return data, mime
+	}
+	if buf.Len() > 0 && buf.Len() < len(data) {
+		return buf.Bytes(), "image/jpeg"
+	}
+	return data, mime
 }
