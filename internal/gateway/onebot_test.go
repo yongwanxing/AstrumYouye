@@ -1,11 +1,18 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestOneBotEventIsPoke(t *testing.T) {
@@ -81,5 +88,111 @@ func TestPrepareNapCatFileURIBridge(t *testing.T) {
 	}
 	if _, err := os.Stat(staged); err != nil {
 		t.Fatalf("expected staged bridge file to exist: %v", err)
+	}
+}
+
+func TestGatewayTrackAndRecallOwnMessage(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var mu sync.Mutex
+	var deletedIDs []int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var seq int64 = 9000
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				Action string         `json:"action"`
+				Params map[string]any `json:"params"`
+				Echo   string         `json:"echo"`
+			}
+			if json.Unmarshal(raw, &req) != nil {
+				continue
+			}
+			switch req.Action {
+			case "send_group_msg":
+				seq++
+				_ = conn.WriteJSON(map[string]any{
+					"status":  "ok",
+					"retcode": 0,
+					"echo":    req.Echo,
+					"data":    map[string]any{"message_id": seq},
+				})
+			case "delete_msg":
+				mid := extractOneBotMessageID(req.Params)
+				mu.Lock()
+				deletedIDs = append(deletedIDs, mid)
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{
+					"status":  "ok",
+					"retcode": 0,
+					"echo":    req.Echo,
+					"data":    map[string]any{},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	gw := NewOneBotGateway(wsURL, "", nil)
+	gw.AllowSend = func(chatID, _ string) bool { return chatID == "100001" }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = gw.Run(ctx) }()
+
+	// 等待连上 mock NapCat
+	for i := 0; i < 40 && !gw.IsConnected(); i++ {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !gw.IsConnected() {
+		t.Fatalf("gateway failed to connect mock ws")
+	}
+
+	if err := gw.SendText(ctx, "100001", "group", "才不是害羞才撤回的呢"); err != nil {
+		t.Fatalf("SendText failed: %v", err)
+	}
+	// 等待异步回执登记 message_id
+	var sent []SentMessage
+	for i := 0; i < 40; i++ {
+		sent = gw.ListSentMessages("100001", 5)
+		if len(sent) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(sent) != 1 || sent[0].MessageID != 9001 {
+		t.Fatalf("expected async tracked message_id=9001, got %+v", sent)
+	}
+
+	// 严禁撤回未登记的他人消息 ID 或跨群消息
+	if _, err := gw.RecallOwnMessage(ctx, "100001", "group", 88888); err == nil {
+		t.Fatalf("should refuse recalling unknown/non-own message_id")
+	}
+	if _, err := gw.RecallOwnMessage(ctx, "200002", "group", 9001); err == nil {
+		t.Fatalf("should refuse cross-chat recall")
+	}
+
+	// 正常撤回自己刚发出的消息
+	recalled, err := gw.RecallOwnMessage(ctx, "100001", "group", 9001)
+	if err != nil || !recalled.Recalled {
+		t.Fatalf("RecallOwnMessage failed: %+v err=%v", recalled, err)
+	}
+	// 撤回后从可撤回列表中消失，且不可重复撤回
+	if left := gw.ListSentMessages("100001", 5); len(left) != 0 {
+		t.Fatalf("expected 0 un-recalled messages left, got %+v", left)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deletedIDs) != 1 || deletedIDs[0] != 9001 {
+		t.Fatalf("expected delete_msg(9001), got %+v", deletedIDs)
 	}
 }

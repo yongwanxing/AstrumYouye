@@ -194,6 +194,126 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 	// 3b. list_group_members & at_group_member（群成员名单查看 + 智能查 QQ 艾特）
 	registerGroupMemberTools(reg, deps)
 
+	// 3b2. recall_my_message（撤回幽夜自己刚发出的消息，严格限定本会话且仅限自己发出的消息）
+	reg.Register(Spec{
+		Name:        "recall_my_message",
+		Description: "撤回幽夜自己在本会话中刚发出的消息（文字、表情包、图片或文件均可；仅限自己发出的消息，通常需在 2 分钟内）。适合发错图/发错话、主人让你撤回、或说完羞耻话害羞撤回时使用。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action":     map[string]any{"type": "string", "enum": []string{"recall", "list"}, "description": "recall=立即撤回（默认），list=查看最近自己发出的可撤回消息列表"},
+				"message_id": map[string]any{"type": "string", "description": "可选：指定要撤回的某条消息 ID（不填则撤回最近发出的）"},
+				"count":      map[string]any{"type": "integer", "description": "可选：连续撤回最近几条自己发的消息（1~3，默认 1）"},
+				"keyword":    map[string]any{"type": "string", "description": "可选：按内容关键词匹配并撤回最近对应那条自己发的消息（如“表情包”“图片”或正文片段）"},
+			},
+		},
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
+			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				return ToolResult{Success: true, Content: "（沙盒模式模拟撤回了刚才发出的消息）"}
+			}
+			var args struct {
+				Action    string `json:"action"`
+				MessageID any    `json:"message_id"`
+				Count     int    `json:"count"`
+				Keyword   string `json:"keyword"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			act := strings.ToLower(strings.TrimSpace(args.Action))
+			if act == "" {
+				act = "recall"
+			}
+
+			recent := deps.Gateway.ListSentMessages(tc.ChatID, 15)
+			if act == "list" {
+				if len(recent) == 0 {
+					return ToolResult{Success: true, Content: "本会话最近没有记录到幽夜自己发出的可撤回消息。"}
+				}
+				var lines []string
+				for _, m := range recent {
+					age := int(time.Since(m.SentAt).Seconds())
+					hint := fmt.Sprintf("%d秒前", age)
+					if age > 120 {
+						hint = fmt.Sprintf("%d分%d秒前，可能已超QQ两分钟撤回时限", age/60, age%60)
+					}
+					lines = append(lines, fmt.Sprintf("- id=%d | %s | %s (%s)", m.MessageID, m.Kind, m.Preview, hint))
+				}
+				return ToolResult{Success: true, Content: "本会话最近自己发出的消息（从新到旧）：\n" + strings.Join(lines, "\n")}
+			}
+
+			if len(recent) == 0 {
+				return ToolResult{Success: false, Error: "no_sent_messages", Content: "本会话里最近没有记录到我刚发出的可撤回消息（可能重启前发的或已经撤回过了）。"}
+			}
+
+			var targets []gateway.SentMessage
+			if mid, err := parseAnyInt64(args.MessageID); err == nil && mid != 0 {
+				for _, m := range recent {
+					if m.MessageID == mid {
+						targets = append(targets, m)
+						break
+					}
+				}
+				if len(targets) == 0 {
+					return ToolResult{Success: false, Error: "not_own_message", Content: fmt.Sprintf("没在本会话自己刚发的消息里找到 id=%d，只能撤回幽夜自己刚发的消息哦。", mid)}
+				}
+			} else if kw := strings.ToLower(strings.TrimSpace(args.Keyword)); kw != "" {
+				wantCount := args.Count
+				if wantCount <= 0 {
+					wantCount = 1
+				}
+				if wantCount > 3 {
+					wantCount = 3
+				}
+				for _, m := range recent {
+					if strings.Contains(strings.ToLower(m.Preview), kw) || strings.Contains(strings.ToLower(m.Kind), kw) {
+						targets = append(targets, m)
+						if len(targets) >= wantCount {
+							break
+						}
+					}
+				}
+				if len(targets) == 0 {
+					return ToolResult{Success: false, Error: "keyword_not_found", Content: fmt.Sprintf("最近自己发的消息里没有匹配「%s」的条目，可以先用 action=list 看一眼。", args.Keyword)}
+				}
+			} else {
+				wantCount := args.Count
+				if wantCount <= 0 {
+					wantCount = 1
+				}
+				if wantCount > 3 {
+					wantCount = 3
+				}
+				if wantCount > len(recent) {
+					wantCount = len(recent)
+				}
+				targets = recent[:wantCount]
+			}
+
+			var okLines []string
+			var errLines []string
+			for _, t := range targets {
+				recalled, err := deps.Gateway.RecallOwnMessage(ctx, tc.ChatID, tc.Mode, t.MessageID)
+				if err != nil {
+					age := int(time.Since(t.SentAt).Seconds())
+					extra := ""
+					if age > 120 {
+						extra = "（可能已超过 QQ 两分钟撤回时限）"
+					}
+					errLines = append(errLines, fmt.Sprintf("id=%d「%s」撤回失败：%v%s", t.MessageID, t.Preview, err, extra))
+					continue
+				}
+				okLines = append(okLines, fmt.Sprintf("id=%d「%s」", recalled.MessageID, recalled.Preview))
+			}
+			if len(okLines) == 0 {
+				return ToolResult{Success: false, Error: "recall_failed", Content: strings.Join(errLines, "；")}
+			}
+			msg := "已经撤回啦：" + strings.Join(okLines, "、")
+			if len(errLines) > 0 {
+				msg += "；另外：" + strings.Join(errLines, "；")
+			}
+			return ToolResult{Success: true, Content: msg}
+		},
+	})
+
 	// 3c. inspect_group_memory（仅限主人私聊专属跨群记忆查看，四重物理隔离）
 	registerMasterMemoryTool(reg, deps)
 

@@ -125,8 +125,31 @@ type OneBotGateway struct {
 	pending map[string]chan OneBotEvent
 	echoSeq atomic.Uint64
 
+	sentMu    sync.Mutex
+	sentMsgs  map[string][]SentMessage
+	sentTrack map[string]sentTrackMeta
+
 	memberMu    sync.Mutex
 	memberCache map[int64]memberCacheEntry
+}
+
+// SentMessage 记录幽夜自己发出的消息元信息（严格按 chatID 隔离），用于主动或应要求撤回自己刚发的消息。
+type SentMessage struct {
+	MessageID int64
+	ChatID    string
+	Mode      string
+	Kind      string // "text" | "image" | "sticker" | "file" | "at" | "forward"
+	Preview   string
+	SentAt    time.Time
+	Recalled  bool
+}
+
+type sentTrackMeta struct {
+	chatID    string
+	mode      string
+	kind      string
+	preview   string
+	createdAt time.Time
 }
 
 // GroupMember 表示群成员精简信息（供按昵称/群名片/外号解析 QQ 号）。
@@ -148,6 +171,8 @@ func NewOneBotGateway(wsURL, token string, onEvent func(OneBotEvent)) *OneBotGat
 		WSToken:     token,
 		OnEvent:     onEvent,
 		pending:     map[string]chan OneBotEvent{},
+		sentMsgs:    map[string][]SentMessage{},
+		sentTrack:   map[string]sentTrackMeta{},
 		memberCache: map[int64]memberCacheEntry{},
 	}
 }
@@ -235,7 +260,9 @@ func (g *OneBotGateway) Run(ctx context.Context) error {
 					case ch <- ev:
 					default:
 					}
+					continue
 				}
+				g.handleAsyncSentEcho(ev)
 				continue
 			}
 			if (ev.PostType == "message" || ev.IsPoke()) && g.OnEvent != nil {
@@ -254,11 +281,185 @@ func (g *OneBotGateway) Run(ctx context.Context) error {
 
 func (g *OneBotGateway) failAllPending() {
 	g.pendMu.Lock()
-	defer g.pendMu.Unlock()
 	for echo, ch := range g.pending {
 		delete(g.pending, echo)
 		close(ch)
 	}
+	g.pendMu.Unlock()
+
+	g.sentMu.Lock()
+	g.sentTrack = map[string]sentTrackMeta{}
+	g.sentMu.Unlock()
+}
+
+func extractOneBotMessageID(data map[string]any) int64 {
+	if data == nil {
+		return 0
+	}
+	raw, ok := data["message_id"]
+	if !ok || raw == nil {
+		return 0
+	}
+	switch v := raw.(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case json.Number:
+		id, _ := v.Int64()
+		return id
+	case string:
+		id, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return id
+	default:
+		id, _ := strconv.ParseInt(strings.TrimSpace(fmt.Sprint(v)), 10, 64)
+		return id
+	}
+}
+
+func truncateSentPreview(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	rs := []rune(s)
+	if len(rs) > maxRunes {
+		return string(rs[:maxRunes]) + "…"
+	}
+	return s
+}
+
+func (g *OneBotGateway) registerAsyncSentTrack(echo, chatID, mode, kind, preview string) {
+	now := time.Now()
+	g.sentMu.Lock()
+	if g.sentTrack == nil {
+		g.sentTrack = map[string]sentTrackMeta{}
+	}
+	// 轻量清理超过 60 秒未回执的陈旧条目，防止内存堆积
+	if len(g.sentTrack) > 64 {
+		cutoff := now.Add(-60 * time.Second)
+		for k, v := range g.sentTrack {
+			if v.createdAt.Before(cutoff) {
+				delete(g.sentTrack, k)
+			}
+		}
+	}
+	g.sentTrack[echo] = sentTrackMeta{
+		chatID:    chatID,
+		mode:      mode,
+		kind:      kind,
+		preview:   truncateSentPreview(preview, 40),
+		createdAt: now,
+	}
+	g.sentMu.Unlock()
+}
+
+func (g *OneBotGateway) handleAsyncSentEcho(ev OneBotEvent) {
+	g.sentMu.Lock()
+	meta, ok := g.sentTrack[ev.Echo]
+	if ok {
+		delete(g.sentTrack, ev.Echo)
+	}
+	g.sentMu.Unlock()
+	if !ok || (ev.Status != "ok" && ev.Retcode != 0) {
+		return
+	}
+	if msgID := extractOneBotMessageID(ev.Data); msgID != 0 {
+		g.RecordSentMessage(meta.chatID, meta.mode, msgID, meta.kind, meta.preview)
+	}
+}
+
+// RecordSentMessage 记录幽夜在指定会话中刚发出的一条消息 ID（每会话保留最近 30 条，按 chatID 严格隔离）。
+func (g *OneBotGateway) RecordSentMessage(chatID, mode string, messageID int64, kind, preview string) {
+	if g == nil || chatID == "" || messageID == 0 {
+		return
+	}
+	g.sentMu.Lock()
+	defer g.sentMu.Unlock()
+	if g.sentMsgs == nil {
+		g.sentMsgs = map[string][]SentMessage{}
+	}
+	list := g.sentMsgs[chatID]
+	list = append(list, SentMessage{
+		MessageID: messageID,
+		ChatID:    chatID,
+		Mode:      mode,
+		Kind:      kind,
+		Preview:   truncateSentPreview(preview, 40),
+		SentAt:    time.Now(),
+	})
+	if len(list) > 30 {
+		list = list[len(list)-30:]
+	}
+	g.sentMsgs[chatID] = list
+}
+
+// ListSentMessages 按从新到旧返回本会话中幽夜自己发出的未撤回消息列表。
+func (g *OneBotGateway) ListSentMessages(chatID string, limit int) []SentMessage {
+	if g == nil || chatID == "" {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	g.sentMu.Lock()
+	defer g.sentMu.Unlock()
+	list := g.sentMsgs[chatID]
+	var out []SentMessage
+	for i := len(list) - 1; i >= 0 && len(out) < limit; i-- {
+		if !list[i].Recalled {
+			out = append(out, list[i])
+		}
+	}
+	return out
+}
+
+// RecallOwnMessage 撤回本会话中幽夜自己发出的某条消息（严格校验防火墙 + 归属本会话自己所发，绝不能撤回他人或跨群消息）。
+func (g *OneBotGateway) RecallOwnMessage(ctx context.Context, chatID, mode string, messageID int64) (SentMessage, error) {
+	if g.AllowSend != nil && !g.AllowSend(chatID, mode) {
+		log.Printf("[OneBot][FIREWALL] 拦截未授权撤回 chat=%s mode=%s msg_id=%d", chatID, mode, messageID)
+		return SentMessage{}, fmt.Errorf("recall blocked by target firewall: chat=%s mode=%s", chatID, mode)
+	}
+	g.sentMu.Lock()
+	list := g.sentMsgs[chatID]
+	foundIdx := -1
+	var target SentMessage
+	for i := len(list) - 1; i >= 0; i-- {
+		if list[i].MessageID == messageID {
+			foundIdx = i
+			target = list[i]
+			break
+		}
+	}
+	g.sentMu.Unlock()
+
+	if foundIdx < 0 {
+		return SentMessage{}, fmt.Errorf("未找到本会话中幽夜自己发出的消息 id=%d（只能撤回自己刚发的消息）", messageID)
+	}
+	if target.Recalled {
+		return target, fmt.Errorf("消息 id=%d 之前已经撤回过了", messageID)
+	}
+
+	resp, err := g.Call(ctx, "delete_msg", map[string]any{"message_id": messageID}, 10*time.Second)
+	if err != nil {
+		return target, err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return target, fmt.Errorf("delete_msg failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	}
+
+	g.sentMu.Lock()
+	if cur := g.sentMsgs[chatID]; len(cur) > 0 {
+		for i := len(cur) - 1; i >= 0; i-- {
+			if cur[i].MessageID == messageID {
+				cur[i].Recalled = true
+				target = cur[i]
+				break
+			}
+		}
+	}
+	g.sentMu.Unlock()
+	log.Printf("[OneBot] 已撤回自己发出的消息: chat=%s msg_id=%d preview=%q", chatID, messageID, target.Preview)
+	return target, nil
 }
 
 func (g *OneBotGateway) IsConnected() bool {
@@ -318,7 +519,7 @@ func parseGroupMessageSegments(text string) []map[string]any {
 	return segs
 }
 
-// SendText 流式回复专用：发完即返回，零额外等待（经出站防火墙校验）。
+// SendText 流式回复专用：发完即返回，零额外等待（经出站防火墙校验，同时异步捕获回执 message_id 供撤回使用）。
 func (g *OneBotGateway) SendText(_ context.Context, chatID, mode, text string) error {
 	if g.AllowSend != nil && !g.AllowSend(chatID, mode) {
 		log.Printf("[OneBot][FIREWALL] 拦截未授权文本发信 chat=%s mode=%s", chatID, mode)
@@ -341,7 +542,15 @@ func (g *OneBotGateway) SendText(_ context.Context, chatID, mode, text string) e
 		action = "send_private_msg"
 		params = map[string]any{"message": text, "user_id": id}
 	}
-	return g.writeJSON(map[string]any{"action": action, "params": params})
+	echo := fmt.Sprintf("send_text_%d", g.echoSeq.Add(1))
+	g.registerAsyncSentTrack(echo, chatID, mode, "text", text)
+	if err := g.writeJSON(map[string]any{"action": action, "params": params, "echo": echo}); err != nil {
+		g.sentMu.Lock()
+		delete(g.sentTrack, echo)
+		g.sentMu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // SendGroupAt 使用 OneBot v11 标准消息段在群内真正 @ 指定 QQ（禁止 @all，经出站防火墙校验）。
@@ -385,6 +594,9 @@ func (g *OneBotGateway) SendGroupAt(ctx context.Context, groupID int64, targetQQ
 	}
 	if resp.Status != "ok" && resp.Retcode != 0 {
 		return fmt.Errorf("onebot group at send failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	}
+	if mid := extractOneBotMessageID(resp.Data); mid != 0 {
+		g.RecordSentMessage(chatID, "group", mid, "at", "@群友 "+strings.TrimSpace(text))
 	}
 	return nil
 }
@@ -467,6 +679,15 @@ func (g *OneBotGateway) SendLocalImage(ctx context.Context, chatID, mode, localP
 	}
 	if resp.Status != "ok" && resp.Retcode != 0 {
 		return fmt.Errorf("onebot media send failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	}
+	if mid := extractOneBotMessageID(resp.Data); mid != 0 {
+		kind := "image"
+		preview := "[图片] " + filepath.Base(localPath)
+		if subType > 0 {
+			kind = "sticker"
+			preview = "[表情包] " + filepath.Base(localPath)
+		}
+		g.RecordSentMessage(chatID, mode, mid, kind, preview)
 	}
 	return nil
 }
@@ -605,6 +826,13 @@ func (g *OneBotGateway) sendFileAsMessage(ctx context.Context, targetID int64, i
 	}
 	if resp.Status != "ok" && resp.Retcode != 0 {
 		return fmt.Errorf("onebot %s file failed: status=%s retcode=%d", action, resp.Status, resp.Retcode)
+	}
+	if mid := extractOneBotMessageID(resp.Data); mid != 0 {
+		mode := "group"
+		if isPrivate {
+			mode = "private"
+		}
+		g.RecordSentMessage(strconv.FormatInt(targetID, 10), mode, mid, "file", "[文件] "+displayName)
 	}
 	return nil
 }
@@ -780,12 +1008,18 @@ func (g *OneBotGateway) SendForwardMsg(ctx context.Context, chatID, mode string,
 
 	resp, err := g.Call(ctx, action, params, 25*time.Second)
 	if err == nil && (resp.Status == "ok" || resp.Retcode == 0) {
+		if mid := extractOneBotMessageID(resp.Data); mid != 0 {
+			g.RecordSentMessage(chatID, mode, mid, "forward", "[合并转发] "+source)
+		}
 		log.Printf("[OneBot] 合并转发发送成功: chat=%s mode=%s nodes=%d", chatID, mode, len(msgNodes))
 		return nil
 	}
 	// 兜底：部分 NapCat 版本支持统一 send_forward_msg
 	resp2, err2 := g.Call(ctx, "send_forward_msg", params, 25*time.Second)
 	if err2 == nil && (resp2.Status == "ok" || resp2.Retcode == 0) {
+		if mid := extractOneBotMessageID(resp2.Data); mid != 0 {
+			g.RecordSentMessage(chatID, mode, mid, "forward", "[合并转发] "+source)
+		}
 		log.Printf("[OneBot] 合并转发发送成功(fallback): chat=%s mode=%s nodes=%d", chatID, mode, len(msgNodes))
 		return nil
 	}

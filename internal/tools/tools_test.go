@@ -629,3 +629,30 @@ func TestRunLoopHooksSamplingToolThoughtSkipMidTurnAndForceRetry(t *testing.T) {
 		t.Fatalf("expected force-reply anti-SKIP retry to succeed on attempt 2, calls=%d res=%+v err=%v", skipCalls, res2, err2)
 	}
 }
+
+func TestRecallMyMessageToolListAndIsolation(t *testing.T) {
+	gw := gateway.NewOneBotGateway("ws://127.0.0.1:1", "", nil)
+	gw.AllowSend = func(chatID, _ string) bool { return chatID == "100001" }
+	gw.RecordSentMessage("100001", "group", 5001, "text", "刚才不小心说漏嘴了")
+	gw.RecordSentMessage("100001", "group", 5002, "sticker", "[表情包] shy.png")
+	gw.RecordSentMessage("200002", "group", 6001, "text", "隔壁群的消息")
+
+	reg := NewRegistry()
+	RegisterActionTools(reg, ActionDeps{
+		Config:   config.Default(),
+		Gateway:  gw,
+		NoNapCat: false,
+	})
+
+	// 1. list 模式仅列出本会话自己的消息，绝不泄露隔壁群 6001
+	listRes := reg.Execute(context.Background(), ToolContext{ChatID: "100001", Mode: "group"}, "recall_my_message", `{"action":"list"}`)
+	if !listRes.Success || !strings.Contains(listRes.Content, "5001") || !strings.Contains(listRes.Content, "5002") || strings.Contains(listRes.Content, "6001") {
+		t.Fatalf("unexpected recall list result: %+v", listRes)
+	}
+
+	// 2. 指定隔壁群或他人 message_id 必须被工具层直接拦截
+	denyRes := reg.Execute(context.Background(), ToolContext{ChatID: "100001", Mode: "group"}, "recall_my_message", `{"message_id":"6001"}`)
+	if denyRes.Success || denyRes.Error != "not_own_message" {
+		t.Fatalf("expected cross-chat message_id rejected, got %+v", denyRes)
+	}
+}
