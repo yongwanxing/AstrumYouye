@@ -172,4 +172,16 @@ func TestWebUIModelSwitchRedactionAndSandbox(t *testing.T) {
 	if recQZSet.Code != http.StatusOK || cfg.GetQZoneConfig().AutoPublishMood || cfg.GetQZoneConfig().AutoCommentFriends || !cfg.GetQZoneConfig().Enabled {
 		t.Fatalf("qzone live toggle failed: %d %s cfg=%+v", recQZSet.Code, recQZSet.Body.String(), cfg.GetQZoneConfig())
 	}
+
+	// 5. 手机端 PWA manifest 与 SVG 图标端点
+	recMan := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recMan, httptest.NewRequest(http.MethodGet, "/manifest.webmanifest", nil))
+	if recMan.Code != http.StatusOK || !strings.Contains(recMan.Body.String(), `"display":"standalone"`) {
+		t.Fatalf("manifest failed: %d %s", recMan.Code, recMan.Body.String())
+	}
+	recIcon := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recIcon, httptest.NewRequest(http.MethodGet, "/icon.svg", nil))
+	if recIcon.Code != http.StatusOK || !strings.Contains(recIcon.Body.String(), "<svg") {
+		t.Fatalf("icon.svg failed: %d", recIcon.Code)
+	}
 }

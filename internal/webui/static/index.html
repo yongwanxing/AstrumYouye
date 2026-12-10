@@ -2,7 +2,14 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#131210" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="%BRAND%" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="icon" href="/icon.svg" type="image/svg+xml" />
+<link rel="apple-touch-icon" href="/icon.svg" />
 <title>%BRAND%</title>
 <style>
 :root{
@@ -707,18 +714,91 @@ mark.hl{background:var(--gold-mid);color:var(--text);padding:0 2px;border-radius
   .lightbox-body{grid-template-columns:1fr}
   .page-heading{flex-direction:column;align-items:flex-start}
 }
-@media(max-width:600px){
-  .topbar{width:calc(100% - 20px);margin-top:10px;padding:10px 12px;gap:8px;flex-wrap:wrap;border-radius:var(--radius-md);top:6px}
-  .brand{font-size:15px}
+/* 移动端原生级体验适配（仅 <=768px 生效，桌面端 100% 保持原样） */
+.mobile-tabbar{display:none}
+.mood-mobile-list{display:none}
+.more-sheet-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:14px}
+.more-sheet-tile{
+  display:flex;align-items:center;gap:10px;padding:13px 14px;border-radius:var(--radius-sm);
+  border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--text);
+  font-size:14px;font-weight:600;justify-content:flex-start;min-height:48px;
+}
+.more-sheet-tile.active{border-color:var(--line-glow);background:var(--gold-soft);color:var(--gold)}
+.more-sheet-actions{display:flex;gap:10px;margin-top:14px;padding-top:14px;border-top:1px dashed var(--line)}
+.more-sheet-actions button{flex:1;min-height:44px}
+.mood-m-card{
+  padding:12px 14px;border:1px solid var(--line);border-radius:var(--radius-sm);
+  background:rgba(255,255,255,.025);display:flex;flex-direction:column;gap:8px;
+}
+.mood-m-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.mood-m-gid{font-family:"JetBrains Mono",Consolas,monospace;font-size:13.5px;font-weight:700;color:var(--text)}
+.mood-m-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-size:12px}
+.mood-m-stat{background:rgba(0,0,0,.22);border-radius:8px;padding:6px 8px}
+.mood-m-stat b{display:block;font-size:13.5px;color:var(--gold);margin-top:1px}
+@media(max-width:768px){
+  .topbar{
+    width:100%;margin:0;top:0;border-radius:0;border-left:none;border-right:none;border-top:none;
+    padding:calc(8px + env(safe-area-inset-top)) 12px 9px;gap:8px;flex-wrap:wrap;
+  }
+  .brand{font-size:15px;gap:8px}
   .brand-sub{display:none}
   .brand-mark{width:30px;height:30px}
-  .pills{order:3;width:100%;overflow-x:auto;flex-wrap:nowrap;padding-bottom:2px}
-  .shell{width:calc(100% - 20px);padding:12px 0 36px}
-  nav{width:100%;justify-content:flex-start;margin-bottom:14px;border-radius:var(--radius-md)}
-  nav button{padding:8px 11px;font-size:12.5px}
-  .page-heading{padding:15px 16px;margin-bottom:14px}
+  .acts{gap:6px}
+  .acts .mobile-hide-btn{display:none}
+  .acts button{padding:6px 10px;font-size:12.5px;min-height:34px}
+  .pills{
+    order:3;width:100%;overflow-x:auto;flex-wrap:nowrap;padding:2px 0;gap:6px;
+    -webkit-overflow-scrolling:touch;scrollbar-width:none;
+  }
+  .pills::-webkit-scrollbar{display:none}
+  .shell{width:calc(100% - 20px);padding:12px 0 calc(86px + env(safe-area-inset-bottom))}
+  #nav{display:none}
+  .mobile-tabbar{
+    display:grid;grid-template-columns:repeat(5,1fr);align-items:center;
+    position:fixed;left:0;right:0;bottom:0;z-index:35;
+    padding:6px 6px calc(6px + env(safe-area-inset-bottom));
+    background:var(--bg-elevated);
+    backdrop-filter:blur(22px) saturate(140%);
+    border-top:1px solid var(--line);
+    box-shadow:0 -8px 28px rgba(0,0,0,.45);
+  }
+  .mobile-tabbar button{
+    flex-direction:column;gap:3px;padding:6px 2px;border:none;background:transparent;
+    color:var(--muted);font-size:11px;font-weight:500;border-radius:12px;min-height:48px;
+    box-shadow:none;transform:none;
+  }
+  .mobile-tabbar button:hover{background:transparent;color:var(--text);transform:none;box-shadow:none}
+  .mobile-tabbar button.active{color:var(--gold);background:var(--gold-soft);font-weight:700}
+  .mobile-tabbar button svg{width:19px;height:19px}
+  .subnav{
+    display:flex;width:100%;flex-wrap:nowrap;overflow-x:auto;gap:6px;
+    -webkit-overflow-scrolling:touch;scrollbar-width:none;margin-bottom:12px;
+  }
+  .subnav::-webkit-scrollbar{display:none}
+  .subnav button{flex:0 0 auto;min-height:38px;padding:7px 14px;font-size:13px}
+  .page-heading{padding:13px 15px;margin-bottom:12px;gap:8px}
+  .page-heading h1{font-size:20px}
   .page-heading::after{right:-30px;bottom:-75px}
-  .card{padding:15px}
+  .card{padding:14px;border-radius:var(--radius-md)}
+  .card-head{flex-direction:column;align-items:flex-start;gap:4px}
+  .qz-grid{grid-template-columns:1fr;gap:8px}
+  .qz-item{padding:12px 14px}
+  .qz-switch{width:46px;height:26px}
+  .qz-slider::before{width:18px;height:18px}
+  .qz-switch input:checked+.qz-slider::before{transform:translateX(20px)}
+  .mood-table-wrap{display:none}
+  .mood-mobile-list{display:flex;flex-direction:column;gap:10px}
+  input,select,textarea{font-size:16px}
+  button{min-height:38px}
+  button.mini{min-height:34px;padding:6px 11px}
+  .modal-mask{align-items:flex-end;padding:0}
+  .modal-box{
+    width:100%;max-height:86vh;border-radius:22px 22px 0 0;
+    padding:18px 16px calc(18px + env(safe-area-inset-bottom));
+    border-bottom:none;border-left:none;border-right:none;
+  }
+  .toast-wrap{left:12px;right:12px;bottom:calc(76px + env(safe-area-inset-bottom));align-items:stretch}
+  .toast{text-align:center}
   .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
   .st img,.st .imgfail{height:118px}
   .pipeline-flow{grid-template-columns:1fr}
@@ -764,7 +844,7 @@ mark.hl{background:var(--gold-mid);color:var(--text);padding:0 2px;border-radius
     <div class="pills" id="pills" aria-live="polite"></div>
     <div class="acts">
       <button class="icon-btn" id="refreshBtn" onclick="refreshCurrent()" title="刷新当前页">刷新</button>
-      <button class="icon-btn" onclick="go('settings')" title="外观与系统设置">设置</button>
+      <button class="icon-btn mobile-hide-btn" onclick="go('settings')" title="外观与系统设置">设置</button>
       <button onclick="doLogout()">退出</button>
     </div>
   </header>
@@ -783,6 +863,7 @@ mark.hl{background:var(--gold-mid);color:var(--text);padding:0 2px;border-radius
       <div id="view" aria-live="off"></div>
     </main>
   </div>
+  <div id="mobileTabBar" class="mobile-tabbar" role="navigation" aria-label="移动端底部导航"></div>
 </div>
 <div id="modalHost"></div>
 <div id="toastHost" class="toast-wrap" aria-live="polite"></div>
@@ -941,6 +1022,57 @@ function renderNav(){
     const isAct=g.id===activeGroup.id;
     return `<button type="button" class="${isAct?"active":""}" ${isAct?'aria-current="page"':""} onclick="goGroup('${g.id}')"><span class="nav-ico" aria-hidden="true">${TAB_ICONS[g.iconKey]||""}</span><span>${g.label}</span></button>`;
   }).join("");
+  renderMobileTabBar(activeGroup.id);
+}
+
+function renderMobileTabBar(activeGroupId){
+  const bar=el("mobileTabBar");
+  if(!bar)return;
+  const moreActive=["stickers","config_group","system"].includes(activeGroupId);
+  const moreIcon='<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
+  const slots=[
+    {id:"overview",label:"概览",icon:TAB_ICONS.overview,act:activeGroupId==="overview",click:"goGroup('overview')"},
+    {id:"session",label:"会话",icon:TAB_ICONS.chats,act:activeGroupId==="session",click:"goGroup('session')"},
+    {id:"memory",label:"记忆",icon:TAB_ICONS.diaries,act:activeGroupId==="memory",click:"goGroup('memory')"},
+    {id:"logs",label:"日志",icon:TAB_ICONS.logs,act:activeGroupId==="logs",click:"goGroup('logs')"},
+    {id:"more",label:"更多",icon:moreIcon,act:moreActive,click:"openMobileMoreSheet()"},
+  ];
+  bar.innerHTML=slots.map(s=>`<button type="button" class="${s.act?"active":""}" onclick="${s.click}">${s.icon}<span>${s.label}</span></button>`).join("");
+}
+
+function openMobileMoreSheet(){
+  const host=el("modalHost");
+  if(!host)return;
+  const items=[
+    ["stickers","表情包管理","stickers"],
+    ["config","参数配置","config"],
+    ["prompts","提示词设定","prompts"],
+    ["sandbox","沙盒对话","sandbox"],
+    ["blacklist","黑名单管理","blacklist"],
+    ["settings","账号与服务","settings"],
+  ];
+  host.innerHTML=`
+    <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+      <div class="modal-box" role="dialog" aria-label="更多功能">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div>
+            <h2 style="font-size:17px">更多功能</h2>
+            <div class="muted small">快捷切换管理页面与模型线路</div>
+          </div>
+          <button type="button" class="mini" onclick="closeModal()">关闭</button>
+        </div>
+        <div class="more-sheet-grid">
+          ${items.map(([tab,label,ico])=>`
+            <button type="button" class="more-sheet-tile ${state.tab===tab?"active":""}" onclick="closeModal();go('${tab}')">
+              <span>${TAB_ICONS[ico]||""}</span><span>${esc(label)}</span>
+            </button>`).join("")}
+        </div>
+        <div class="more-sheet-actions">
+          <button type="button" class="primary" onclick="closeModal();switchModelProfile()">切换主/备模型</button>
+          <button type="button" onclick="closeModal();refreshCurrent()">刷新当前页</button>
+        </div>
+      </div>
+    </div>`;
 }
 
 function renderSubnav(){
@@ -1120,7 +1252,7 @@ async function toggleQZoneFlag(key,val){
 function renderGroupMoodHtml(d){
   const list=d.groups_mood||[];
   if(!list.length)return '<div class="muted small">暂无群聊活跃记录（收到群消息后自动显示各群精力、欲望与生物钟）</div>';
-  return `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px">
+  const tableHtml=`<div class="mood-table-wrap" style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px">
     <thead><tr style="text-align:left;border-bottom:1px solid var(--border)">
       <th style="padding:8px 6px">群号</th><th style="padding:8px 6px">精力</th><th style="padding:8px 6px">活跃度</th><th style="padding:8px 6px">发言欲望</th><th style="padding:8px 6px">生物钟</th><th style="padding:8px 6px">冷场次数</th><th style="padding:8px 6px">最近活跃</th>
     </tr></thead>
@@ -1133,6 +1265,19 @@ function renderGroupMoodHtml(d){
       <td style="padding:8px 6px">${esc(g.ice_break_fail_count??0)}</td>
       <td style="padding:8px 6px" class="muted">${esc(g.last_message_at||"-")}</td>
     </tr>`).join("")}</tbody></table></div>`;
+  const mobileHtml=`<div class="mood-mobile-list">${list.map(g=>`
+    <div class="mood-m-card">
+      <div class="mood-m-head">
+        <span class="mood-m-gid">群 ${esc(g.chat_id)}</span>
+        <span class="muted small">${esc(g.last_message_at||"-")}</span>
+      </div>
+      <div class="mood-m-stats">
+        <div class="mood-m-stat">精力<b>${esc(g.energy)}</b></div>
+        <div class="mood-m-stat">欲望<b>${esc(g.desire_pct??0)}%</b></div>
+        <div class="mood-m-stat">活跃 / 生物钟<b>${esc(g.activity)} · ${esc(g.bio_weight??1)}</b></div>
+      </div>
+    </div>`).join("")}</div>`;
+  return tableHtml+mobileHtml;
 }
 
 async function loadOverview(silent=false,seq=state.navSeq){

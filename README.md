@@ -125,7 +125,7 @@
 | **核心引擎** | `Go 1.26+`（`CGO_ENABLED=0`），单二进制轻量部署，低内存高并发 |
 | **协议接入** | `OneBot v11`（兼容 NapCat 等主流 QQ 协议端，支持容器共享桥文件直发） |
 | **记忆存储** | `SQLite`（WAL + FTS5）群友档案 + 本地纯 Go INT8 语义向量（`bge-small-zh-v1.5`）长期日记 |
-| **管理台** | 内嵌 WebUI 控制台（默认 `:8778`，可通过 `--webui-addr :8777` 指定），实时查看内存、KV-Cache 命中率、会话日志，并支持 QQ 空间自主模式免重启一键开关 |
+| **管理台** | 内嵌桌面 + 手机双端自适应 WebUI（支持 PWA 添加主屏，默认仅监听本地 `127.0.0.1:8778` 保安全），实时查看内存、KV-Cache 命中率、日志，并支持 QQ 空间自主模式一键热切换 |
 | **外设与渲染** | 纯 Go 通用 MCP 客户端（Streamable HTTP / 懒加载空闲回收 stdio）+ 无头 Chrome 2× 手账卡片与月夜群报海报渲染 |
 | **后台执行** | 独立纯 Go `AstrumMaidRunner` 异步任务队列，重型工程任务不阻塞前台聊天 |
 
@@ -154,8 +154,10 @@ cp configs/config.example.yaml configs/config.yaml
 
 ```bash
 go mod tidy
-go run ./cmd/astrumyouye --webui-addr :8777
+go run ./cmd/astrumyouye --webui-addr 127.0.0.1:8777
 ```
+
+> 安全提示：WebUI 默认仅监听本地回环 `127.0.0.1`（绝不裸奔公网）；手机或异地访问推荐通过 SSH 隧道、Tailscale 或 Nginx HTTPS 反代转发，如需显式对外监听可传 `--webui-addr :8777`。
 
 生产环境推荐编译单二进制并用 `systemd` 守护（同时拉起主程序与后台小女仆）：
 

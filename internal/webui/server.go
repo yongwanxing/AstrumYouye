@@ -128,7 +128,11 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("[WebUI] %s 管理台已启动: http://0.0.0.0%s/ （账号密码见 configs/webui.json）", s.deps.Config.RobotName, addr)
+	displayAddr := addr
+	if strings.HasPrefix(displayAddr, ":") {
+		displayAddr = "0.0.0.0" + displayAddr
+	}
+	log.Printf("[WebUI] %s 管理台已启动: http://%s/ （账号密码见 configs/webui.json）", s.deps.Config.RobotName, displayAddr)
 	srv := &http.Server{
 		Handler:           s.mux,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -148,6 +152,8 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/", s.handleIndex)
+	s.mux.HandleFunc("/manifest.webmanifest", s.handleManifest)
+	s.mux.HandleFunc("/icon.svg", s.handleIconSVG)
 	s.mux.HandleFunc("/api/health", s.handleHealth)
 	s.mux.HandleFunc("/api/login", s.handleLogin)
 	s.mux.HandleFunc("/api/logout", s.handleLogout)
@@ -239,6 +245,38 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = io.WriteString(w, rendered)
+}
+
+func (s *Server) handleManifest(w http.ResponseWriter, _ *http.Request) {
+	brand := strings.TrimSpace(s.deps.Config.RobotName)
+	if brand == "" {
+		brand = "幽夜"
+	}
+	w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"name":             brand + " · 控制台",
+		"short_name":       brand,
+		"description":      "AstrumYouye 轻量级多模态 QQ 伴侣引擎管理台",
+		"start_url":        "/",
+		"display":          "standalone",
+		"background_color": "#131210",
+		"theme_color":      "#131210",
+		"icons": []map[string]any{
+			{
+				"src":     "/icon.svg",
+				"sizes":   "any",
+				"type":    "image/svg+xml",
+				"purpose": "any maskable",
+			},
+		},
+	})
+}
+
+func (s *Server) handleIconSVG(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2a1d2e"/><stop offset="100%" stop-color="#131210"/></linearGradient><linearGradient id="m" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#f6c77a"/><stop offset="100%" stop-color="#e07aa8"/></linearGradient></defs><rect width="128" height="128" rx="28" fill="url(#g)"/><path d="M77 28a36 36 0 1 0 23 64 30 30 0 1 1-23-64z" fill="url(#m)"/><circle cx="88" cy="40" r="4" fill="#f6c77a"/><circle cx="98" cy="54" r="2.5" fill="#ff9ec4"/></svg>`)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

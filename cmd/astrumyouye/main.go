@@ -52,7 +52,7 @@ func main() {
 	dbPath := flag.String("db-path", resolveDefaultPath("data/youye.db", "../data/youye.db"), "SQLite memory database path")
 	embedBin := flag.String("embed-bin", resolveDefaultPath("models/youye_embed_int8.bin", "../models/youye_embed_int8.bin"), "optional local INT8 BERT embedding weights")
 	testGroup := flag.Int64("test-group", 0, "optional single group_id grayscale filter (safe testing)")
-	webuiAddr := flag.String("webui-addr", ":8778", "WebUI listen address (default :8778; 'off' to disable)")
+	webuiAddr := flag.String("webui-addr", "127.0.0.1:8778", "WebUI listen address (default 127.0.0.1:8778, localhost only; 'off' to disable)")
 	noNapCat := flag.Bool("no-napcat", false, "run WebUI and sandbox only without connecting to NapCat")
 	dryRun := flag.Bool("dry-run", false, "validate config and exit without connecting")
 	flag.Parse()
