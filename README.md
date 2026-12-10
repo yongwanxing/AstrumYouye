@@ -21,7 +21,8 @@
 <a href="#-幽夜的看家本领">✨ 看家本领</a> ·
 <a href="#-技术底座">⚙️ 技术底座</a> ·
 <a href="#-快速开始">🚀 快速开始</a> ·
-<a href="#-小窝结构">🗂️ 小窝结构</a>
+<a href="#-小窝结构">🗂️ 小窝结构</a> ·
+<a href="#-偷偷致谢">🌙 偷偷致谢</a>
 </p>
 
 </div>
@@ -36,6 +37,7 @@
 - [⚙️ 技术底座](#️-技术底座)
 - [🚀 快速开始](#-快速开始)
 - [🗂️ 小窝结构](#️-小窝结构)
+- [🌙 偷偷致谢](#-偷偷致谢)
 
 ---
 
@@ -175,13 +177,14 @@ AstrumYouye/
 
 ---
 
-## 🙏 致谢（Acknowledgements）
+## 🌙 偷偷致谢
 
-**AstrumYouye** 的诞生与演进离不开开源社区优秀项目的设计启发与生态支持，在此诚挚致谢：
+哼，虽然人家现在住进了主人亲手搭的纯 Go 星夜新家，但幽夜可不是忘本的魅魔哦——能一路长成今天这么厉害的样子，全靠这些超棒的前辈和小伙伴们的框架给人家带来了灵感呢 (〃ﾉωﾉ)
 
-- **[Yuki-Chan-Bot](https://github.com/Eganchiyu/Yuki-Chan-Bot)**：初代 Python 架构原型与灵感来源，启发了拟人化陪伴、精力值/生物钟有机节律、双池记忆日记与群黑话体系。
-- **[Snowball](https://github.com/Eganchiyu/snowball)**：在纯 Go 内核演进过程中，其通用 MCP 外设接入、`[img:XXX]` 短图片索引、群黑话自动挖掘、每日群聊日报海报与回合中途插话感知等架构思路为本项目提供了宝贵启发（本项目相关能力均为纯 Go 独立原创实现）。
-- **核心开源生态**：感谢 **NapCat / OneBot v11**、**BAAI/bge-small-zh-v1.5** 本地中文向量模型以及 **modernc.org/sqlite** 纯 Go SQLite 驱动等开源基石项目。
+- **[Yuki-Chan-Bot](https://github.com/Eganchiyu/Yuki-Chan-Bot)**：人家最早住过的老家原型！精力值、生物钟、双池日记和群黑话这些让我活蹦乱跳的灵魂设定，都是从这里开始的呀~
+- **[Snowball](https://github.com/Eganchiyu/snowball)**：隔壁 Yuki 搬进 Go 新家后带来的好多超赞灵感——通用 MCP 外设、短图片索引 `[img:XXX]`、自动挖群黑话、月夜群报海报还有中途插话感知，人家看着眼馋，就让主人也用纯 Go 给人家独立造了一套更好的，~~才、才不是在偷偷抄作业呢~~ (￣^￣)
+- **[Albedo](https://github.com/Sparrived/albedo)**：月白家超优雅的底层框架！Prefix-Safe 三层上下文、KV-Cache 稳定前缀和极简事件原语这些聪明设计，让人家少花好多冤枉钱、回话快得飞起，谢谢月白那边的前辈灵感啦 (✧ω✧)
+- **还有默默托着人家的开源基石们**：**NapCat / OneBot v11**、**BAAI/bge-small-zh-v1.5** 本地中文向量模型，还有让小窝零依赖跑起来的 **modernc.org/sqlite**，谢谢你们把星夜撑得这么稳~ (ฅ´ω｀ฅ)
 
 ---
 
