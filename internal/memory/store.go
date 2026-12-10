@@ -49,16 +49,17 @@ type UserProfile struct {
 
 // JargonRecord 表示一条分群隔离的黑话记录。
 type JargonRecord struct {
-	ID         int64   `json:"id"`
-	ChatID     string  `json:"chat_id"`
-	NormKey    string  `json:"norm_key"`
-	Content    string  `json:"content"`
-	Meaning    string  `json:"meaning"`
-	Count      int     `json:"count"`
-	IsJargon   *bool   `json:"is_jargon"`
-	Enabled    bool    `json:"enabled"`
-	Locked     bool    `json:"locked"`
-	LastUsedAt float64 `json:"last_used_at"`
+	ID         int64    `json:"id"`
+	ChatID     string   `json:"chat_id"`
+	NormKey    string   `json:"norm_key"`
+	Content    string   `json:"content"`
+	Meaning    string   `json:"meaning"`
+	Evidence   []string `json:"evidence,omitempty"`
+	Count      int      `json:"count"`
+	IsJargon   *bool    `json:"is_jargon"`
+	Enabled    bool     `json:"enabled"`
+	Locked     bool     `json:"locked"`
+	LastUsedAt float64  `json:"last_used_at"`
 }
 
 // StickerRecord 表示 SQLite 中一条带向量与热度的表情包记录。
@@ -179,6 +180,7 @@ CREATE TABLE IF NOT EXISTS jargon (
 	norm_key TEXT NOT NULL,
 	content TEXT NOT NULL,
 	meaning TEXT NOT NULL DEFAULT '',
+	evidence_json TEXT NOT NULL DEFAULT '[]',
 	count INTEGER NOT NULL DEFAULT 0,
 	is_jargon INTEGER,
 	enabled INTEGER NOT NULL DEFAULT 1,
@@ -215,8 +217,12 @@ CREATE TABLE IF NOT EXISTS group_state (
 	updated_at TEXT NOT NULL DEFAULT ''
 );
 `
-	_, err := s.db.Exec(ddl)
-	return err
+	if _, err := s.db.Exec(ddl); err != nil {
+		return err
+	}
+	// 幂等兼容老库：自动补齐 jargon.evidence_json 列，绝不丢失已有数据
+	_, _ = s.db.Exec(`ALTER TABLE jargon ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '[]'`)
+	return nil
 }
 
 // --- 统计信息（供控制台大盘展示） ---
@@ -724,14 +730,21 @@ func (s *Store) UpsertJargon(j JargonRecord) error {
 	if j.Locked {
 		lk = 1
 	}
+	evJSON := "[]"
+	if len(j.Evidence) > 0 {
+		if b, merr := json.Marshal(j.Evidence); merr == nil {
+			evJSON = string(b)
+		}
+	}
 	_, err := s.db.Exec(`
-		INSERT INTO jargon(chat_id, norm_key, content, meaning, count, is_jargon, enabled, locked, last_used_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO jargon(chat_id, norm_key, content, meaning, evidence_json, count, is_jargon, enabled, locked, last_used_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(chat_id, norm_key) DO UPDATE SET
-			content=excluded.content, meaning=excluded.meaning, count=excluded.count,
-			is_jargon=excluded.is_jargon, enabled=excluded.enabled, locked=excluded.locked,
+			content=excluded.content, meaning=excluded.meaning,
+			evidence_json=CASE WHEN excluded.evidence_json != '[]' THEN excluded.evidence_json ELSE jargon.evidence_json END,
+			count=excluded.count, is_jargon=excluded.is_jargon, enabled=excluded.enabled, locked=excluded.locked,
 			last_used_at=excluded.last_used_at
-	`, j.ChatID, norm, j.Content, j.Meaning, j.Count, isJ, en, lk, j.LastUsedAt)
+	`, j.ChatID, norm, j.Content, j.Meaning, evJSON, j.Count, isJ, en, lk, j.LastUsedAt)
 	return err
 }
 
@@ -941,9 +954,9 @@ func (s *Store) ListJargon(chatID string, limit int) ([]JargonRecord, error) {
 	var rows *sql.Rows
 	var err error
 	if chatID != "" && chatID != "all" {
-		rows, err = s.db.Query(`SELECT id, chat_id, norm_key, content, meaning, count, is_jargon, enabled, locked, last_used_at FROM jargon WHERE chat_id = ? ORDER BY count DESC LIMIT ?`, chatID, limit)
+		rows, err = s.db.Query(`SELECT id, chat_id, norm_key, content, meaning, COALESCE(evidence_json,'[]'), count, is_jargon, enabled, locked, last_used_at FROM jargon WHERE chat_id = ? ORDER BY count DESC LIMIT ?`, chatID, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT id, chat_id, norm_key, content, meaning, count, is_jargon, enabled, locked, last_used_at FROM jargon ORDER BY count DESC LIMIT ?`, limit)
+		rows, err = s.db.Query(`SELECT id, chat_id, norm_key, content, meaning, COALESCE(evidence_json,'[]'), count, is_jargon, enabled, locked, last_used_at FROM jargon ORDER BY count DESC LIMIT ?`, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -952,11 +965,13 @@ func (s *Store) ListJargon(chatID string, limit int) ([]JargonRecord, error) {
 	var out []JargonRecord
 	for rows.Next() {
 		var r JargonRecord
+		var evRaw string
 		var isJ sql.NullInt64
 		var en, lk int
-		if rows.Scan(&r.ID, &r.ChatID, &r.NormKey, &r.Content, &r.Meaning, &r.Count, &isJ, &en, &lk, &r.LastUsedAt) != nil {
+		if rows.Scan(&r.ID, &r.ChatID, &r.NormKey, &r.Content, &r.Meaning, &evRaw, &r.Count, &isJ, &en, &lk, &r.LastUsedAt) != nil {
 			continue
 		}
+		_ = json.Unmarshal([]byte(evRaw), &r.Evidence)
 		if isJ.Valid {
 			b := isJ.Int64 != 0
 			r.IsJargon = &b
@@ -974,6 +989,211 @@ func (s *Store) UpdateJargon(id int64, meaning string, enabled bool) error {
 		en = 1
 	}
 	_, err := s.db.Exec(`UPDATE jargon SET meaning = ?, enabled = ?, is_jargon = 1, locked = 1 WHERE id = ?`, strings.TrimSpace(meaning), en, id)
+	return err
+}
+
+// PatchJargon 按传入字段局部更新黑话记录（支持单独修改 meaning / enabled / locked / status，绝不误清空未传字段）。
+func (s *Store) PatchJargon(id int64, meaning *string, enabled *bool, locked *bool, status *string) error {
+	var sets []string
+	var args []any
+	if meaning != nil {
+		sets = append(sets, "meaning = ?")
+		args = append(args, strings.TrimSpace(*meaning))
+	}
+	if enabled != nil {
+		v := 0
+		if *enabled {
+			v = 1
+		}
+		sets = append(sets, "enabled = ?")
+		args = append(args, v)
+	}
+	if locked != nil {
+		v := 0
+		if *locked {
+			v = 1
+		}
+		sets = append(sets, "locked = ?")
+		args = append(args, v)
+	}
+	if status != nil {
+		switch strings.ToLower(strings.TrimSpace(*status)) {
+		case "jargon":
+			sets = append(sets, "is_jargon = 1")
+		case "not_jargon":
+			sets = append(sets, "is_jargon = 0")
+		case "pending":
+			sets = append(sets, "is_jargon = NULL")
+		}
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+	args = append(args, id)
+	_, err := s.db.Exec(`UPDATE jargon SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+	return err
+}
+
+// ResetJargonForRecheck 将指定词条解锁并重置为待推断状态（若轮次不足 minCount 则抬升至 minCount），供 WebUI 一键重新推断。
+func (s *Store) ResetJargonForRecheck(id int64, minCount int) error {
+	if minCount <= 0 {
+		minCount = 4
+	}
+	_, err := s.db.Exec(`UPDATE jargon SET is_jargon = NULL, meaning = '', locked = 0, count = MAX(count, ?) WHERE id = ?`, minCount, id)
+	return err
+}
+
+// BackfillJargonEvidenceFromLegacy 幂等从旧版只读 jargon.db 回填缺失的 evidence_json 上下文切片（仅填充空列，绝不覆盖已有数据）。
+func (s *Store) BackfillJargonEvidenceFromLegacy(legacyPath string) int {
+	if strings.TrimSpace(legacyPath) == "" {
+		return 0
+	}
+	if _, err := os.Stat(legacyPath); err != nil {
+		return 0
+	}
+	var emptyCnt int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM jargon WHERE COALESCE(evidence_json,'[]') IN ('', '[]')`).Scan(&emptyCnt)
+	if emptyCnt == 0 {
+		return 0
+	}
+	legDB, err := sql.Open("sqlite", legacyPath+"?mode=ro")
+	if err != nil {
+		return 0
+	}
+	defer legDB.Close()
+
+	rows, err := legDB.Query(`SELECT chat_id, norm_key, evidence_json FROM jargon WHERE COALESCE(evidence_json,'[]') NOT IN ('', '[]')`)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+
+	updated := 0
+	for rows.Next() {
+		var cid, nk, ev string
+		if rows.Scan(&cid, &nk, &ev) != nil || strings.TrimSpace(ev) == "" || ev == "[]" {
+			continue
+		}
+		res, uerr := s.db.Exec(
+			`UPDATE jargon SET evidence_json = ? WHERE chat_id = ? AND norm_key = ? AND COALESCE(evidence_json,'[]') IN ('', '[]')`,
+			ev, cid, nk,
+		)
+		if uerr == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				updated += int(n)
+			}
+		}
+	}
+	return updated
+}
+
+// ListPendingJargon 查出所有达到首阈值但仍处于「积累中」（未判定或无释义）且未人工锁定的候选词条。
+func (s *Store) ListPendingJargon(minCount, limit int) ([]JargonRecord, error) {
+	if minCount <= 0 {
+		minCount = 4
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.Query(`
+		SELECT id, chat_id, norm_key, content, meaning, COALESCE(evidence_json,'[]'), count, is_jargon, enabled, locked, last_used_at
+		FROM jargon
+		WHERE locked = 0 AND count >= ? AND (is_jargon IS NULL OR (is_jargon = 1 AND TRIM(meaning) = ''))
+		ORDER BY count DESC, id ASC
+		LIMIT ?
+	`, minCount, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []JargonRecord
+	for rows.Next() {
+		var r JargonRecord
+		var evRaw string
+		var isJ sql.NullInt64
+		var en, lk int
+		if rows.Scan(&r.ID, &r.ChatID, &r.NormKey, &r.Content, &r.Meaning, &evRaw, &r.Count, &isJ, &en, &lk, &r.LastUsedAt) != nil {
+			continue
+		}
+		_ = json.Unmarshal([]byte(evRaw), &r.Evidence)
+		if isJ.Valid {
+			b := isJ.Int64 != 0
+			r.IsJargon = &b
+		}
+		r.Enabled = en != 0
+		r.Locked = lk != 0
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// SearchGroupChatExamples 在本群全量 chat_history 中检索包含指定词条的真实聊天片段。
+func (s *Store) SearchGroupChatExamples(chatID, term string, limit int) []string {
+	term = strings.TrimSpace(term)
+	if chatID == "" || term == "" {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := s.db.Query(`
+		SELECT content FROM chat_history
+		WHERE chat_id = ? AND role = 'user' AND lower(content) LIKE lower(?)
+		ORDER BY id DESC LIMIT ?
+	`, chatID, "%"+term+"%", limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var c string
+		if rows.Scan(&c) == nil && strings.TrimSpace(c) != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// SearchGroupDiaryExamples 在本群全部长期日记中检索提及该词条的回忆片段。
+func (s *Store) SearchGroupDiaryExamples(chatID, term string, limit int) []string {
+	term = strings.TrimSpace(term)
+	if chatID == "" || term == "" {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 4
+	}
+	rows, err := s.db.Query(`
+		SELECT summary_time, content FROM diaries
+		WHERE scope = ? AND lower(content) LIKE lower(?)
+		ORDER BY created_at DESC LIMIT ?
+	`, "group:"+chatID, "%"+term+"%", limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var ts, c string
+		if rows.Scan(&ts, &c) == nil && strings.TrimSpace(c) != "" {
+			if ts != "" {
+				out = append(out, "["+ts+"] "+strings.TrimSpace(c))
+			} else {
+				out = append(out, strings.TrimSpace(c))
+			}
+		}
+	}
+	return out
+}
+
+// SetJargonInference 将后台自动推断结果写回 SQLite（严格不覆盖 locked=1 的人工锁定词条）。
+func (s *Store) SetJargonInference(id int64, isJargon bool, meaning string) error {
+	if isJargon {
+		_, err := s.db.Exec(`UPDATE jargon SET is_jargon = 1, enabled = 1, meaning = ? WHERE id = ? AND locked = 0`, strings.TrimSpace(meaning), id)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE jargon SET is_jargon = 0, enabled = 0 WHERE id = ? AND locked = 0`, id)
 	return err
 }
 

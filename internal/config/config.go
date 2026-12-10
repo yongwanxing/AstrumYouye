@@ -544,6 +544,20 @@ func (c *Config) MentionsOtherBot(groupID, text string) bool {
 	return false
 }
 
+// IsMultiBotGroup 判断该群是否属于配置了多只 Bot 的热闹群（如五小只群）。
+func (c *Config) IsMultiBotGroup(groupID string) bool {
+	gm, ok := c.Target.GroupMembers[groupID]
+	return ok && len(gm.Bots) >= 2
+}
+
+// CallsGroupBots 判断消息是否在多 Bot 群里群体点名（如「五小只」），仅在多 Bot 群生效，避免单 Bot 群误触发。
+func (c *Config) CallsGroupBots(groupID, text string) bool {
+	if !c.IsMultiBotGroup(groupID) || strings.TrimSpace(text) == "" {
+		return false
+	}
+	return strings.Contains(text, "五小只")
+}
+
 // LoadUserBlacklist 读取 configs/user_blacklist.json 中的黑名单 QQ 集合。
 func LoadUserBlacklist(configDir string) map[int64]bool {
 	out := map[int64]bool{}

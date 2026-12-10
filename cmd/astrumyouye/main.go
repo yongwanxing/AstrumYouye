@@ -126,6 +126,11 @@ func main() {
 	}
 	defer memStore.Close()
 	ms := memStore.Stats()
+	// 启动时若发现旧版只读 jargon.db 且当前黑话库缺少上下文切片，安全无损回填一次
+	legacyJargonDB := filepath.Join(filepath.Dir(projectRoot), "Yuki-Chan-Bot", "data", "jargon.db")
+	if filled := memStore.BackfillJargonEvidenceFromLegacy(legacyJargonDB); filled > 0 {
+		log.Printf("[Memory] 已从旧版 jargon.db 无损回填 %d 条黑话真实对话上下文证据", filled)
+	}
 	log.Printf("[Memory] SQLite 已就绪 (%s) | 日记=%d 表情=%d 画像=%d 黑话=%d 历史消息=%d",
 		absDBPath, ms.Diaries, ms.Stickers, ms.Profiles, ms.Jargon, ms.Messages)
 
@@ -258,15 +263,26 @@ func main() {
 			var speakerIDs []string
 			isMaster := false
 			var primaryUserID int64
+			var lastHumanUID int64
+			pureNameCalled := false
 			for _, m := range batch {
 				rawTexts = append(rawTexts, m.RawText)
 				combinedLines = append(combinedLines, m.Content)
 				if m.UserID > 0 {
 					speakerIDs = append(speakerIDs, strconv.FormatInt(m.UserID, 10))
 					primaryUserID = m.UserID
+					if !m.IsBot {
+						lastHumanUID = m.UserID
+						if m.Called && pipeline.IsPureNameCall(m.RawText, cfg.RobotName) {
+							pureNameCalled = true
+						}
+					}
 				}
 				if m.IsMaster {
 					isMaster = true
+				}
+				if m.Called {
+					forceReply = true
 				}
 			}
 			plainBatch := strings.Join(rawTexts, " ")
@@ -507,7 +523,7 @@ func main() {
 				}
 				// 回复订阅：问完话期待回应时静默订阅，超时无人理睬轻轻追问（最多 2 次）
 				eR, bR, aR := decision.RatiosForReplyWatch(chatID)
-				replyWatch.MaybeSubscribe(ctx, chatID, mode, cleanReply, eR, bR, aR, func(wChat, wMode string, _ int) {
+				watched := replyWatch.MaybeSubscribe(ctx, chatID, mode, cleanReply, eR, bR, aR, func(wChat, wMode string, _ int) {
 					if wMode == "group" && !memStore.IsGroupActive(wChat) {
 						return
 					}
@@ -520,6 +536,15 @@ func main() {
 					}
 					queue.Enqueue(ctx, nudge, wChat, wMode, false, true, false)
 				})
+				// 对话承接窗口：对所有刚叫过幽夜或正在等对方回话的真人开启短期承接（纯叫名字 90s / 普通问答 60s）
+				if mode == "group" && lastHumanUID > 0 && (forceReply || watched) {
+					win := 60 * time.Second
+					if pureNameCalled {
+						win = 90 * time.Second
+					}
+					replyWatch.SetFollowUp(chatID, lastHumanUID, win)
+					log.Printf("[FollowUp] [%s] 已为 %d 开启 %.0fs 对话承接窗口 (pure_call=%v watched=%v)", chatID, lastHumanUID, win.Seconds(), pureNameCalled, watched)
+				}
 			} else {
 				_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
 					Role: "assistant", Content: cleanReply, Time: nowStr,
@@ -720,8 +745,17 @@ func main() {
 			}
 		}
 		cleanText := pipeline.SanitizeUserText(raw)
-		called := mode != "group" ||
-			(!isKnownBot && (strings.Contains(strings.ToLower(cleanText), strings.ToLower(cfg.RobotName)) || ev.MentionsQQ(cfg.Connection.QQ)))
+		groupBotCall := mode == "group" && !isKnownBot && cfg.CallsGroupBots(chatID, cleanText)
+		directCall := mode != "group" ||
+			(!isKnownBot && (strings.Contains(strings.ToLower(cleanText), strings.ToLower(cfg.RobotName)) || ev.MentionsQQ(cfg.Connection.QQ) || groupBotCall))
+		followUp := false
+		if mode == "group" && !isKnownBot && !directCall && !cfg.MentionsOtherBot(chatID, cleanText) {
+			followUp = replyWatch.ConsumeFollowUp(chatID, ev.UserID, time.Now())
+			if followUp {
+				log.Printf("[FollowUp] [%s] 命中对话承接窗口: %d 紧接上轮发言，走短防抖优先响应", chatID, ev.UserID)
+			}
+		}
+		called := directCall || followUp
 		name, impersonated := pipeline.SanitizeSpeaker(ev.DisplayName(), cfg.MasterName, isMaster)
 		if impersonated {
 			log.Printf("[Security] 拦截冒充主人昵称: raw=%q qq=%d", ev.DisplayName(), ev.UserID)
@@ -811,6 +845,9 @@ func main() {
 					"next_post_check_at": snap.NextPostCheckAt,
 					"recent_self_posts":  snap.RecentSelfPosts,
 				}
+			},
+			TriggerJargonInfer: func(iCtx context.Context) (int, error) {
+				return jargonMiner.InferPending(iCtx, 8)
 			},
 			OnRestart: func() {
 				stop()

@@ -277,3 +277,39 @@ func TestDebounceQueueDrainMidTurn(t *testing.T) {
 	case <-time.After(180 * time.Millisecond):
 	}
 }
+
+func TestFollowUpWindowPureCallAndMultiBotGroup(t *testing.T) {
+	if !IsPureNameCall("幽夜", "幽夜") || !IsPureNameCall("幽夜在吗？", "幽夜") {
+		t.Fatalf("expected bare name call recognized as pure name call")
+	}
+	if IsPureNameCall("幽夜帮我查一下今天的天气预报", "幽夜") {
+		t.Fatalf("long question should not be classified as bare name call")
+	}
+
+	w := NewReplyWatch()
+	w.SetFollowUp("G_TEST", 10001, 90*time.Second)
+	// 其他人说话不应消费该窗口
+	if w.ConsumeFollowUp("G_TEST", 20002, time.Now()) {
+		t.Fatalf("different user should not consume follow-up window")
+	}
+	// 同一真人在窗口内紧接着发「回答一下」必须命中，且单次消费后清空
+	if !w.ConsumeFollowUp("G_TEST", 10001, time.Now()) {
+		t.Fatalf("same human speaker should hit active follow-up window")
+	}
+	if w.ConsumeFollowUp("G_TEST", 10001, time.Now()) {
+		t.Fatalf("follow-up window should be single-shot consumed")
+	}
+
+	// 五小只仅在多 Bot 群聊生效，单 Bot 群聊绝不误触发
+	cfg := config.Default()
+	cfg.Target.GroupMembers = map[string]config.GroupMembers{
+		"G_MULTI": {Bots: []string{"Yuki", "月白", "柚子"}},
+		"G_SOLO":  {Bots: []string{}},
+	}
+	if !cfg.CallsGroupBots("G_MULTI", "五小只来回答一下 未来是____") {
+		t.Fatalf("expected 五小只 to trigger in multi-bot group")
+	}
+	if cfg.CallsGroupBots("G_SOLO", "五小只来回答一下") {
+		t.Fatalf("expected 五小只 NOT to trigger in single-bot group")
+	}
+}

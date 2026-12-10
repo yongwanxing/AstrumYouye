@@ -75,11 +75,12 @@ type Deps struct {
 	ListLiveChats     func() map[string][]chatctx.HistoryEntry
 	ClearLiveChat     func(chatID string)
 	RunSandbox        func(ctx context.Context, req SandboxRequest) (SandboxResponse, error)
-	OnBlacklistReload func()
-	OnPromptsReload   func()
-	OnRestart         func()
-	QZoneStatus       func() map[string]any
-	TestGroup         int64
+	OnBlacklistReload  func()
+	OnPromptsReload    func()
+	OnRestart          func()
+	QZoneStatus        func() map[string]any
+	TriggerJargonInfer func(ctx context.Context) (int, error)
+	TestGroup          int64
 	NoNapCat          bool
 }
 
@@ -1479,14 +1480,15 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		var req struct {
-			Action   string `json:"action"`
-			ID       int64  `json:"id"`
-			ChatID   string `json:"chat_id"`
-			Content  string `json:"content"`
-			Meaning  string `json:"meaning"`
-			Enabled  *bool  `json:"enabled"`
-			Locked   *bool  `json:"locked"`
-			IsJargon *bool  `json:"is_jargon"`
+			Action   string  `json:"action"`
+			ID       int64   `json:"id"`
+			ChatID   string  `json:"chat_id"`
+			Content  string  `json:"content"`
+			Meaning  *string `json:"meaning"`
+			Enabled  *bool   `json:"enabled"`
+			Locked   *bool   `json:"locked"`
+			IsJargon *bool   `json:"is_jargon"`
+			Status   *string `json:"status"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid payload"})
@@ -1500,7 +1502,11 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": true, "message": "黑话已删除"})
 		case "jargon_upsert":
-			if strings.TrimSpace(req.ChatID) == "" || strings.TrimSpace(req.Content) == "" || strings.TrimSpace(req.Meaning) == "" {
+			meaningVal := ""
+			if req.Meaning != nil {
+				meaningVal = strings.TrimSpace(*req.Meaning)
+			}
+			if strings.TrimSpace(req.ChatID) == "" || strings.TrimSpace(req.Content) == "" || meaningVal == "" {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "群号、词条与释义均不能为空"})
 				return
 			}
@@ -1516,7 +1522,8 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 			rec := memory.JargonRecord{
 				ChatID:   strings.TrimSpace(req.ChatID),
 				Content:  strings.TrimSpace(req.Content),
-				Meaning:  strings.TrimSpace(req.Meaning),
+				Meaning:  meaningVal,
+				Count:    1,
 				IsJargon: &t,
 				Enabled:  en,
 				Locked:   lk,
@@ -1526,12 +1533,50 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存黑话「" + rec.Content + "」"})
-		default:
-			en := true
-			if req.Enabled != nil {
-				en = *req.Enabled
+		case "jargon_recheck":
+			firstTh := 4
+			if s.deps.Config != nil && len(s.deps.Config.Jargon.InferThresholds) > 0 && s.deps.Config.Jargon.InferThresholds[0] > 0 {
+				firstTh = s.deps.Config.Jargon.InferThresholds[0]
 			}
-			if err := s.deps.Memory.UpdateJargon(req.ID, req.Meaning, en); err != nil {
+			if err := s.deps.Memory.ResetJargonForRecheck(req.ID, firstTh); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			if s.deps.TriggerJargonInfer != nil {
+				n, err := s.deps.TriggerJargonInfer(r.Context())
+				if err != nil {
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已重置为待推断，立刻推断遇到小状况：" + err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": n, "message": fmt.Sprintf("重新推断完成（共处理 %d 条）", n)})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已重置为待推断，后台将自动重新推断"})
+		case "jargon_infer_now":
+			if s.deps.TriggerJargonInfer == nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "黑话推断器未就绪"})
+				return
+			}
+			n, err := s.deps.TriggerJargonInfer(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "推断失败：" + err.Error()})
+				return
+			}
+			if n == 0 {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": 0, "message": "当前没有达到首阈值的「积累中」待推断词条（普通词可点单条「重新推断」）"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": n, "message": fmt.Sprintf("已立刻完成 %d 条达标词条的推断", n)})
+		default:
+			stVal := req.Status
+			if stVal == nil && req.IsJargon != nil {
+				s2 := "not_jargon"
+				if *req.IsJargon {
+					s2 = "jargon"
+				}
+				stVal = &s2
+			}
+			if err := s.deps.Memory.PatchJargon(req.ID, req.Meaning, req.Enabled, req.Locked, stVal); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 				return
 			}
@@ -1557,13 +1602,24 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 		if j.ChatID != "" {
 			chatSet[j.ChatID] = true
 		}
-		if statusQ == "jargon" && (j.IsJargon == nil || !*j.IsJargon) {
+		rowStatus := "pending"
+		if j.IsJargon != nil {
+			if *j.IsJargon {
+				rowStatus = "jargon"
+			} else {
+				rowStatus = "not_jargon"
+			}
+		}
+		if statusQ == "jargon" && rowStatus != "jargon" {
 			continue
 		}
-		if statusQ == "not_jargon" && (j.IsJargon == nil || *j.IsJargon) {
+		if statusQ == "not_jargon" && rowStatus != "not_jargon" {
 			continue
 		}
-		if statusQ == "pending" && j.IsJargon != nil {
+		if statusQ == "pending" && rowStatus != "pending" {
+			continue
+		}
+		if statusQ == "disabled" && j.Enabled {
 			continue
 		}
 		if kw != "" && !strings.Contains(strings.ToLower(j.Content+" "+j.Meaning), kw) {
@@ -1576,6 +1632,7 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 			"meaning":     j.Meaning,
 			"raw_content": j.Content,
 			"count":       j.Count,
+			"status":      rowStatus,
 			"is_jargon":   j.IsJargon,
 			"is_complete": j.Meaning != "",
 			"enabled":     j.Enabled,
@@ -1587,16 +1644,29 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 		chatIDs = append(chatIDs, cid)
 	}
 	sort.Strings(chatIDs)
+	jCfg := s.deps.Config.Jargon
+	thresholds := jCfg.InferThresholds
+	if len(thresholds) == 0 {
+		thresholds = []int{4, 8, 25, 100}
+	}
+	maxPT := jCfg.MaxPerTurn
+	if maxPT <= 0 {
+		maxPT = 3
+	}
+	cdSec := jCfg.CooldownSeconds
+	if cdSec <= 0 {
+		cdSec = 600
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"chat_ids": chatIDs,
 		"jargons":  jargons,
 		"items":    rows,
 		"config": map[string]any{
-			"enabled":          true,
-			"max_per_turn":     3,
-			"cooldown_seconds": 600,
-			"infer_thresholds": []int{4, 8, 25, 100},
+			"enabled":          jCfg.Enabled,
+			"max_per_turn":     maxPT,
+			"cooldown_seconds": cdSec,
+			"infer_thresholds": thresholds,
 		},
 	})
 }

@@ -3053,13 +3053,14 @@ function renderJargonView(){
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button class="mini" onclick="editJargonMeaning(${r.id})">编辑释义</button>
+          <button class="mini" onclick="recheckJargonItem(${r.id},'${esc(r.content).replace(/'/g,"\\'")}')">重新推断</button>
           <button class="mini" onclick="toggleJargonField(${r.id},'enabled',${!r.enabled})">${r.enabled?"禁用":"启用"}</button>
           <button class="mini" onclick="toggleJargonField(${r.id},'locked',${!r.locked})">${r.locked?"解锁":"锁定"}</button>
           ${r.status!=="jargon"?`<button class="mini" onclick="setJargonStatus(${r.id},'jargon')">标为黑话</button>`:`<button class="mini" onclick="setJargonStatus(${r.id},'not_jargon')">标为普通词</button>`}
           <button class="mini danger" onclick="deleteJargonItem(${r.id},'${esc(r.content).replace(/'/g,"\\'")}')">删除</button>
         </div>
       </div>
-      <div class="small">${r.meaning?esc(r.meaning):'<span class="muted">（尚未触发推断或暂无释义，达到首阈值 4 轮后自动推断）</span>'}</div>
+      <div class="small">${r.meaning?esc(r.meaning):(r.status==="not_jargon"?'<span class="muted">（已推断为普通词，非群黑话；如实际是群梗可点「重新推断」或「编辑释义」）</span>':'<span class="muted">（尚未触发推断或暂无释义，达到首阈值 '+esc((cfg.infer_thresholds||[4])[0])+' 轮后自动推断）</span>')}</div>
     </div>
   `).join("")||'<p class="muted small">当前筛选下暂无黑话记录。幽夜会在群聊写日记后自动从真人发言中积累。</p>';
 
@@ -3069,6 +3070,7 @@ function renderJargonView(){
       <h2>群黑话词典 (${(state.jargon.jargons||[]).length})</h2>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <span class="badge ${cfg.enabled?"ok":""}">黑话词典: ${cfg.enabled?"开启":"关闭"}（首阈值 ${esc((cfg.infer_thresholds||[4])[0])} · 冷却 ${esc(cfg.cooldown_seconds||600)}s · 单轮≤${esc(cfg.max_per_turn||3)}）</span>
+        <button class="mini primary" onclick="triggerJargonInferNow()">立刻推断达标词</button>
       </div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
@@ -3129,6 +3131,24 @@ async function setJargonStatus(id,status){
   if(!d)return;
   if(!d.ok){toast(d.error||"更新失败","err");return}
   toast(d.message||"状态已更新并锁定","ok");
+  loadJargon();
+}
+
+async function recheckJargonItem(id,word){
+  toast(`正在让幽夜重新推断「${word}」…`,"info");
+  const d=await postJargon({action:"jargon_recheck",id});
+  if(!d)return;
+  if(!d.ok){toast(d.error||"重新推断失败","err");return}
+  toast(d.message||"重新推断完成","ok");
+  loadJargon();
+}
+
+async function triggerJargonInferNow(){
+  toast("正在扫描并推断达标候选词…","info");
+  const d=await postJargon({action:"jargon_infer_now"});
+  if(!d)return;
+  if(!d.ok){toast(d.error||"推断失败","err");return}
+  toast(d.message||"推断完成","ok");
   loadJargon();
 }
 

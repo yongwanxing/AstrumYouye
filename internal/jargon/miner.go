@@ -27,16 +27,25 @@ type Candidate struct {
 	Meaning string `json:"meaning"`
 }
 
-// Miner 负责按群低频率空闲挖掘群黑话并写入 SQLite（严格按 chat_id 隔离，尊重 WebUI locked=1 锁定条目）。
+// InferenceResult 表示 LLM 对「积累中」候选词条的自动定性与释义推断结果。
+type InferenceResult struct {
+	ID       int64  `json:"id"`
+	IsJargon bool   `json:"is_jargon"`
+	Meaning  string `json:"meaning"`
+}
+
+// Miner 负责按群低频率空闲挖掘群黑话 + 自动推断已达首阈值的「积累中」词条（严格按 chat_id 隔离，尊重 WebUI locked=1 锁定条目）。
 type Miner struct {
 	cfg *config.Config
 	llm *llm.Client
 	mem *memory.Store
 
-	mu        sync.Mutex
-	msgCount  map[string]int
-	lastMined map[string]time.Time
-	running   map[string]bool
+	mu             sync.Mutex
+	msgCount       map[string]int
+	lastMined      map[string]time.Time
+	running        map[string]bool
+	lastInferCheck time.Time
+	inferRunning   bool
 }
 
 func NewMiner(cfg *config.Config, llmClient *llm.Client, memStore *memory.Store) *Miner {
@@ -60,12 +69,43 @@ func (m *Miner) RecordMessage(chatID string) {
 	m.mu.Unlock()
 }
 
-// Tick 由后台调度器定时调用：挑选满足消息数阈值和冷却时间的活跃群执行一次轻量黑话挖掘。
+// Tick 由后台调度器定时调用：
+// 1. 优先扫描 SQLite 里达到首阈值（默认 4 轮）但仍处于「积累中」的待推断词条，自动完成推断；
+// 2. 挑选满足消息数阈值和冷却时间的活跃群执行一次轻量新黑话挖掘。
 func (m *Miner) Tick(ctx context.Context, now time.Time) {
 	if m == nil || m.cfg == nil || m.llm == nil || m.mem == nil {
 		return
 	}
-	if !m.cfg.Jargon.Enabled || !m.cfg.Jargon.AutoMine {
+	if !m.cfg.Jargon.Enabled {
+		return
+	}
+
+	// 1. 扫描并自动推断达标「积累中」词条（每 2 分钟最多一批 5 条，启动后即可自动清积压）
+	runInfer := false
+	m.mu.Lock()
+	if !m.inferRunning && (m.lastInferCheck.IsZero() || now.Sub(m.lastInferCheck) >= 2*time.Minute) {
+		m.inferRunning = true
+		m.lastInferCheck = now
+		runInfer = true
+	}
+	m.mu.Unlock()
+	if runInfer {
+		func() {
+			defer func() {
+				m.mu.Lock()
+				m.inferRunning = false
+				m.mu.Unlock()
+			}()
+			n, err := m.InferPending(ctx, 5)
+			if err != nil {
+				log.Printf("[JargonMiner] 自动推断待定黑话失败: %v", err)
+			} else if n > 0 {
+				log.Printf("[JargonMiner] 已自动完成 %d 条达标候选黑话的推断", n)
+			}
+		}()
+	}
+
+	if !m.cfg.Jargon.AutoMine {
 		return
 	}
 	minMsgs := m.cfg.Jargon.MineMinMessages
@@ -144,8 +184,11 @@ func (m *Miner) MineGroup(ctx context.Context, chatID string) (int, error) {
 	var knownTerms []string
 	if list, err := m.mem.ListJargon(chatID, 60); err == nil {
 		for _, it := range list {
-			existing[strings.ToLower(strings.TrimSpace(it.Content))] = true
-			if len(knownTerms) < 25 {
+			// 只跳过已定性（明确非黑话或已有释义）的词条；仍处于「积累中」无释义的允许被补全
+			if (it.IsJargon != nil && !*it.IsJargon) || strings.TrimSpace(it.Meaning) != "" {
+				existing[strings.ToLower(strings.TrimSpace(it.Content))] = true
+			}
+			if strings.TrimSpace(it.Meaning) != "" && len(knownTerms) < 25 {
 				knownTerms = append(knownTerms, it.Content)
 			}
 		}
@@ -192,6 +235,176 @@ func (m *Miner) MineGroup(ctx context.Context, chatID string) (int, error) {
 		}
 	}
 	return saved, nil
+}
+
+func (m *Miner) firstThreshold() int {
+	if m.cfg != nil && len(m.cfg.Jargon.InferThresholds) > 0 && m.cfg.Jargon.InferThresholds[0] > 0 {
+		return m.cfg.Jargon.InferThresholds[0]
+	}
+	return 4
+}
+
+// InferPending 自动扫描 SQLite 中已达到首阈值但仍处于「积累中」的词条，
+// 联合四源真实证据（evidence_json 对话切片 + 全量群聊检索 + 本群日记 + 本群群友画像/名单）调用 LLM 精准推断，严禁照抄百度百科泛化瞎编。
+func (m *Miner) InferPending(ctx context.Context, batchSize int) (int, error) {
+	if m.llm == nil || m.mem == nil {
+		return 0, nil
+	}
+	if batchSize <= 0 {
+		batchSize = 5
+	}
+	pending, err := m.mem.ListPendingJargon(m.firstThreshold(), batchSize)
+	if err != nil || len(pending) == 0 {
+		return 0, err
+	}
+
+	// 按群缓存本群群友名单（画像主名 + 外号 + 配置活跃成员），帮助模型精准识别拼音缩写/群友外号（如 lq大人 -> 临雀）
+	rosterCache := map[string]string{}
+	buildRoster := func(chatID string) string {
+		if s, ok := rosterCache[chatID]; ok {
+			return s
+		}
+		var members []string
+		seen := map[string]bool{}
+		if profs, perr := m.mem.ListProfiles("group:"+chatID, 45); perr == nil {
+			for _, p := range profs {
+				nm := strings.TrimSpace(p.PrimaryName)
+				if nm == "" {
+					continue
+				}
+				entry := nm
+				if len(p.Aliases) > 0 {
+					entry += "(外号:" + strings.Join(p.Aliases, "/") + ")"
+				}
+				if !seen[entry] {
+					seen[entry] = true
+					members = append(members, entry)
+				}
+			}
+		}
+		if m.cfg != nil {
+			if gm, ok := m.cfg.Target.GroupMembers[chatID]; ok {
+				for _, u := range append(append([]string{}, gm.Users...), gm.Bots...) {
+					u = strings.TrimSpace(u)
+					if u != "" && !seen[u] {
+						seen[u] = true
+						members = append(members, u)
+					}
+				}
+			}
+		}
+		res := "（暂无群友名单）"
+		if len(members) > 0 {
+			if len(members) > 35 {
+				members = members[:35]
+			}
+			res = strings.Join(members, "、")
+		}
+		rosterCache[chatID] = res
+		return res
+	}
+
+	var itemBlocks []string
+	validIDs := map[int64]memory.JargonRecord{}
+	for _, r := range pending {
+		validIDs[r.ID] = r
+		var evParts []string
+		// 证据 1：沉淀的真实前后对话切片 evidence_json
+		for i, ev := range r.Evidence {
+			if i >= 6 {
+				break
+			}
+			ev = strings.TrimSpace(ev)
+			if ev != "" {
+				evParts = append(evParts, fmt.Sprintf("[对话片段%d]\n%s", i+1, truncateSnippet(ev, 260)))
+			}
+		}
+		// 证据 2：本群全量 chat_history 关键词命中
+		if len(evParts) < 5 {
+			for _, raw := range m.mem.SearchGroupChatExamples(r.ChatID, r.Content, 4) {
+				lines := extractCleanHumanLines(raw)
+				if len(lines) > 0 {
+					evParts = append(evParts, "[群聊记录] "+truncateSnippet(strings.Join(lines, " | "), 220))
+				}
+			}
+		}
+		// 证据 3：本群长期日记命中
+		for _, d := range m.mem.SearchGroupDiaryExamples(r.ChatID, r.Content, 3) {
+			evParts = append(evParts, "[本群日记] "+truncateSnippet(d, 200))
+		}
+
+		evText := "（本群暂无直接对话证据）"
+		if len(evParts) > 0 {
+			evText = strings.Join(evParts, "\n")
+		}
+		block := fmt.Sprintf(
+			"=== 候选 id=%d | 群=%s | 词条=「%s」 | 出现轮次=%d ===\n本群已知群友与Bot名单：%s\n本群真实上下文证据：\n%s",
+			r.ID, r.ChatID, r.Content, r.Count, buildRoster(r.ChatID), evText,
+		)
+		itemBlocks = append(itemBlocks, block)
+	}
+
+	sysPrompt := "你是 QQ 群内部黑话与群梗分析员。请严格依据下面给出的【本群群友名单】和【本群真实上下文证据】，判断每个候选词条是否是「这个群特有的黑话/人物外号/内部简称/群梗」：\n" +
+		"铁律（务必遵守）：\n" +
+		"1. 【严禁背百度百科或写泛化词典释义！】绝不要写「源自东北方言的网络梗…」「对昵称缩写为xx的群友的尊称」这种空洞废话！\n" +
+		"2. 【必须落地到本群真实人物与语境】：如果词条是某位群友的拼音首字母缩写（例如结合群友名单「临雀」推出 lq大人=对群友临雀/月白开发者的尊称）或对话里明确指代某位群友的外号/戏称，必须在 meaning 里直接写明具体指代哪位群友及本群用法；\n" +
+		"3. 【宁缺毋滥】：如果该词只是普通日常词、全网通用感叹词/泛用词（如「水群」「wdf」「大佬」「哈哈」），或者现有证据完全看不出本群专属含义，必须诚实设 is_jargon=false 且 meaning 留空，绝不瞎编；\n" +
+		"4. 必须覆盖每个 id，只输出严格 JSON 数组，不要多余解释，格式：[{\"id\":1,\"is_jargon\":true,\"meaning\":\"本群具体释义(10-55字)\"}]。"
+
+	inferCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	res, err := m.llm.Chat(inferCtx, []llm.ChatMessage{
+		{Role: "system", Content: sysPrompt},
+		{Role: "user", Content: strings.Join(itemBlocks, "\n\n")},
+	}, llm.ChatOptions{MaxTokens: 800, Stream: false})
+	if err != nil {
+		return 0, err
+	}
+
+	results := ParseInferenceResults(res.Content)
+	updated := 0
+	for _, ir := range results {
+		rec, ok := validIDs[ir.ID]
+		if !ok {
+			continue
+		}
+		meaning := strings.TrimSpace(ir.Meaning)
+		isJ := ir.IsJargon && len([]rune(meaning)) >= 2
+		if err := m.mem.SetJargonInference(rec.ID, isJ, meaning); err == nil {
+			updated++
+			if isJ {
+				log.Printf("[JargonMiner] [%s] 证据推断完成「%s」(轮次 %d) -> 黑话：%s", rec.ChatID, rec.Content, rec.Count, meaning)
+			} else {
+				log.Printf("[JargonMiner] [%s] 证据推断完成「%s」(轮次 %d) -> 判定为非本群专属黑话", rec.ChatID, rec.Content, rec.Count)
+			}
+		}
+	}
+	return updated, nil
+}
+
+func truncateSnippet(s string, maxR int) string {
+	s = strings.TrimSpace(s)
+	rs := []rune(s)
+	if len(rs) <= maxR {
+		return s
+	}
+	return string(rs[:maxR]) + "…"
+}
+
+// ParseInferenceResults 健壮解析 LLM 返回的待推断词条批量判定结果。
+func ParseInferenceResults(raw string) []InferenceResult {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if m := jsonArrayRe.FindString(raw); m != "" {
+		raw = m
+	}
+	var parsed []InferenceResult
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil
+	}
+	return parsed
 }
 
 // ParseJargonCandidates 健壮解析 LLM 返回的 JSON 候选数组并过滤过短/过长/明显噪音词条。

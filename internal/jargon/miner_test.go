@@ -48,4 +48,32 @@ func TestParseJargonCandidatesAndLockedProtection(t *testing.T) {
 	if after[0].Meaning != "主人手动定稿释义" {
 		t.Fatalf("locked meaning overwritten: %q", after[0].Meaning)
 	}
+
+	// 回归测试：历史迁移来的「积累中」词条（is_jargon=NULL, count=7 >= 4）必须被 ListPendingJargon 扫出并可自动写回推断结果
+	if err := st.UpsertJargon(memory.JargonRecord{
+		ChatID:   "999001",
+		Content:  "老登",
+		Meaning:  "",
+		Count:    7,
+		IsJargon: nil,
+		Enabled:  false,
+		Locked:   false,
+	}); err != nil {
+		t.Fatalf("seed pending jargon: %v", err)
+	}
+	pending, err := st.ListPendingJargon(4, 10)
+	if err != nil || len(pending) != 1 || pending[0].Content != "老登" {
+		t.Fatalf("expected pending jargon 老登(count=7), got %+v err=%v", pending, err)
+	}
+	parsed := ParseInferenceResults("```json\n[{\"id\":1,\"is_jargon\":true,\"meaning\":\"群友间调侃年长者或老哥的诙谐称呼\"}]\n```")
+	if len(parsed) != 1 || !parsed[0].IsJargon {
+		t.Fatalf("unexpected parsed inference results: %+v", parsed)
+	}
+	if err := st.SetJargonInference(pending[0].ID, true, parsed[0].Meaning); err != nil {
+		t.Fatalf("SetJargonInference failed: %v", err)
+	}
+	pendingAfter, _ := st.ListPendingJargon(4, 10)
+	if len(pendingAfter) != 0 {
+		t.Fatalf("expected 0 pending jargon after inference, got %+v", pendingAfter)
+	}
 }
