@@ -183,6 +183,22 @@ func TestUapisWeatherForcedPersonaImageEditAndQZoneHelpers(t *testing.T) {
 	if d := normalizeTrainDate("2026年12月08日"); d != "2026-12-08" {
 		t.Fatalf("unexpected normalized train date: %q", d)
 	}
+	// 4. 回归测试：10 位 QQ 号经 JSON float64 解析绝不能变成科学计数法 1.23456789e+09
+	if got := formatAnyIDString(float64(1234567890)); got != "1234567890" {
+		t.Fatalf("expected plain decimal QQ 1234567890, got %q", got)
+	}
+	if ck := ensureQZoneCookieUin("p_skey=abc; skey=def", "1234567890"); !strings.Contains(ck, "p_uin=o1234567890") || !strings.Contains(ck, "uin=o1234567890") {
+		t.Fatalf("expected uin/p_uin appended to cookie, got %q", ck)
+	}
+	// 5. QZone 好友动态解析（含 \x 转义、图片提取、过滤 appid=6600 广告）
+	rawFeeds := `header{ver:1,appid:'6600',opuin:999,key:'ad1',nickname:'广告',html:'<div class="f-info">买买买</div>'}{ver:1,appid:'311',opuin:2345678901,key:'tid_abc123',nickname:'测试好友',remark:'好友备注',feedstime:'10:05',html:'<div class="f-info">今天天气\x3cb\x3e真好\x3c/b\x3e</div><img data-originurl="https://photogz.photo.store.qq.com/pic/abcdef1234567890.jpg"/>'}`
+	feeds := ParseQZoneFriendFeedsRaw(rawFeeds)
+	if len(feeds) != 1 || feeds[0].OpUin != "2345678901" || feeds[0].Key != "tid_abc123" || feeds[0].Content != "今天天气真好" || len(feeds[0].ImageURLs) != 1 {
+		t.Fatalf("unexpected parsed qzone friend feeds: %+v", feeds)
+	}
+	if p := parseQZoneJSONPExtended(`_preloadCallback({"code":0,"msglist":[]});`); p == nil || int(p["code"].(float64)) != 0 {
+		t.Fatalf("failed to parse _preloadCallback jsonp: %+v", p)
+	}
 }
 
 func TestGitHubSearchFourTiersAndFallback(t *testing.T) {

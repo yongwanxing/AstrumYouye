@@ -157,6 +157,10 @@ github_monitor:
 
 qzone_monitor:
   enabled: false
+  poll_interval: 240
+  auto_reply_comments: true
+  auto_like_friends: true
+  auto_comment_friends: false
 
 daily_jobs:
   sign_enabled: true

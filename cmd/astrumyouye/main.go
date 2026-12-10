@@ -735,6 +735,7 @@ func main() {
 	tools.RegisterMusicTools(reg, actionDeps)
 	tools.RegisterQZoneAndLifeTools(reg, actionDeps)
 	sched = scheduler.NewEngine(cfg, llmClient, memStore, promptMgr, decision, queue, gw, *testGroup)
+	qzoneMon := scheduler.NewQZoneMonitor(cfg, llmClient, promptMgr, gw, dataDir, *testGroup, isBlacklisted)
 	log.Printf("[Tools] 已注册 %d 个内置工具", len(reg.OpenAISchemas()))
 
 	// 启动内嵌 Go Web 控制台
@@ -895,6 +896,7 @@ func main() {
 		_ = gw.SendText(ctx, req.ChatID, req.Mode, fmt.Sprintf("%s%s\n%s", prefix, req.Goal, res.Result))
 	})
 	go sched.Run(ctx)
+	go qzoneMon.Run(ctx)
 
 	if err := gw.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Fatalf("[AstrumYouye] 网关退出: %v", err)

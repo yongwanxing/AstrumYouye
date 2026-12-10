@@ -115,8 +115,8 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 				UserID any `json:"user_id"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
-			rawTarget := strings.TrimSpace(fmt.Sprint(args.UserID))
-			uid, err := strconv.ParseInt(rawTarget, 10, 64)
+			rawTarget := formatAnyIDString(args.UserID)
+			uid, err := parseAnyInt64(args.UserID)
 			if (err != nil || uid <= 0) && tc.Mode == "group" {
 				if gid, gerr := strconv.ParseInt(tc.ChatID, 10, 64); gerr == nil && gid > 0 {
 					if matched, merr := resolveMemberInGroup(ctx, deps, gid, rawTarget); merr == nil && len(matched) > 0 {

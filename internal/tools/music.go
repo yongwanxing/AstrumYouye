@@ -374,8 +374,8 @@ func RegisterMusicTools(reg *Registry, deps ActionDeps) {
 				AutoSend *bool  `json:"auto_send"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
-			sid := strings.TrimSpace(fmt.Sprint(args.SongID))
-			if sid == "" || sid == "<nil>" {
+			sid := formatAnyIDString(args.SongID)
+			if sid == "" {
 				return ToolResult{Success: false, Error: "missing_song_id", Content: "缺少 song_id"}
 			}
 			brs := []string{"999000", "320000", "128000"}

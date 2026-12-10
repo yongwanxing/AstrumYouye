@@ -32,6 +32,75 @@ var (
 	qzoneBoRe = regexp.MustCompile(`&bo=([^&]+)`)
 )
 
+// parseAnyInt64 安全解析 JSON any 中的整数（防止 10 位 QQ 号/歌曲 ID 经 float64 被 fmt.Sprint 格式化为 3.828e+09 科学计数法！）。
+func parseAnyInt64(v any) (int64, error) {
+	switch x := v.(type) {
+	case nil:
+		return 0, fmt.Errorf("nil value")
+	case int64:
+		return x, nil
+	case int:
+		return int64(x), nil
+	case uint64:
+		return int64(x), nil
+	case float64:
+		if x <= 0 {
+			return 0, fmt.Errorf("non-positive number: %v", x)
+		}
+		return int64(x), nil
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, nil
+		}
+		f, err := x.Float64()
+		if err != nil {
+			return 0, err
+		}
+		return int64(f), nil
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" || s == "<nil>" {
+			return 0, fmt.Errorf("empty string")
+		}
+		return strconv.ParseInt(s, 10, 64)
+	default:
+		return strconv.ParseInt(strings.TrimSpace(fmt.Sprint(x)), 10, 64)
+	}
+}
+
+func formatAnyIDString(v any) string {
+	if n, err := parseAnyInt64(v); err == nil && n > 0 {
+		return strconv.FormatInt(n, 10)
+	}
+	s := strings.TrimSpace(fmt.Sprint(v))
+	if s == "<nil>" {
+		return ""
+	}
+	return s
+}
+
+func ensureQZoneCookieUin(cookies, uin string) string {
+	c := strings.TrimSpace(cookies)
+	if uin == "" {
+		return c
+	}
+	kv := parseCookieKV(c)
+	var extra []string
+	if kv["uin"] == "" {
+		extra = append(extra, "uin=o"+uin)
+	}
+	if kv["p_uin"] == "" {
+		extra = append(extra, "p_uin=o"+uin)
+	}
+	if len(extra) == 0 {
+		return c
+	}
+	if c != "" && !strings.HasSuffix(c, ";") {
+		c += "; "
+	}
+	return c + strings.Join(extra, "; ")
+}
+
 // RegisterQZoneAndLifeTools 注册 QQ 空间发说说（支持纯文本+带图）、12306 火车票余票查询、手动群打卡与手动点赞工具。
 func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
 	// 1. publish_qzone_mood（1:1 复刻 modules/qzone/publisher.py）
@@ -84,7 +153,14 @@ func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
 			if err != nil || (lResp.Status != "ok" && lResp.Retcode != 0) {
 				return ToolResult{Success: false, Error: "login_info_failed", Content: "获取机器人登录 QQ 失败"}
 			}
-			uin := strings.TrimSuffix(fmt.Sprint(lResp.Data["user_id"]), ".0")
+			uin := formatAnyIDString(lResp.Data["user_id"])
+			if uin == "" && deps.Config != nil && deps.Config.Connection.QQ > 0 {
+				uin = strconv.FormatInt(deps.Config.Connection.QQ, 10)
+			}
+			if uin == "" {
+				return ToolResult{Success: false, Error: "missing_uin", Content: "无法解析机器人登录 QQ 号"}
+			}
+			cookies = ensureQZoneCookieUin(cookies, uin)
 			referer := "https://user.qzone.qq.com/" + uin
 
 			// 2. 如有附图，逐张上传到 QZone 相册
@@ -277,7 +353,7 @@ func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
 				Times  int `json:"times"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
-			uid, err := strconv.ParseInt(strings.TrimSpace(fmt.Sprint(args.UserID)), 10, 64)
+			uid, err := parseAnyInt64(args.UserID)
 			if err != nil || uid <= 0 {
 				return ToolResult{Success: false, Error: "invalid_user", Content: "无效 QQ 号"}
 			}
@@ -294,6 +370,9 @@ func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
 			return ToolResult{Success: true, Content: fmt.Sprintf("已经给 %d 点了 %d 个赞啦！", uid, times)}
 		},
 	})
+
+	// 4. QQ 空间社交互动工具（看自己说说与评论 / 刷好友动态 / 点赞 / 评论）
+	registerQZoneSocialTools(reg, deps)
 }
 
 func computeQZoneGTK(pSkey string) int {

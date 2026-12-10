@@ -182,6 +182,14 @@ type GitHubMonitorConfig struct {
 	Repos        []string `yaml:"repos"`
 }
 
+type QZoneMonitorConfig struct {
+	Enabled            bool `yaml:"enabled"`
+	PollInterval       int  `yaml:"poll_interval"`
+	AutoReplyComments  bool `yaml:"auto_reply_comments"`
+	AutoLikeFriends    bool `yaml:"auto_like_friends"`
+	AutoCommentFriends bool `yaml:"auto_comment_friends"`
+}
+
 // Config 与现有 configs/config.yaml 完全兼容。
 type Config struct {
 	RobotName               string           `yaml:"robot_name"`
@@ -201,6 +209,7 @@ type Config struct {
 	Paths                   PathsConfig      `yaml:"paths"`
 	Timing                  TimingConfig        `yaml:"timing"`
 	GitHubMonitor           GitHubMonitorConfig `yaml:"github_monitor"`
+	QZoneMonitor            QZoneMonitorConfig  `yaml:"qzone_monitor"`
 	DailyJobs               DailyJobsConfig     `yaml:"daily_jobs"`
 	StatusPullEnabled       bool             `yaml:"status_pull_enabled"`
 	StatusPullURL           string           `yaml:"status_pull_url"`

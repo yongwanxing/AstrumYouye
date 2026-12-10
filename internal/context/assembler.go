@@ -232,6 +232,77 @@ func (a *Assembler) anchoredWindow(chatID string, msgs []llm.ChatMessage) []llm.
 	return window
 }
 
+var kaomojiRe = regexp.MustCompile(`[（(][^（）()\n]{1,18}[）)][✧✦♡♥~～*]*`)
+
+func isLikelyKaomoji(tok string) bool {
+	// 排除纯中文说明括号（如“(无损音质)”）或纯英数变量（如“(go)”）
+	hasFaceSymbol := strings.ContainsAny(tok, "ω▽∀･・ᴗзﾉ￣´`╯皿Д^><≧≦◔◕｡╥﹏ಥ_／＼\\*/ฅ")
+	if !hasFaceSymbol {
+		return false
+	}
+	hanCount := 0
+	for _, r := range tok {
+		if unicode.Is(unicode.Han, r) {
+			hanCount++
+		}
+	}
+	return hanCount <= 1
+}
+
+var freshKaomojiPool = []string{
+	"(✧ω✧)", "(๑>◡<๑)", "(ﾉ>ω<)ﾉ", "(≧▽≦)", "ヽ(✿ﾟ▽ﾟ)ノ", "(o´ω`o)",
+	"(￣^￣)", "(｀・ω・´)", "(¬_¬)", "(￣▽￣)ノ", "(๑•̀ㅂ•́)و✧",
+	"(〃ﾉωﾉ)", "(*/ω＼*)", "(//▽//)", "(つ∀⊂)", "(/ω＼)",
+	"(ฅ´ω`ฅ)", "(｡•́︿•̀｡)", "(´；ω；`)", "(っ´ω`c)", "(´-ω-`)",
+	"(눈_눈)", "(￣_￣|||)", "(⊙_⊙;)", "(・_・;)", "(´-ι_-`)",
+	"(ΦωΦ)", "(¬‿¬)", "(￣y▽￣)╭", "(｀∀´)Ψ",
+}
+
+// buildKaomojiAntiRepeatHint 扫描最近 6 条幽夜回复中的颜文字，保留“每轮带颜文字”人设的同时，
+// 明确拉黑近期刚用过的颜文字并动态推荐未用过的新鲜颜文字（位于动态尾部，0% 影响 KV-Cache）。
+func buildKaomojiAntiRepeatHint(hist []llm.ChatMessage) string {
+	var recent []string
+	seen := map[string]bool{}
+	checked := 0
+	for i := len(hist) - 1; i >= 0 && checked < 6; i-- {
+		if hist[i].Role != "assistant" {
+			continue
+		}
+		checked++
+		contentStr, _ := hist[i].Content.(string)
+		matches := kaomojiRe.FindAllString(contentStr, -1)
+		for _, m := range matches {
+			if !isLikelyKaomoji(m) {
+				continue
+			}
+			if !seen[m] {
+				seen[m] = true
+				recent = append(recent, m)
+			}
+		}
+	}
+	if len(recent) == 0 {
+		return ""
+	}
+	if len(recent) > 6 {
+		recent = recent[:6]
+	}
+	// 挑选 5 个最近未用过的新鲜颜文字轮换推荐（按历史条数轮转起点，避免每次推荐同一批）
+	var suggestions []string
+	start := len(hist) % len(freshKaomojiPool)
+	for offset := 0; offset < len(freshKaomojiPool) && len(suggestions) < 5; offset++ {
+		cand := freshKaomojiPool[(start+offset)%len(freshKaomojiPool)]
+		if !seen[cand] {
+			suggestions = append(suggestions, cand)
+		}
+	}
+	return fmt.Sprintf(
+		"【颜文字换花样提醒】你最近几轮已经用过 %s，本轮日常回复请继续带一个贴合语气的颜文字，但**严禁再重复上面这几个**，可以换用类似 %s 或其他新鲜颜文字。",
+		strings.Join(recent, "、"),
+		strings.Join(suggestions, "、"),
+	)
+}
+
 const bgRefHeader = `<background_reference note="以下仅为系统附加的背景参考，并非对方当前发言，与当前话题无关请直接忽略">`
 
 // BuildMessages 生成可直接发送给任意主流 LLM 的 messages（且返回对应历史项供多模态路由器按需附带图片）。
@@ -314,6 +385,9 @@ func (a *Assembler) BuildMessages(in AssembleInput) []llm.ChatMessage {
 	}
 	if s := strings.TrimSpace(in.Dynamic.EchoHint); s != "" {
 		bgParts = append(bgParts, s)
+	}
+	if antiRep := buildKaomojiAntiRepeatHint(histMsgs); antiRep != "" {
+		bgParts = append(bgParts, antiRep)
 	}
 
 	curTime := in.CurrentTime

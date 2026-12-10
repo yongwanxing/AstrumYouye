@@ -106,3 +106,35 @@ func TestSummarizeToolResultForHistory(t *testing.T) {
 		t.Fatalf("unexpected whitespace summary: %q", wsSummary)
 	}
 }
+
+func TestKaomojiAntiRepeatHint(t *testing.T) {
+	a := NewAssembler(4000, 0.65)
+	// 普通中文括号不应触发误报
+	mClean := a.BuildMessages(AssembleInput{
+		ChatID:       "G_clean",
+		StaticSystem: "sys",
+		History: []HistoryEntry{
+			{Role: "assistant", Content: "这首歌已经下好了（无损FLAC），快听吧"},
+		},
+		CurrentText: "谢谢",
+	})
+	if strings.Contains(fmt.Sprint(mClean[len(mClean)-1].Content), "颜文字换花样提醒") {
+		t.Fatalf("normal Chinese parentheses should not trigger kaomoji anti-repeat")
+	}
+
+	// 近期使用过颜文字，应保留每轮带颜文字设计，同时拉黑刚用过的并推荐新鲜颜文字
+	mRep := a.BuildMessages(AssembleInput{
+		ChatID:       "G_rep",
+		StaticSystem: "sys",
+		History: []HistoryEntry{
+			{Role: "assistant", Content: "晚安呀 (￣ω￣)"},
+			{Role: "user", Content: "再聊一会"},
+			{Role: "assistant", Content: "好吧陪你一会 (｡•̀ᴗ-)✧"},
+		},
+		CurrentText: "嗯嗯",
+	})
+	last := fmt.Sprint(mRep[len(mRep)-1].Content)
+	if !strings.Contains(last, "严禁再重复上面这几个") || !strings.Contains(last, "(￣ω￣)") || !strings.Contains(last, "(｡•̀ᴗ-)✧") || !strings.Contains(last, "继续带一个") {
+		t.Fatalf("expected kaomoji variety hint, got: %s", last)
+	}
+}
