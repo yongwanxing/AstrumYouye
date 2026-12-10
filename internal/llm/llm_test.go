@@ -123,6 +123,60 @@ func TestFirstSentenceStreamer(t *testing.T) {
 		t.Fatalf("unexpected stripped tail: %q", tail)
 	}
 
+	// 1b. 颜文字右侧手势尾巴（如 (￣▽￣)ゞ、(￣▽￣)ノ、(๑•̀ㅂ•́)و✧、(｀∀´)Ψ、(￣▽￣)b）绝不能被劈成两半
+	kaomojiCases := []struct {
+		full      string
+		wantFirst string
+		wantTail  string
+	}{
+		{
+			full:      "把树莓派屏幕直接嵌进快递纸盒里，背面还挖了个洞穿线，这硬核极客手工风确实挺有意思的嘛 (￣▽￣)ゞ 不过最后配那张表情包是自己都觉得太抽象了吗~",
+			wantFirst: "把树莓派屏幕直接嵌进快递纸盒里，背面还挖了个洞穿线，这硬核极客手工风确实挺有意思的嘛 (￣▽￣)ゞ",
+			wantTail:  "不过最后配那张表情包是自己都觉得太抽象了吗~",
+		},
+		{
+			full:      "这个点子听起来还挺厉害的呢 (￣▽￣)ノ 主人要不要现在试一下？",
+			wantFirst: "这个点子听起来还挺厉害的呢 (￣▽￣)ノ",
+			wantTail:  "主人要不要现在试一下？",
+		},
+		{
+			full:      "哼哼，人家早就帮你准备好了 (｀∀´)Ψ 还不快夸夸幽夜呀！",
+			wantFirst: "哼哼，人家早就帮你准备好了 (｀∀´)Ψ",
+			wantTail:  "还不快夸夸幽夜呀！",
+		},
+		{
+			full:      "干得漂亮主人，这次真的太稳了 (￣▽￣)b 下次继续保持哦～",
+			wantFirst: "干得漂亮主人，这次真的太稳了 (￣▽￣)b",
+			wantTail:  "下次继续保持哦～",
+		},
+	}
+	for _, tc := range kaomojiCases {
+		parts := SplitBubblesFast(tc.full, 18, 2)
+		if len(parts) != 2 || parts[0] != tc.wantFirst || parts[1] != tc.wantTail {
+			t.Fatalf("SplitBubblesFast split inside kaomoji: got=%#v want=[%q %q]", parts, tc.wantFirst, tc.wantTail)
+		}
+		var streamed []string
+		ks := NewFirstSentenceStreamer(func(_ context.Context, text string) error {
+			streamed = append(streamed, text)
+			return nil
+		})
+		rs := []rune(tc.full)
+		for i := 0; i < len(rs); i += 4 {
+			e := i + 4
+			if e > len(rs) {
+				e = len(rs)
+			}
+			ks.OnDelta(ctx, string(rs[i:e]))
+		}
+		ks.Settle()
+		if len(streamed) != 1 || streamed[0] != tc.wantFirst {
+			t.Fatalf("streamer split inside kaomoji: got=%#v want=%q", streamed, tc.wantFirst)
+		}
+		if gotTail := StripCommittedPrefix(tc.full, ks.Committed()); gotTail != tc.wantTail {
+			t.Fatalf("streamer tail mismatch: got=%q want=%q", gotTail, tc.wantTail)
+		}
+	}
+
 	// 2. 省略号 …… 绝不提前劈断
 	var ellSent []string
 	s2 := NewFirstSentenceStreamer(func(_ context.Context, text string) error {

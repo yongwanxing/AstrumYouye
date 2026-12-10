@@ -20,8 +20,36 @@ var (
 	unsafeCharsRe = regexp.MustCompile(`[\[\]<>` + "`" + `#|]|\*\*`)
 	listStartRe   = regexp.MustCompile(`^\s*(?:[-•·>]|\d+[.、)）])`)
 	listLineRe    = regexp.MustCompile(`(?m)^\s*(?:[-*+]|\d+[.)、])\s+`)
-	kaomojiRe     = regexp.MustCompile(`[\(（][^\n\)）]{1,24}[ω▽･皿•¬¯Дз°∀￣ˊˋ╥╬╯っ✧♡〃ง´｀｡︿‿º⁄⊙Ｔ][^\n\)）]{0,24}[\)）][✧♡♪~*]*`)
+	kaomojiRe     = regexp.MustCompile(`[\(（][^\n\)）]{1,24}[ω▽･皿•¬¯Дз°∀￣ˊˋ╥╬╯っ✧♡〃ง´｀｡︿‿º⁄⊙Ｔ][^\n\)）]{0,24}[\)）][ゞゝヾヽノﾉブوงΨ╭╮╯┘っつづσ۶✧✦♡♥☆★♪♫~～〜*/\\°]*`)
 )
+
+// consumeKaomojiTail 吸收紧贴颜文字右括号后的常见手势/单字母装饰（如 (￣▽￣)ゞ、(￣▽￣)ノ、(￣▽￣)b、ヾ(≧▽≦*)o），
+// 防止分气泡把颜文字从中间劈成两半；不会误吞后面的正常英文单词。
+func consumeKaomojiTail(text string, end int) int {
+	for end < len(text) {
+		r := []rune(text[end:])[0]
+		sz := len(string(r))
+		if strings.ContainsRune("ゞゝヾヽノﾉブوงΨ╭╮╯┘っつづσ۶✧✦♡♥☆★♪♫~～〜*/\\°", r) {
+			end += sz
+			continue
+		}
+		// 单字母手势（如 (￣▽￣)b / (≧▽≦*)o）：仅当下一个字符不是英文字母/数字时吸收
+		if strings.ContainsRune("bdovBD", r) {
+			nextPos := end + sz
+			if nextPos >= len(text) {
+				end = nextPos
+				continue
+			}
+			nr := []rune(text[nextPos:])[0]
+			if !((nr >= 'a' && nr <= 'z') || (nr >= 'A' && nr <= 'Z') || (nr >= '0' && nr <= '9')) {
+				end = nextPos
+				continue
+			}
+		}
+		break
+	}
+	return end
+}
 
 // 句末标点：明确不包含省略号 `…`，避免把「真是的……那你倒是说呀」这种连贯傲娇语气劈成两半。
 func isSentenceEnd(r rune) bool {
@@ -60,9 +88,9 @@ func FirstSentenceEnd(text string) int {
 		return -1
 	}
 
-	// 1. 优先识别完整颜文字收尾
+	// 1. 优先识别完整颜文字收尾（包含右括号后的 ゞ/ノ/ﾉ/و/Ψ/╭/b/o 等完整手势尾巴）
 	if loc := kaomojiRe.FindStringIndex(text); loc != nil {
-		end := loc[1]
+		end := consumeKaomojiTail(text, loc[1])
 		if countWordChars(text[:end]) >= MinSentenceWords {
 			for end < len(text) {
 				r := []rune(text[end:])[0]
@@ -100,7 +128,7 @@ func FirstSentenceEnd(text string) int {
 			if loc := kaomojiRe.FindStringIndex(rest); loc != nil && loc[0] == 0 {
 				found := strings.Index(text[endByte:], rest[:loc[1]])
 				if found >= 0 {
-					endByte = endByte + found + loc[1]
+					endByte = consumeKaomojiTail(text, endByte+found+loc[1])
 				}
 			} else if len([]rune(rest)) < 16 {
 				// 颜文字可能还在流式吐字中，等拼完整

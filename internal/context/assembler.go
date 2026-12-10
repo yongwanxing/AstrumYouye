@@ -246,7 +246,7 @@ func (a *Assembler) anchoredWindow(chatID string, msgs []llm.ChatMessage) []llm.
 	return msgs[startIdx:]
 }
 
-var kaomojiRe = regexp.MustCompile(`[（(][^（）()\n]{1,18}[）)][✧✦♡♥~～*]*`)
+var kaomojiRe = regexp.MustCompile(`[ヽヾ]?[（(][^（）()\n]{1,18}[）)][ゞゝヾヽノﾉブوงΨ╭╮╯┘っつづσ۶✧✦♡♥☆★♪♫~～〜*]*`)
 
 func isLikelyKaomoji(tok string) bool {
 	// 排除纯中文说明括号（如“(无损音质)”）或纯英数变量（如“(go)”）
