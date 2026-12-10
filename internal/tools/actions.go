@@ -164,6 +164,12 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 	// 3b. list_group_members & at_group_member（群成员名单查看 + 智能查 QQ 艾特）
 	registerGroupMemberTools(reg, deps)
 
+	// 3c. inspect_group_memory（仅限主人私聊专属跨群记忆查看，四重物理隔离）
+	registerMasterMemoryTool(reg, deps)
+
+	// 3d. send_markdown_card（幽夜专属 Markdown 手账卡片渲染发图）
+	registerMarkdownCardTool(reg, deps)
+
 	// 4. remember_user_profile（实时沉淀群友/主人喜好、忌口、生日、特征进 SQLite）
 	reg.Register(Spec{
 		Name:        "remember_user_profile",

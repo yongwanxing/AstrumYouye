@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +15,7 @@ import (
 	"testing"
 
 	"AstrumYouye/internal/config"
+	chatctx "AstrumYouye/internal/context"
 	"AstrumYouye/internal/embed"
 	"AstrumYouye/internal/gateway"
 	"AstrumYouye/internal/memory"
@@ -335,5 +339,123 @@ func TestMusicCleanFilenameAndGarbageFilter(t *testing.T) {
 	fnWa := makeSafeFilename("测试歌名.wa", "kg_fallback", "flac")
 	if fnWa != "测试歌名.flac" {
 		t.Fatalf("expected stripped .wa suffix, got %q", fnWa)
+	}
+}
+
+func TestMasterPrivateGroupMemorySecurityAndAccess(t *testing.T) {
+	cfg := config.Default()
+	cfg.Target.QQ = 2364852749
+	cfg.Target.Groups = []int64{1057020972, 958146797}
+
+	dbPath := filepath.Join(t.TempDir(), "youye.db")
+	st, err := memory.Open(dbPath, embed.NewHashedNgramEmbedder(256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertDiary(memory.DiaryRecord{
+		ID: "d_1057", Scope: "group:1057020972",
+		Content: "昨晚池宇健告诉 Yuki 可以用 Markdown 做漂亮的手账卡片", SummaryTime: "2026-12-09 22:30",
+	})
+	_ = st.AppendHistory("1057020972", chatctx.HistoryEntry{
+		Role:    "user",
+		Content: `<message speaker="池宇健" user_id="2624538603" master="0" msg_id="1">哦对了，你是可以用markdown的，yuki</message>`,
+		Time:    "2026-12-09 22:08",
+	})
+
+	reg := NewRegistry()
+	registerMasterMemoryTool(reg, ActionDeps{Config: cfg, Memory: st})
+
+	// 1. 群聊下即使主人本人发言也必须隐藏并物理拒绝
+	groupTC := ToolContext{ChatID: "1057020972", Mode: "group", IsMaster: true, UserID: 2364852749}
+	if len(reg.OpenAISchemasFor(groupTC)) != 0 {
+		t.Fatalf("inspect_group_memory must be hidden in group mode")
+	}
+	if res := reg.Execute(context.Background(), groupTC, "inspect_group_memory", `{"action":"list_groups"}`); res.Success || res.Error != "forbidden_master_private_only" {
+		t.Fatalf("group call must be blocked, got %+v", res)
+	}
+
+	// 2. 非主人私聊必须隐藏并拒绝
+	strangerTC := ToolContext{ChatID: "999999", Mode: "private", IsMaster: false, UserID: 999999}
+	if len(reg.OpenAISchemasFor(strangerTC)) != 0 {
+		t.Fatalf("inspect_group_memory must be hidden in stranger private mode")
+	}
+	if res := reg.Execute(context.Background(), strangerTC, "inspect_group_memory", `{"action":"diaries","group_id":"all"}`); res.Success || res.Error != "forbidden_master_private_only" {
+		t.Fatalf("stranger private call must be blocked, got %+v", res)
+	}
+
+	// 3. 伪造 master_private 但 UserID 不匹配主人 QQ 必须拒绝
+	spoofTC := ToolContext{ChatID: "999999", Mode: "master_private", IsMaster: true, UserID: 888888}
+	if res := reg.Execute(context.Background(), spoofTC, "inspect_group_memory", `{"action":"diaries"}`); res.Success || res.Error != "forbidden_master_private_only" {
+		t.Fatalf("spoofed user_id must be blocked, got %+v", res)
+	}
+
+	// 4. 仅真实主人私聊可见且可查询列表、日记和清洗后的群聊记录
+	masterTC := ToolContext{ChatID: "2364852749", Mode: "master_private", IsMaster: true, UserID: 2364852749}
+	if len(reg.OpenAISchemasFor(masterTC)) != 1 {
+		t.Fatalf("expected inspect_group_memory visible in master_private")
+	}
+	rList := reg.Execute(context.Background(), masterTC, "inspect_group_memory", `{"action":"list_groups"}`)
+	if !rList.Success || !strings.Contains(rList.Content, "1057020972") {
+		t.Fatalf("list_groups failed: %+v", rList)
+	}
+	rDiary := reg.Execute(context.Background(), masterTC, "inspect_group_memory", `{"action":"diaries","group_id":"1057020972","query":"手账卡片"}`)
+	if !rDiary.Success || !strings.Contains(rDiary.Content, "Markdown") {
+		t.Fatalf("diaries lookup failed: %+v", rDiary)
+	}
+	rHist := reg.Execute(context.Background(), masterTC, "inspect_group_memory", `{"action":"history","group_id":"1057020972"}`)
+	if !rHist.Success || !strings.Contains(rHist.Content, "池宇健：哦对了，你是可以用markdown的，yuki") {
+		t.Fatalf("history lookup failed: %+v", rHist)
+	}
+}
+
+func TestMarkdownCardRendererAndTrim(t *testing.T) {
+	md := "# 今日总结\n\n> 幽夜的手账时间\n\n- [x] 修复小女仆\n- **重点**与`代码`还有<script>alert(1)</script>\n\n| 项目 | 状态 |\n| --- | --- |\n| 内存 | 极低 |\n\n```go\nfmt.Println(\"hello\")\n```"
+	htmlDoc := BuildMarkdownCardHTML("幽夜日报", "测试", md, "gothic", "幽夜")
+	for _, want := range []string{"<h1>今日总结</h1>", "<blockquote>", "<strong>重点</strong>", "<code>代码</code>", "&lt;script&gt;", "<table>", `<div class="code-lang">go</div>`, "Noto Color Emoji"} {
+		if !strings.Contains(htmlDoc, want) {
+			t.Fatalf("expected rendered HTML to contain %q", want)
+		}
+	}
+	if strings.Contains(htmlDoc, "<script>alert") {
+		t.Fatalf("raw script tag was not escaped")
+	}
+
+	// 测试底部纯色空白裁切逻辑
+	tmpPNG := filepath.Join(t.TempDir(), "test_card.png")
+	img := image.NewNRGBA(image.Rect(0, 0, 200, 600))
+	bg := color.NRGBA{R: 18, G: 12, B: 17, A: 255}
+	fg := color.NRGBA{R: 255, G: 158, B: 196, A: 255}
+	for y := 0; y < 600; y++ {
+		for x := 0; x < 200; x++ {
+			if y >= 20 && y < 240 && x >= 20 && x < 180 {
+				img.Set(x, y, fg)
+			} else {
+				img.Set(x, y, bg)
+			}
+		}
+	}
+	f, _ := os.Create(tmpPNG)
+	_ = png.Encode(f, img)
+	_ = f.Close()
+
+	if err := trimBottomUniformBackground(tmpPNG, 30); err != nil {
+		t.Fatalf("trim failed: %v", err)
+	}
+	f2, _ := os.Open(tmpPNG)
+	trimmed, _ := png.Decode(f2)
+	_ = f2.Close()
+	if h := trimmed.Bounds().Dy(); h < 260 || h > 280 {
+		t.Fatalf("expected trimmed height around 270, got %d", h)
+	}
+
+	// 测试手账附带合并转发节点拆分（原文 + 独立纯代码节点）
+	nodes := buildCardForwardNodes(3828104223, "幽夜", "幽夜日报", md)
+	if len(nodes) != 2 {
+		t.Fatalf("expected 2 forward nodes (text + go code block), got %d", len(nodes))
+	}
+	if !strings.Contains(nodes[0].Text, "【幽夜日报】") || !strings.Contains(nodes[1].Nickname, "代码片段#1 (go)") || strings.TrimSpace(nodes[1].Text) != `fmt.Println("hello")` {
+		t.Fatalf("unexpected forward nodes: %+v", nodes)
 	}
 }

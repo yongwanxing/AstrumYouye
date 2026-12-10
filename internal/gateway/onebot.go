@@ -711,6 +711,90 @@ func (g *OneBotGateway) SendLocalFile(ctx context.Context, chatID, mode, localPa
 	return fmt.Errorf("file send failed (size=%.1f MB, bridgeErr=%v)", float64(size)/(1024*1024), bridgeErr)
 }
 
+// ForwardNode 表示一条 OneBot v11 合并转发消息节点。
+type ForwardNode struct {
+	UserID   int64
+	Nickname string
+	Text     string
+}
+
+// SendForwardMsg 发送合并转发消息到群聊或私聊（均经出站防火墙校验，支持 NapCat 自定义外显标题/摘要）。
+func (g *OneBotGateway) SendForwardMsg(ctx context.Context, chatID, mode string, nodes []ForwardNode, source, summary string) error {
+	if g.AllowSend != nil && !g.AllowSend(chatID, mode) {
+		log.Printf("[OneBot][FIREWALL] 拦截未授权合并转发 chat=%s mode=%s", chatID, mode)
+		return fmt.Errorf("outbound blocked by target firewall: chat=%s mode=%s", chatID, mode)
+	}
+	id, err := strconv.ParseInt(chatID, 10, 64)
+	if err != nil {
+		return err
+	}
+	var msgNodes []map[string]any
+	for _, n := range nodes {
+		txt := strings.TrimSpace(n.Text)
+		if txt == "" {
+			continue
+		}
+		uid := strconv.FormatInt(n.UserID, 10)
+		if n.UserID <= 0 {
+			uid = "10000"
+		}
+		nick := strings.TrimSpace(n.Nickname)
+		if nick == "" {
+			nick = "幽夜"
+		}
+		msgNodes = append(msgNodes, map[string]any{
+			"type": "node",
+			"data": map[string]any{
+				"user_id":  uid,
+				"uin":      uid,
+				"nickname": nick,
+				"name":     nick,
+				"content": []map[string]any{
+					{"type": "text", "data": map[string]any{"text": txt}},
+				},
+			},
+		})
+	}
+	if len(msgNodes) == 0 {
+		return fmt.Errorf("no valid forward nodes")
+	}
+
+	isPrivate := mode == "private" || mode == "master_private"
+	action := "send_group_forward_msg"
+	params := map[string]any{
+		"group_id": id,
+		"messages": msgNodes,
+	}
+	if isPrivate {
+		action = "send_private_forward_msg"
+		delete(params, "group_id")
+		params["user_id"] = id
+	}
+	if s := strings.TrimSpace(source); s != "" {
+		params["source"] = s
+		params["prompt"] = "[" + s + "]"
+	}
+	if s := strings.TrimSpace(summary); s != "" {
+		params["summary"] = s
+	}
+
+	resp, err := g.Call(ctx, action, params, 25*time.Second)
+	if err == nil && (resp.Status == "ok" || resp.Retcode == 0) {
+		log.Printf("[OneBot] 合并转发发送成功: chat=%s mode=%s nodes=%d", chatID, mode, len(msgNodes))
+		return nil
+	}
+	// 兜底：部分 NapCat 版本支持统一 send_forward_msg
+	resp2, err2 := g.Call(ctx, "send_forward_msg", params, 25*time.Second)
+	if err2 == nil && (resp2.Status == "ok" || resp2.Retcode == 0) {
+		log.Printf("[OneBot] 合并转发发送成功(fallback): chat=%s mode=%s nodes=%d", chatID, mode, len(msgNodes))
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("onebot %s failed: status=%s retcode=%d", action, resp.Status, resp.Retcode)
+}
+
 // GetMsg 查询被引用消息的原始内容与消息段（用于解析引用图片/视频/语音/文件）。
 func (g *OneBotGateway) GetMsg(ctx context.Context, messageID int64) (map[string]any, error) {
 	resp, err := g.Call(ctx, "get_msg", map[string]any{"message_id": messageID}, 12*time.Second)

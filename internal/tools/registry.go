@@ -16,6 +16,7 @@ type ToolContext struct {
 	ChatID   string
 	Mode     string
 	IsMaster bool
+	UserID   int64
 }
 
 type ToolResult struct {
@@ -27,10 +28,11 @@ type ToolResult struct {
 type Handler func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult
 
 type Spec struct {
-	Name        string
-	Description string
-	Parameters  map[string]any
-	Handler     Handler
+	Name              string
+	Description       string
+	Parameters        map[string]any
+	Handler           Handler
+	MasterPrivateOnly bool // 仅在主人私聊（mode=="master_private" && IsMaster）下对模型可见
 }
 
 // Registry 管理所有强类型工具注册与执行，带同轮同参去重防刷屏。
@@ -56,11 +58,20 @@ func (r *Registry) Register(spec Spec) {
 }
 
 func (r *Registry) OpenAISchemas() []map[string]any {
+	return r.OpenAISchemasFor(ToolContext{Mode: "group"})
+}
+
+// OpenAISchemasFor 按当前会话权限过滤工具列表（非主人私聊时彻底隐藏 MasterPrivateOnly 工具）。
+func (r *Registry) OpenAISchemasFor(tc ToolContext) []map[string]any {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	allowMasterPrivate := tc.Mode == "master_private" && tc.IsMaster
 	out := make([]map[string]any, 0, len(r.order))
 	for _, name := range r.order {
 		sp := r.specs[name]
+		if sp.MasterPrivateOnly && !allowMasterPrivate {
+			continue
+		}
 		params := sp.Parameters
 		if params == nil {
 			params = map[string]any{"type": "object", "properties": map[string]any{}}
@@ -123,7 +134,7 @@ func RunLoop(
 	}
 	toolMsgs := make([]llm.ChatMessage, len(messages))
 	copy(toolMsgs, messages)
-	schemas := reg.OpenAISchemas()
+	schemas := reg.OpenAISchemasFor(tc)
 
 	executedSigs := map[string]bool{}
 	toolsExecuted := false

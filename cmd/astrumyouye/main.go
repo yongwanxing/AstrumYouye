@@ -251,11 +251,13 @@ func main() {
 			var combinedLines []string
 			var speakerIDs []string
 			isMaster := false
+			var primaryUserID int64
 			for _, m := range batch {
 				rawTexts = append(rawTexts, m.RawText)
 				combinedLines = append(combinedLines, m.Content)
 				if m.UserID > 0 {
 					speakerIDs = append(speakerIDs, strconv.FormatInt(m.UserID, 10))
+					primaryUserID = m.UserID
 				}
 				if m.IsMaster {
 					isMaster = true
@@ -396,7 +398,7 @@ func main() {
 
 			chatRes, _, err := tools.RunLoop(
 				runCtx, llmClient, reg,
-				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster},
+				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, UserID: primaryUserID},
 				msgs, cfg.Timing.ToolCallMaxRounds, streamer,
 				func(toolName, rawJSON string) {
 					summary := chatctx.SummarizeToolResultForHistory(rawJSON, toolName, chatctx.MaxPersistedToolChars)
@@ -812,9 +814,13 @@ func main() {
 					Dynamic:      dyn,
 				})
 
+				var sandboxUID int64
+				if req.IsMaster && req.Mode == "master_private" {
+					sandboxUID = cfg.Target.QQ
+				}
 				chatRes, _, err := tools.RunLoop(
 					sCtx, llmClient, reg,
-					tools.ToolContext{ChatID: req.ChatID, Mode: req.Mode, IsMaster: req.IsMaster},
+					tools.ToolContext{ChatID: req.ChatID, Mode: req.Mode, IsMaster: req.IsMaster, UserID: sandboxUID},
 					msgs, cfg.Timing.ToolCallMaxRounds, nil,
 					func(toolName, rawJSON string) {
 						summary := chatctx.SummarizeToolResultForHistory(rawJSON, toolName, chatctx.MaxPersistedToolChars)

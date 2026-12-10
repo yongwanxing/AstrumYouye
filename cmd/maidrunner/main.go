@@ -183,8 +183,8 @@ func resolveConfig(rootFlag string) runnerConfig {
 	}
 }
 
-// resolveNodeBin 扫描 PATH 与 nvm/fnm/volta/n 等常见目录，优先选择支持 import.meta.main 的新版 node
-// （dsh lib/bin.js 入口使用 if (import.meta.main) await runCli()，老版 Node 会静默 0 退出！）。
+// resolveNodeBin 扫描 PATH 与 nvm/fnm/volta/n/opt/home 等常见目录，
+// 实测是否满足 dsh 所需全部 Node >= 22.18 特性（globSync / createZstdCompress / Promise.withResolvers / import.meta.main）。
 func resolveNodeBin() (bin, ver string, hasMain bool) {
 	var cands []string
 	seen := map[string]bool{}
@@ -215,7 +215,15 @@ func resolveNodeBin() (bin, ver string, hasMain bool) {
 		"/root/.nvm/versions/node/*/bin/node",
 		"/root/.fnm/node-versions/*/installation/bin/node",
 		"/root/.local/share/fnm/node-versions/*/installation/bin/node",
+		"/root/.local/share/mise/installs/node/*/bin/node",
+		"/root/.asdf/installs/nodejs/*/bin/node",
 		"/usr/local/n/versions/node/*/bin/node",
+		"/opt/node*/bin/node",
+		"/usr/local/node*/bin/node",
+		"/home/*/.nvm/versions/node/*/bin/node",
+		"/home/*/.fnm/node-versions/*/installation/bin/node",
+		"/home/*/.local/share/fnm/node-versions/*/installation/bin/node",
+		"/home/*/.volta/bin/node",
 	}
 	if home != "" && home != "/root" {
 		globs = append(globs,
@@ -231,11 +239,18 @@ func resolveNodeBin() (bin, ver string, hasMain bool) {
 			}
 		}
 	}
-	for _, fixed := range []string{"/root/.volta/bin/node", "/usr/local/bin/node", "/usr/bin/node"} {
+	for _, fixed := range []string{
+		"/root/.volta/bin/node",
+		"/root/.local/bin/node",
+		"/opt/node/bin/node",
+		"/usr/local/bin/node",
+		"/usr/bin/node",
+	} {
 		add(fixed)
 	}
 
 	var fallbackBin, fallbackVer string
+	probe := `import { globSync } from "node:fs"; import { createZstdCompress } from "node:zlib"; process.exit(typeof globSync==="function" && typeof createZstdCompress==="function" && typeof Promise.withResolvers==="function" && Boolean(import.meta.main) ? 0 : 1);`
 	for _, c := range cands {
 		out, err := exec.Command(c, "-v").Output()
 		if err != nil {
@@ -245,8 +260,7 @@ func resolveNodeBin() (bin, ver string, hasMain bool) {
 		if fallbackBin == "" {
 			fallbackBin, fallbackVer = c, v
 		}
-		// 实测是否支持 import.meta.main
-		chk := exec.Command(c, "--input-type=module", "-e", "process.exit(import.meta.main ? 0 : 1)")
+		chk := exec.Command(c, "--input-type=module", "-e", probe)
 		if chk.Run() == nil {
 			return c, v, true
 		}
@@ -490,22 +504,13 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutS)*time.Second)
 	defer cancel()
 
+	if !cfg.NodeHasMain {
+		finish("failed", fmt.Sprintf("当前检测到的 Node 版本过旧(%s @ %s)，@deepseek-ai/dsh 需要 Node.js >= 22.18（推荐 Node 22/24）。请在服务器安装新版 Node 或在 astrum-maid-runner.service 设置 YUKI_NODE_BIN 后重启小女仆服务。", cfg.NodeVer, cfg.NodeBin))
+		return
+	}
 	var cmd *exec.Cmd
 	if cfg.NodeBin != "" && cfg.NodeBin != "node" {
-		if cfg.NodeHasMain {
-			// 显式用支持 import.meta.main 的新版 node 执行 dsh
-			cmd = exec.Command(cfg.NodeBin, append([]string{cfg.DSHBin}, args...)...)
-		} else {
-			// 老版 Node 终极兜底：通过 ESM loader 直接调用 export 的 runCli()，避免 if (import.meta.main) 静默 0 退出！
-			// 注意：node -e 的 "--" 后参数会从 process.argv[2] 开始，与 dsh 直接运行 100% 等价
-			resolvedDSH := cfg.DSHBin
-			if realPath, rerr := filepath.EvalSymlinks(cfg.DSHBin); rerr == nil && realPath != "" {
-				resolvedDSH = realPath
-			}
-			loader := fmt.Sprintf("import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(%q).href); await m.runCli();", resolvedDSH)
-			nodeArgs := append([]string{"--input-type=module", "-e", loader, "--"}, args...)
-			cmd = exec.Command(cfg.NodeBin, nodeArgs...)
-		}
+		cmd = exec.Command(cfg.NodeBin, append([]string{cfg.DSHBin}, args...)...)
 	} else {
 		cmd = exec.Command(cfg.DSHBin, args...)
 	}
