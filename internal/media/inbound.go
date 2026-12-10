@@ -30,6 +30,11 @@ type OneBotFetcher interface {
 	GetGroupFileURL(ctx context.Context, groupID int64, fileID string, busid int64) (string, error)
 }
 
+// ForwardFetcher 可选扩展接口：支持自动展开合并转发消息（OneBotGateway 已实现）。
+type ForwardFetcher interface {
+	GetForwardMsg(ctx context.Context, forwardID string) ([]map[string]any, error)
+}
+
 // InboundBundle 是一条或多条入站消息经引用展开、媒体拉取与文本文件提取后的完整产物。
 type InboundBundle struct {
 	Images    []ImageItem
@@ -42,7 +47,10 @@ type rawSegment struct {
 	Data map[string]any `json:"data"`
 }
 
-var replyCQRe = regexp.MustCompile(`\[CQ:reply,id=(-?\d+)\]`)
+var (
+	replyCQRe   = regexp.MustCompile(`\[CQ:reply,id=(-?\d+)\]`)
+	forwardCQRe = regexp.MustCompile(`\[CQ:forward,id=([^,\]]+)`)
+)
 
 // ExtractInboundBundle 解析 OneBot v11 消息段（支持 reply 引用展开 + image + video + record 语音 + file 文件）。
 func ExtractInboundBundle(
@@ -107,6 +115,77 @@ func ExtractInboundBundle(
 			// 把被引用消息的媒体段并入当前提取列表（图片/视频/语音/文件全都能看到！）
 			segs = append(segs, qSegs...)
 			log.Printf("[Media] 已展开引用消息 id=%d sender=%s segs=%d", rid, qSender, len(qSegs))
+		}
+
+		// 1b. 自动展开合并转发消息（forward）：1:1 对齐 Python _auto_expand_forward，不再让模型说“看不见里面”
+		if ff, ok := fetcher.(ForwardFetcher); ok {
+			seenFwd := map[string]bool{}
+			var fwdIDs []string
+			for _, s := range segs {
+				if s.Type == "forward" {
+					if fid := strField(s.Data, "id", "res_id"); fid != "" && !seenFwd[fid] {
+						seenFwd[fid] = true
+						fwdIDs = append(fwdIDs, fid)
+					}
+				}
+			}
+			for _, m := range forwardCQRe.FindAllStringSubmatch(rawText, -1) {
+				if len(m) >= 2 {
+					fid := strings.TrimSpace(m[1])
+					if fid != "" && !seenFwd[fid] {
+						seenFwd[fid] = true
+						fwdIDs = append(fwdIDs, fid)
+					}
+				}
+			}
+			if len(fwdIDs) > 2 {
+				fwdIDs = fwdIDs[:2]
+			}
+			for _, fid := range fwdIDs {
+				nodes, err := ff.GetForwardMsg(ctx, fid)
+				if err != nil || len(nodes) == 0 {
+					log.Printf("[Media] 自动展开合并转发 id=%s 失败: %v", fid, err)
+					continue
+				}
+				var lines []string
+				fwdImgs := 0
+				for idx, node := range nodes {
+					if idx >= 20 {
+						lines = append(lines, fmt.Sprintf("…（其余 %d 条节点已省略）", len(nodes)-20))
+						break
+					}
+					nodeData := node
+					if d, ok := node["data"].(map[string]any); ok && d != nil {
+						nodeData = d
+					}
+					senderName := extractForwardNodeSender(nodeData)
+					nSegs := extractForwardNodeSegments(nodeData)
+					nText := summarizeQuotedText(nSegs, fmt.Sprint(nodeData["raw_message"]))
+					if nText == "" {
+						if cs, ok := nodeData["content"].(string); ok {
+							nText = strings.TrimSpace(cs)
+						}
+					}
+					if nText != "" {
+						lines = append(lines, fmt.Sprintf("- %s：%s", senderName, nText))
+					}
+					// 顺带把转发里的前 2 张图也带进视觉
+					for _, ns := range nSegs {
+						if ns.Type == "image" && fwdImgs < 2 {
+							segs = append(segs, ns)
+							fwdImgs++
+						}
+					}
+				}
+				if len(lines) > 0 {
+					joined := strings.Join(lines, "\n")
+					if r := []rune(joined); len(r) > 2500 {
+						joined = string(r[:2500]) + "\n…（合并转发过长已截断）"
+					}
+					notes = append(notes, fmt.Sprintf("【自动展开的合并转发(%d条)】\n%s", len(nodes), joined))
+					log.Printf("[Media] 已自动展开合并转发 id=%s nodes=%d chars=%d", fid, len(nodes), len([]rune(joined)))
+				}
+			}
 		}
 	}
 
@@ -242,6 +321,42 @@ func extractQuotedSegments(msgData map[string]any) []rawSegment {
 	var segs []rawSegment
 	_ = json.Unmarshal(b, &segs)
 	return segs
+}
+
+func extractForwardNodeSender(node map[string]any) string {
+	if s := strField(node, "nickname", "name"); s != "" {
+		return s
+	}
+	if sm, ok := node["sender"].(map[string]any); ok {
+		if card := strField(sm, "card"); card != "" {
+			return card
+		}
+		if nick := strField(sm, "nickname"); nick != "" {
+			return nick
+		}
+	}
+	return "群友"
+}
+
+func extractForwardNodeSegments(node map[string]any) []rawSegment {
+	for _, key := range []string{"message", "content"} {
+		raw, ok := node[key]
+		if !ok || raw == nil {
+			continue
+		}
+		if _, isStr := raw.(string); isStr {
+			continue
+		}
+		b, err := json.Marshal(raw)
+		if err != nil {
+			continue
+		}
+		var segs []rawSegment
+		if json.Unmarshal(b, &segs) == nil && len(segs) > 0 {
+			return segs
+		}
+	}
+	return nil
 }
 
 func summarizeQuotedText(segs []rawSegment, fallbackRaw string) string {

@@ -77,10 +77,11 @@ type StickerRecord struct {
 
 // Store 是单文件 SQLite（WAL + FTS5 + 向量混合检索）统一存储引擎。
 type Store struct {
-	db       *sql.DB
-	embedder embed.Embedder
-	mu       sync.RWMutex
-	stopwords map[string]bool
+	db           *sql.DB
+	embedder     embed.Embedder
+	mu           sync.RWMutex
+	stopwords    map[string]bool
+	recentRecall map[string][]DiaryRecord
 }
 
 var defaultStopwords = []string{
@@ -103,9 +104,10 @@ func Open(dbPath string, emb embed.Embedder, extraStopwords ...string) (*Store, 
 	}
 	db.SetMaxOpenConns(1) // SQLite 单连接最稳，杜绝 SQLITE_BUSY 写竞争
 	s := &Store{
-		db:        db,
-		embedder:  emb,
-		stopwords: map[string]bool{},
+		db:           db,
+		embedder:     emb,
+		stopwords:    map[string]bool{},
+		recentRecall: map[string][]DiaryRecord{},
 	}
 	for _, w := range defaultStopwords {
 		s.stopwords[strings.ToLower(w)] = true
@@ -220,8 +222,14 @@ CREATE TABLE IF NOT EXISTS group_state (
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err
 	}
-	// 幂等兼容老库：自动补齐 jargon.evidence_json 列，绝不丢失已有数据
+	// 幂等兼容老库：自动补齐 jargon.evidence_json 与 chat_history.attachments_json / archived 列，绝不丢失已有数据
 	_, _ = s.db.Exec(`ALTER TABLE jargon ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE chat_history ADD COLUMN attachments_json TEXT NOT NULL DEFAULT ''`)
+	if _, aerr := s.db.Exec(`ALTER TABLE chat_history ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`); aerr == nil {
+		// 首次迁移老库时把 1 小时前的陈旧历史标记为已归档，避免把几周前写过日记的记录重复总结一遍
+		cutoff := time.Now().Add(-1 * time.Hour).Unix()
+		_, _ = s.db.Exec(`UPDATE chat_history SET archived = 1 WHERE created_at > 0 AND created_at < ?`, cutoff)
+	}
 	return nil
 }
 
@@ -256,7 +264,7 @@ func (s *Store) AppendHistory(chatID string, entries ...chatctx.HistoryEntry) er
 	if err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`INSERT INTO chat_history(chat_id, role, content, msg_time, created_at) VALUES(?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT INTO chat_history(chat_id, role, content, msg_time, created_at, attachments_json, archived) VALUES(?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -264,7 +272,17 @@ func (s *Store) AppendHistory(chatID string, entries ...chatctx.HistoryEntry) er
 	defer stmt.Close()
 	now := time.Now().Unix()
 	for _, e := range entries {
-		if _, err := stmt.Exec(chatID, e.Role, e.Content, e.Time, now); err != nil {
+		attJSON := ""
+		if len(e.ImageAttachments) > 0 {
+			if b, merr := json.Marshal(e.ImageAttachments); merr == nil {
+				attJSON = string(b)
+			}
+		}
+		arch := 0
+		if e.DiaryArchived {
+			arch = 1
+		}
+		if _, err := stmt.Exec(chatID, e.Role, e.Content, e.Time, now, attJSON, arch); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -277,8 +295,8 @@ func (s *Store) GetHistory(chatID string, limit int) ([]chatctx.HistoryEntry, er
 		limit = 60
 	}
 	rows, err := s.db.Query(`
-		SELECT role, content, msg_time FROM (
-			SELECT id, role, content, msg_time FROM chat_history
+		SELECT role, content, msg_time, attachments_json, archived FROM (
+			SELECT id, role, content, msg_time, attachments_json, archived FROM chat_history
 			WHERE chat_id = ?
 			ORDER BY id DESC LIMIT ?
 		) ORDER BY id ASC
@@ -290,11 +308,119 @@ func (s *Store) GetHistory(chatID string, limit int) ([]chatctx.HistoryEntry, er
 	var out []chatctx.HistoryEntry
 	for rows.Next() {
 		var e chatctx.HistoryEntry
-		if err := rows.Scan(&e.Role, &e.Content, &e.Time); err == nil {
+		var attJSON string
+		var arch int
+		if err := rows.Scan(&e.Role, &e.Content, &e.Time, &attJSON, &arch); err == nil {
+			if attJSON != "" && attJSON != "[]" {
+				_ = json.Unmarshal([]byte(attJSON), &e.ImageAttachments)
+			}
+			e.DiaryArchived = arch != 0
 			out = append(out, e)
 		}
 	}
 	return out, nil
+}
+
+// UnarchivedDialogueCount 统计某会话尚未写进日记的真实 user/assistant 对话条数（重启不丢）。
+func (s *Store) UnarchivedDialogueCount(chatID string) int {
+	var n int
+	_ = s.db.QueryRow(`
+		SELECT COUNT(*) FROM chat_history
+		WHERE chat_id = ? AND archived = 0 AND role IN ('user', 'assistant')
+	`, chatID).Scan(&n)
+	return n
+}
+
+// GetUnarchivedDialogue 读取某会话待归档的真实对话消息及最大行 ID，供自动写日记使用。
+func (s *Store) GetUnarchivedDialogue(chatID string, limit int) ([]chatctx.HistoryEntry, int64, error) {
+	if limit <= 0 {
+		limit = 60
+	}
+	rows, err := s.db.Query(`
+		SELECT id, role, content, msg_time FROM (
+			SELECT id, role, content, msg_time FROM chat_history
+			WHERE chat_id = ? AND archived = 0 AND role IN ('user', 'assistant')
+			ORDER BY id DESC LIMIT ?
+		) ORDER BY id ASC
+	`, chatID, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []chatctx.HistoryEntry
+	var maxID int64
+	for rows.Next() {
+		var id int64
+		var e chatctx.HistoryEntry
+		if rows.Scan(&id, &e.Role, &e.Content, &e.Time) == nil {
+			out = append(out, e)
+			if id > maxID {
+				maxID = id
+			}
+		}
+	}
+	return out, maxID, nil
+}
+
+// MarkHistoryArchived 将指定会话 upToID（含）之前的消息标记为已归档，杜绝重复写日记。
+func (s *Store) MarkHistoryArchived(chatID string, upToID int64) error {
+	if chatID == "" || upToID <= 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE chat_history SET archived = 1 WHERE chat_id = ? AND id <= ?`, chatID, upToID)
+	return err
+}
+
+// MergeRecentRecall 1:1 复刻 Python session_pipeline._merge_recent_recall：
+// 把本会话最近两轮的 top-1 召回日记去重回带，防止群友下句换代词（「那后来呢」「刚才那个」）时丢失记忆。
+func (s *Store) MergeRecentRecall(chatID string, fresh []DiaryRecord, capN int) []DiaryRecord {
+	if chatID == "" {
+		return fresh
+	}
+	if capN <= 0 {
+		capN = 5
+	}
+	recKey := func(d DiaryRecord) string {
+		if d.ID != "" {
+			return d.ID
+		}
+		return d.SummaryTime + "::" + d.Content
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hist := append([]DiaryRecord(nil), s.recentRecall[chatID]...)
+
+	seen := map[string]bool{}
+	var carried []DiaryRecord
+	for i := len(hist) - 1; i >= 0; i-- {
+		k := recKey(hist[i])
+		if !seen[k] {
+			seen[k] = true
+			carried = append(carried, hist[i])
+		}
+	}
+
+	var picked []DiaryRecord
+	for _, d := range fresh {
+		if len(picked)+len(carried) >= capN {
+			break
+		}
+		k := recKey(d)
+		if !seen[k] {
+			seen[k] = true
+			picked = append(picked, d)
+		}
+	}
+
+	if len(fresh) > 0 {
+		hist = append(hist, fresh[0])
+		if len(hist) > 2 {
+			hist = hist[len(hist)-2:]
+		}
+		s.recentRecall[chatID] = hist
+	}
+	return append(picked, carried...)
 }
 
 func (s *Store) ListAllChats(perChatLimit int) map[string][]chatctx.HistoryEntry {
@@ -706,6 +832,64 @@ func (s *Store) FormatProfilesForSpeakers(chatID string, userIDs []string, maxPr
 		return ""
 	}
 	return "【群友档案·长期记忆参考】\n" + strings.Join(lines, "\n")
+}
+
+// TouchSpeaker 被动登记发言人的当前昵称与历史别名（0 LLM Token，即使潜水也沉淀），
+// 对齐原版 user_profile_store.touch_speakers，方便后续艾特找人与群黑话推断。
+func (s *Store) TouchSpeaker(chatID, mode, userID, displayName string) {
+	userID = strings.TrimSpace(userID)
+	displayName = strings.TrimSpace(displayName)
+	if chatID == "" || userID == "" || displayName == "" || displayName == "路人" || displayName == "某人" {
+		return
+	}
+	scope := "group:" + chatID
+	if mode != "group" {
+		scope = "private:" + chatID
+	}
+	key := scope + ":" + userID
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+
+	var oldName, aliasesJSON string
+	var count int
+	err := s.db.QueryRow(
+		`SELECT primary_name, aliases_json, interaction_count FROM user_profiles WHERE profile_key = ?`,
+		key,
+	).Scan(&oldName, &aliasesJSON, &count)
+	if err != nil {
+		// 首次出现，插入轻量档案行
+		_, _ = s.db.Exec(`
+			INSERT OR IGNORE INTO user_profiles(
+				profile_key, user_id, scope, primary_name, aliases_json, interaction_count, last_seen, updated_at
+			) VALUES(?, ?, ?, ?, '[]', 1, ?, ?)
+		`, key, userID, scope, displayName, nowStr, nowStr)
+		return
+	}
+	var aliases []string
+	_ = json.Unmarshal([]byte(aliasesJSON), &aliases)
+	if oldName != "" && oldName != displayName {
+		found := false
+		for _, a := range aliases {
+			if a == oldName {
+				found = true
+				break
+			}
+		}
+		if !found {
+			aliases = append(aliases, oldName)
+			if len(aliases) > 8 {
+				aliases = aliases[len(aliases)-8:]
+			}
+		}
+	}
+	alBytes, _ := json.Marshal(aliases)
+	if aliases == nil {
+		alBytes = []byte("[]")
+	}
+	_, _ = s.db.Exec(`
+		UPDATE user_profiles
+		SET primary_name = ?, aliases_json = ?, interaction_count = ?, last_seen = ?, updated_at = ?
+		WHERE profile_key = ?
+	`, displayName, string(alBytes), count+1, nowStr, nowStr, key)
 }
 
 // --- 群黑话（严格按 chat_id 隔离） ---

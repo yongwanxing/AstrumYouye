@@ -165,6 +165,59 @@ func (d *DecisionEngine) IncIceBreakFail(chatID string) int {
 	return st.IceBreakFailCount
 }
 
+func (d *DecisionEngine) IceBreakFailCount(chatID string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st, ok := d.groups[chatID]; ok {
+		return st.IceBreakFailCount
+	}
+	return 0
+}
+
+func speakerKey(m IncomingMessage, idx int) string {
+	if m.UserID > 0 {
+		return fmt.Sprintf("uid:%d", m.UserID)
+	}
+	if n := strings.TrimSpace(m.Name); n != "" {
+		return "name:" + n
+	}
+	return fmt.Sprintf("idx:%d", idx)
+}
+
+// OtherBotSpeakerKeys 1:1 复刻 Python engine_decision._other_bot_speaker_keys：按发言人归组统计在叫其他 bot 的发言人。
+func OtherBotSpeakerKeys(cfg *config.Config, chatID string, batch []IncomingMessage) (allSpeakers, otherBotSpeakers map[string]bool) {
+	allSpeakers = map[string]bool{}
+	otherBotSpeakers = map[string]bool{}
+	if cfg == nil {
+		return allSpeakers, otherBotSpeakers
+	}
+	for i, m := range batch {
+		spk := speakerKey(m, i)
+		allSpeakers[spk] = true
+		isWLBot := m.IsBot && cfg.IsWhitelistedBot(m.UserID)
+		if cfg.MessageTargetsOtherBot(chatID, m.RawText, m.RawSegments, isWLBot) {
+			otherBotSpeakers[spk] = true
+		}
+	}
+	return allSpeakers, otherBotSpeakers
+}
+
+// IsBatchOnlyOtherBot 1:1 复刻 Python engine_decision.is_batch_only_other_bot：
+// 只有当本批「所有发言人」都在叫/提到其他 bot 时才整批静默；
+// 同窗口内若主人或其他群友也在正常说话，绝不连坐静默！
+func IsBatchOnlyOtherBot(cfg *config.Config, chatID string, batch []IncomingMessage) bool {
+	allSpeakers, otherBotSpeakers := OtherBotSpeakerKeys(cfg, chatID, batch)
+	if len(otherBotSpeakers) == 0 {
+		return false
+	}
+	for spk := range allSpeakers {
+		if !otherBotSpeakers[spk] {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *DecisionEngine) updateDesireLocked(st *GroupMoodState, now time.Time) (desire float64, bioWeight float64) {
 	recentLevel := math.Min(st.Activity/5.0, 1.0)
 	followDesire := recentLevel * 80.0 * (st.Energy / 100.0)
@@ -286,28 +339,43 @@ func (d *DecisionEngine) Decide(
 	hasNonWhitelistedBot := false
 	hasQuestion := false
 
-	for _, m := range batch {
-		if m.IsMaster {
-			hasMaster = true
+	_, otherBotSpeakers := OtherBotSpeakerKeys(d.cfg, chatID, batch)
+	var normalBatch []IncomingMessage
+	for i, m := range batch {
+		if !otherBotSpeakers[speakerKey(m, i)] {
+			normalBatch = append(normalBatch, m)
 		}
+	}
+	evalBatch := normalBatch
+	if len(evalBatch) == 0 {
+		evalBatch = batch
+	}
+
+	for _, m := range batch {
 		if !m.IsBot {
 			hasHuman = true
 		} else if !d.cfg.IsWhitelistedBot(m.UserID) {
 			hasNonWhitelistedBot = true
+		}
+		if !m.IsBot {
+			low := strings.ToLower(m.RawText)
+			for _, kw := range d.cfg.Attention.Keywords {
+				if kw != "" && strings.Contains(low, strings.ToLower(kw)) {
+					humanCalling = true
+					break
+				}
+			}
+		}
+	}
+	for _, m := range evalBatch {
+		if m.IsMaster {
+			hasMaster = true
 		}
 		low := strings.ToLower(m.RawText)
 		for _, qk := range questionKeywords {
 			if strings.Contains(low, qk) {
 				hasQuestion = true
 				break
-			}
-		}
-		if !m.IsBot {
-			for _, kw := range d.cfg.Attention.Keywords {
-				if kw != "" && strings.Contains(low, strings.ToLower(kw)) {
-					humanCalling = true
-					break
-				}
 			}
 		}
 	}

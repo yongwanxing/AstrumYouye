@@ -27,15 +27,17 @@ type ChatMessage struct {
 }
 
 type ChatOptions struct {
-	Temperature   *float64
-	TopP          *float64
-	MaxTokens     int
-	Tools         []map[string]any
-	ToolChoice    any
-	Stream        bool
-	OnTextDelta   func(string)
-	HasCommitted  func() bool
-	OnStreamReset func()
+	Temperature      *float64
+	TopP             *float64
+	FrequencyPenalty *float64
+	PresencePenalty  *float64
+	MaxTokens        int
+	Tools            []map[string]any
+	ToolChoice       any
+	Stream           bool
+	OnTextDelta      func(string)
+	HasCommitted     func() bool
+	OnStreamReset    func()
 }
 
 // Client 负责长连接池、块间静默超时看门狗、主备自动熔断与全模型方言适配。
@@ -160,6 +162,12 @@ func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, message
 	}
 	if opts.TopP != nil {
 		payload["top_p"] = *opts.TopP
+	}
+	if opts.FrequencyPenalty != nil {
+		payload["frequency_penalty"] = *opts.FrequencyPenalty
+	}
+	if opts.PresencePenalty != nil {
+		payload["presence_penalty"] = *opts.PresencePenalty
 	}
 	if opts.MaxTokens > 0 {
 		payload["max_tokens"] = opts.MaxTokens

@@ -83,3 +83,63 @@ func TestSQLiteMemoryDiariesProfilesJargonAndHistory(t *testing.T) {
 		t.Fatalf("expected cooldown block, got %q", jh2)
 	}
 }
+
+func TestHistoryAttachmentsUnarchivedDiaryTouchSpeakerAndRecallCache(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "youye_ext.db")
+	st, err := Open(dbPath, embed.NewHashedNgramEmbedder(256), "幽夜")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// 1. 历史图片附件往返 + 未归档对话计数与标记
+	err = st.AppendHistory("G_IMG",
+		chatctx.HistoryEntry{
+			Role:    "user",
+			Content: "看这张图 [img:001]",
+			Time:    "2026年12月10日19:00",
+			ImageAttachments: []chatctx.ImageAttachment{
+				{Index: "001", Path: "/tmp/a.jpg", Hash: "abc123", IsMeme: false},
+			},
+		},
+		chatctx.HistoryEntry{Role: "assistant", Content: "好好看呀", Time: "2026年12月10日19:00"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist, err := st.GetHistory("G_IMG", 10)
+	if err != nil || len(hist) != 2 || len(hist[0].ImageAttachments) != 1 || hist[0].ImageAttachments[0].Path != "/tmp/a.jpg" {
+		t.Fatalf("expected persisted ImageAttachments round-trip, got %+v err=%v", hist, err)
+	}
+	if n := st.UnarchivedDialogueCount("G_IMG"); n != 2 {
+		t.Fatalf("expected 2 unarchived dialogue entries, got %d", n)
+	}
+	unarch, maxID, err := st.GetUnarchivedDialogue("G_IMG", 20)
+	if err != nil || len(unarch) != 2 || maxID <= 0 {
+		t.Fatalf("unexpected GetUnarchivedDialogue: len=%d maxID=%d err=%v", len(unarch), maxID, err)
+	}
+	if err := st.MarkHistoryArchived("G_IMG", maxID); err != nil {
+		t.Fatal(err)
+	}
+	if n := st.UnarchivedDialogueCount("G_IMG"); n != 0 {
+		t.Fatalf("expected 0 unarchived after MarkHistoryArchived, got %d", n)
+	}
+
+	// 2. TouchSpeaker 被动登记昵称与改名别名留痕
+	st.TouchSpeaker("G_IMG", "group", "50001", "小花")
+	st.TouchSpeaker("G_IMG", "group", "50001", "大花")
+	profs, err := st.ListProfiles("group:G_IMG", 10)
+	if err != nil || len(profs) != 1 || profs[0].PrimaryName != "大花" || profs[0].InteractionCount != 2 || len(profs[0].Aliases) != 1 || profs[0].Aliases[0] != "小花" {
+		t.Fatalf("unexpected TouchSpeaker profile: %+v err=%v", profs, err)
+	}
+
+	// 3. 跨轮回忆缓存：第 2 轮搜不到关键词时仍回带第 1 轮 top-1 日记
+	r1 := st.MergeRecentRecall("G_IMG", []DiaryRecord{{ID: "d_top1", Content: "刚才聊到滑雪摔跤"}}, 5)
+	if len(r1) != 1 || r1[0].ID != "d_top1" {
+		t.Fatalf("unexpected first recall: %+v", r1)
+	}
+	r2 := st.MergeRecentRecall("G_IMG", nil, 5)
+	if len(r2) != 1 || r2[0].ID != "d_top1" {
+		t.Fatalf("expected top-1 diary carried over when next turn has pronoun query, got %+v", r2)
+	}
+}

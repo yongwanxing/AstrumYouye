@@ -313,3 +313,100 @@ func TestFollowUpWindowPureCallAndMultiBotGroup(t *testing.T) {
 		t.Fatalf("expected 五小只 NOT to trigger in single-bot group")
 	}
 }
+
+func TestDebounceIceBreakDoesNotSwallowBufferAndMaxWait(t *testing.T) {
+	var mu sync.Mutex
+	var gotBatches [][]IncomingMessage
+	var gotIce []bool
+
+	q := NewDebounceQueue(180*time.Millisecond, 70*time.Millisecond, func(_ context.Context, _, _ string, batch []IncomingMessage, _, iceBreak bool) {
+		mu.Lock()
+		gotBatches = append(gotBatches, batch)
+		gotIce = append(gotIce, iceBreak)
+		mu.Unlock()
+	})
+	ctx := context.Background()
+
+	// 1. 缓冲里已有真人消息时触发破冰：破冰必须放弃，绝不吞掉或取消真人消息定时器
+	q.Enqueue(ctx, &IncomingMessage{UserID: 1001, RawText: "还没发出去的真人话"}, "G_ICE", "group", true, false, false)
+	q.Enqueue(ctx, nil, "G_ICE", "group", false, false, true)
+	time.Sleep(260 * time.Millisecond)
+
+	mu.Lock()
+	if len(gotBatches) != 1 || gotIce[0] || len(gotBatches[0]) != 1 || gotBatches[0][0].RawText != "还没发出去的真人话" {
+		t.Fatalf("ice-break must not swallow pending user message: batches=%+v ice=%+v", gotBatches, gotIce)
+	}
+	mu.Unlock()
+
+	// 2. 防无限延期：持续每 45ms 发消息，强呼窗口 maxForceWait = 70*3 = 210ms 必须强制放行而不是永远饥饿
+	fired := make(chan int, 4)
+	q2 := NewDebounceQueue(400*time.Millisecond, 70*time.Millisecond, func(_ context.Context, _, _ string, batch []IncomingMessage, _, _ bool) {
+		fired <- len(batch)
+	})
+	for i := 0; i < 6; i++ {
+		q2.Enqueue(ctx, &IncomingMessage{UserID: int64(2000 + i), RawText: "连续刷屏", Called: i == 0}, "G_CAP", "group", true, i == 0, false)
+		time.Sleep(45 * time.Millisecond)
+	}
+	select {
+	case n := <-fired:
+		if n < 2 {
+			t.Fatalf("expected merged batch >=2 before max wait cap, got %d", n)
+		}
+	case <-time.After(400 * time.Millisecond):
+		t.Fatalf("debounce starved indefinitely instead of hitting maxForceWait cap")
+	}
+}
+
+func TestOtherBotNoCollateralAndBotSenderAndAtResolver(t *testing.T) {
+	cfg := config.Default()
+	cfg.Connection.QQ = 900001
+	cfg.Target.Whitelist = []int64{900002}
+	cfg.Target.GroupMembers = map[string]config.GroupMembers{
+		"G_MIX": {Bots: []string{"Yuki", "yuzi（柚子）", "月白"}},
+	}
+
+	// 1. IsBotSender 识别昵称中的 BOT / 机器人（即使未填进 bot_qqs）
+	if !cfg.IsBotSender(777777, "BOT 柚子") || !cfg.IsBotSender(777778, "小助手机器人") {
+		t.Fatalf("expected IsBotSender to recognize BOT / 机器人 display names")
+	}
+	if cfg.IsBotSender(777779, "普通群友") {
+		t.Fatalf("normal user should not be recognized as bot")
+	}
+
+	// 2. 括号拆词别名：yuzi（柚子）应命中 "柚子" 与 "yuzi"
+	if !cfg.MentionsOtherBot("G_MIX", "柚子在吗") || !cfg.MentionsOtherBot("G_MIX", "yuzi 画个图") {
+		t.Fatalf("expected bracket alias split to match both yuzi and 柚子")
+	}
+
+	// 3. 防连坐：同批里群友 A 叫了月白、主人 B 正常发言 -> IsBatchOnlyOtherBot 必须为 false！
+	mixedBatch := []IncomingMessage{
+		{UserID: 30001, Name: "群友A", RawText: "月白帮我画个图"},
+		{UserID: 30002, Name: "主人", IsMaster: true, RawText: "今天冷死了"},
+	}
+	if IsBatchOnlyOtherBot(cfg, "G_MIX", mixedBatch) {
+		t.Fatalf("should NOT silence whole batch when another speaker (Master) spoke normally")
+	}
+	// 全员都在叫别的 bot -> 必须返回 true
+	onlyOther := []IncomingMessage{
+		{UserID: 30001, Name: "群友A", RawText: "月白帮我画个图"},
+		{UserID: 30003, Name: "群友C", RawText: "[CQ:at,qq=900002] 你好呀"},
+	}
+	if !IsBatchOnlyOtherBot(cfg, "G_MIX", onlyOther) {
+		t.Fatalf("expected true when all speakers target other bots")
+	}
+
+	// 4. @真实昵称翻译 + XML 拆壳合并
+	san := SanitizeUserTextWithResolver("[CQ:at,qq=900002] 你好呀 [CQ:forward,id=abc]", func(qq int64) string {
+		if qq == 900002 {
+			return "Yuki"
+		}
+		return ""
+	})
+	if !strings.Contains(san, "@Yuki ") || strings.Contains(san, "@QQ:900002") || !strings.Contains(san, "[合并转发]") {
+		t.Fatalf("unexpected resolved sanitize text: %q", san)
+	}
+	xml := BuildSafeMessageXML("主人", 10001, 55, true, "第二句话")
+	if body, ok := ExtractSafeMessageBody(xml); !ok || body != "第二句话" {
+		t.Fatalf("unexpected ExtractSafeMessageBody: ok=%v body=%q", ok, body)
+	}
+}

@@ -59,8 +59,15 @@ type AssembleInput struct {
 	CurrentText  string
 	CurrentTime  string
 	IceBreak     bool
+	ForceReply   bool
 	Dynamic      DynamicContext
 	BlockedWords []string
+}
+
+// TurnImageRefs 标明组装后 messages 中某条历史 user 消息携带的图片附件，供多模态路由器加载历史 4 轮原生视觉。
+type TurnImageRefs struct {
+	MessageIndex int
+	Attachments  []ImageAttachment
 }
 
 // Assembler 统一按全模型 KV-Cache 最优结构组装消息：
@@ -177,9 +184,9 @@ func entrySig(m llm.ChatMessage) string {
 	return m.Role + "|" + txt
 }
 
-func (a *Assembler) anchoredWindow(chatID string, msgs []llm.ChatMessage) []llm.ChatMessage {
+func (a *Assembler) anchoredWindowStart(chatID string, msgs []llm.ChatMessage) int {
 	if a.Budget <= 0 || len(msgs) == 0 {
-		return msgs
+		return 0
 	}
 	costs := make([]int, len(msgs))
 	total := 0
@@ -194,7 +201,7 @@ func (a *Assembler) anchoredWindow(chatID string, msgs []llm.ChatMessage) []llm.
 
 	if total <= a.Budget {
 		delete(a.anchors, chatID)
-		return msgs
+		return 0
 	}
 
 	if anchor, ok := a.anchors[chatID]; ok {
@@ -205,7 +212,7 @@ func (a *Assembler) anchoredWindow(chatID string, msgs []llm.ChatMessage) []llm.
 					sub += c
 				}
 				if sub <= a.Budget {
-					return msgs[i:]
+					return i
 				}
 				break
 			}
@@ -225,11 +232,18 @@ func (a *Assembler) anchoredWindow(chatID string, msgs []llm.ChatMessage) []llm.
 		used += costs[i]
 		startIdx = i
 	}
-	window := msgs[startIdx:]
-	if len(window) > 0 {
-		a.anchors[chatID] = entrySig(window[0])
+	if startIdx < len(msgs) {
+		a.anchors[chatID] = entrySig(msgs[startIdx])
 	}
-	return window
+	return startIdx
+}
+
+func (a *Assembler) anchoredWindow(chatID string, msgs []llm.ChatMessage) []llm.ChatMessage {
+	startIdx := a.anchoredWindowStart(chatID, msgs)
+	if startIdx <= 0 || startIdx >= len(msgs) {
+		return msgs
+	}
+	return msgs[startIdx:]
 }
 
 var kaomojiRe = regexp.MustCompile(`[（(][^（）()\n]{1,18}[）)][✧✦♡♥~～*]*`)
@@ -305,8 +319,15 @@ func buildKaomojiAntiRepeatHint(hist []llm.ChatMessage) string {
 
 const bgRefHeader = `<background_reference note="以下仅为系统附加的背景参考，并非对方当前发言，与当前话题无关请直接忽略">`
 
-// BuildMessages 生成可直接发送给任意主流 LLM 的 messages（且返回对应历史项供多模态路由器按需附带图片）。
+// BuildMessages 生成可直接发送给任意主流 LLM 的 messages。
 func (a *Assembler) BuildMessages(in AssembleInput) []llm.ChatMessage {
+	msgs, _ := a.BuildMessagesWithAttachments(in)
+	return msgs
+}
+
+// BuildMessagesWithAttachments 生成 messages 并同时返回锚定窗口内各历史 user 消息的图片附件索引，
+// 供多模态路由器按 native_vision_history_turns（默认最近 4 轮）还原历史原生识图能力。
+func (a *Assembler) BuildMessagesWithAttachments(in AssembleInput) ([]llm.ChatMessage, []TurnImageRefs) {
 	out := make([]llm.ChatMessage, 0, len(in.History)+2)
 	if strings.TrimSpace(in.StaticSystem) != "" {
 		out = append(out, llm.ChatMessage{
@@ -315,8 +336,9 @@ func (a *Assembler) BuildMessages(in AssembleInput) []llm.ChatMessage {
 		})
 	}
 
-	// 1. 过滤黑名单并整理历史（不包含 system；工具结果兜底截断）
+	// 1. 过滤黑名单并整理历史（不包含 system；工具结果兜底截断；同步保留历史图片附件映射）
 	var histMsgs []llm.ChatMessage
+	var histAtts [][]ImageAttachment
 	skipReply := false
 	for _, h := range in.History {
 		if h.Role == "system" {
@@ -341,8 +363,10 @@ func (a *Assembler) BuildMessages(in AssembleInput) []llm.ChatMessage {
 				c = fmt.Sprintf("【时间：%s】%s", h.Time, c)
 			}
 			histMsgs = append(histMsgs, llm.ChatMessage{Role: "user", Content: c})
+			histAtts = append(histAtts, h.ImageAttachments)
 		case "assistant":
 			histMsgs = append(histMsgs, llm.ChatMessage{Role: "assistant", Content: h.Content})
+			histAtts = append(histAtts, nil)
 		default:
 			c := SummarizeToolResultForHistory(h.Content, "", MaxPersistedToolChars)
 			if h.Time != "" {
@@ -351,11 +375,27 @@ func (a *Assembler) BuildMessages(in AssembleInput) []llm.ChatMessage {
 				c = "【工具链上下文】" + c
 			}
 			histMsgs = append(histMsgs, llm.ChatMessage{Role: "user", Content: c})
+			histAtts = append(histAtts, nil)
 		}
 	}
 
-	histMsgs = a.anchoredWindow(in.ChatID, histMsgs)
+	startIdx := a.anchoredWindowStart(in.ChatID, histMsgs)
+	if startIdx > 0 && startIdx < len(histMsgs) {
+		histMsgs = histMsgs[startIdx:]
+		histAtts = histAtts[startIdx:]
+	}
+	baseOffset := len(out)
 	out = append(out, histMsgs...)
+
+	var refs []TurnImageRefs
+	for i, atts := range histAtts {
+		if len(atts) > 0 {
+			refs = append(refs, TurnImageRefs{
+				MessageIndex: baseOffset + i,
+				Attachments:  atts,
+			})
+		}
+	}
 
 	// 2. 组装末尾动态背景参考块（明确隔离，绝不上提为 system 破坏 KV Cache）
 	var bgParts []string
@@ -399,6 +439,9 @@ func (a *Assembler) BuildMessages(in AssembleInput) []llm.ChatMessage {
 		curBody = fmt.Sprintf("【时间：%s】（群聊安静了一会儿，请结合最近历史和当前时段自然地开口破冰）", curTime)
 	} else {
 		curBody = fmt.Sprintf("【时间：%s】%s", curTime, in.CurrentText)
+		if in.ForceReply {
+			curBody += "\n【强制回复】这条消息直接 @ 了你、叫了你的名字或紧接你上一轮对话，必须正面自然回应（不知道就如实说不知道，记不清就说记不清），绝不许输出 [SKIP] 或装没听见。"
+		}
 	}
 
 	finalUser := curBody
@@ -410,5 +453,5 @@ func (a *Assembler) BuildMessages(in AssembleInput) []llm.ChatMessage {
 		Role:    "user",
 		Content: finalUser,
 	})
-	return out
+	return out, refs
 }

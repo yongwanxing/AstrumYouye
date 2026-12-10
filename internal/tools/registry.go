@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,27 @@ func (r *Registry) Register(spec Spec) {
 		r.order = append(r.order, spec.Name)
 	}
 	r.specs[spec.Name] = spec
+}
+
+func (r *Registry) Has(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.specs[name]
+	return ok
+}
+
+func (r *Registry) NamesFor(tc ToolContext) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	allowMasterPrivate := tc.Mode == "master_private" && tc.IsMaster
+	out := make([]string, 0, len(r.order))
+	for _, name := range r.order {
+		if r.specs[name].MasterPrivateOnly && !allowMasterPrivate {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 func (r *Registry) OpenAISchemas() []map[string]any {
@@ -114,6 +136,43 @@ func (r *Registry) Execute(ctx context.Context, tc ToolContext, name, rawArgs st
 	return res
 }
 
+var (
+	drawPromiseRe  = regexp.MustCompile(`(?:这就|马上|立刻|现在就|待会|一会儿)[^。！？，,]{0,8}画|(?:给你|帮你|替主人|重新)[^。！？，,]{0,6}画一[张个幅]|画一[张个幅][^。！？]{0,10}(?:给你|发你|发过来)`)
+	drawNegativeRe = regexp.MustCompile(`不画|别画|画不了|不会画|不打算画|不想画`)
+	loopLayoutRe   = regexp.MustCompile(`(?is)<\s*layout\s*>.*?</\s*layout\s*>|[\[［【]\s*layout\s*[\]］】].*?[\[［【]\s*/\s*layout\s*[\]］】]`)
+	loopMemeRe     = regexp.MustCompile(`(?s)[\[【［〔]\s*(?i:meme)\s*[:：].+?[\]】］〕]`)
+	loopSkipRe     = regexp.MustCompile(`(?i)^\s*\W{0,3}\s*(?:<\s*skip\s*/?\s*>|[\[［【〔]\s*skip\s*[\]］】〕])`)
+)
+
+// PromisesDrawing 1:1 复刻 Python engine_reply.promises_drawing：识别「嘴上说这就画却忘调 generate_image」。
+func PromisesDrawing(text string) bool {
+	if strings.TrimSpace(text) == "" || drawNegativeRe.MatchString(text) {
+		return false
+	}
+	return drawPromiseRe.MatchString(text)
+}
+
+func cleanLoopThought(raw string) string {
+	s := loopLayoutRe.ReplaceAllString(raw, "")
+	s = loopMemeRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+func isSkipOrEmpty(raw string) bool {
+	s := strings.TrimSpace(loopLayoutRe.ReplaceAllString(raw, ""))
+	return s == "" || loopSkipRe.MatchString(s)
+}
+
+// LoopHooks 聚合工具循环全链路回调与策略开关，对齐原版 engine_reply.chat_with_tools 全部行为。
+type LoopHooks struct {
+	ForceReply          bool
+	OnPersistToolResult func(toolName, rawJSON string)
+	OnMidTurnDrain      func() string
+	// OnToolThought 在工具调用轮次里模型顺带吐出阶段性台词（如“画板开工啦，等我一下下哦”）时回调：
+	// toSend 是尚未通过流式首句发出的部分（非空则立即发到群里），fullThought 是整句台词（用于写入历史）。
+	OnToolThought func(toSend, fullThought string)
+}
+
 // RunLoop 执行多轮 ReAct 工具循环（默认不注入回合中途插话检查）。
 func RunLoop(
 	ctx context.Context,
@@ -125,15 +184,12 @@ func RunLoop(
 	streamer *llm.FirstSentenceStreamer,
 	onPersistToolResult func(toolName, rawJSON string),
 ) (*llm.ChatResult, bool, error) {
-	return RunLoopWithMidTurn(ctx, client, reg, tc, messages, maxRounds, streamer, onPersistToolResult, nil)
+	return RunLoopWithHooks(ctx, client, reg, tc, messages, maxRounds, streamer, LoopHooks{
+		OnPersistToolResult: onPersistToolResult,
+	})
 }
 
-// RunLoopWithMidTurn 执行多轮 ReAct 工具循环，并在每轮工具调用落盘后检查回合中途新插话：
-// - 工具完整结果仅留在当轮 toolMessages 中供模型消费；
-// - 回调 onPersistToolResult 用于把精简摘要（<=360 字）写入长期历史，绝不膨胀；
-// - 回调 onMidTurnDrain 若返回非空新插话，则以尾部 user 消息追加，绝不破坏 system/历史 KV-Cache 前缀；
-// - 同轮重复调用「同工具+同参数」自动去重；
-// - 支持传入 FirstSentenceStreamer，命中工具调用时自动静音重置。
+// RunLoopWithMidTurn 兼容旧签名：执行多轮 ReAct 工具循环并支持回合中途新插话。
 func RunLoopWithMidTurn(
 	ctx context.Context,
 	client *llm.Client,
@@ -145,6 +201,29 @@ func RunLoopWithMidTurn(
 	onPersistToolResult func(toolName, rawJSON string),
 	onMidTurnDrain func() string,
 ) (*llm.ChatResult, bool, error) {
+	return RunLoopWithHooks(ctx, client, reg, tc, messages, maxRounds, streamer, LoopHooks{
+		OnPersistToolResult: onPersistToolResult,
+		OnMidTurnDrain:      onMidTurnDrain,
+	})
+}
+
+// RunLoopWithHooks 执行完整对齐原版行为的 ReAct 工具循环：
+// 1. 显式传入 temperature=0.9 / top_p=0.8 / frequency_penalty=0.3 / presence_penalty=0.2（Gemini 自动剥离 penalty）；
+// 2. 工具轮次携带可见阶段性台词时实时发出并落盘，同时 HardReset 流式器避免偷扣后续气泡；
+// 3. 画图/生成海报长耗时轮次跳过中途消息合并（防止 60s 群聊把画图回复带跑题）；
+// 4. 嘴上承诺画图却未调 generate_image 时自动补一轮强制调用；
+// 5. 群聊强呼（forceReply）仍返回 [SKIP]/空时自动追加尾部约束重试最多 2 次；
+// 6. 已执行工具但最终正文为空时返回自然收尾文案，避免误报「回复了空字符」。
+func RunLoopWithHooks(
+	ctx context.Context,
+	client *llm.Client,
+	reg *Registry,
+	tc ToolContext,
+	messages []llm.ChatMessage,
+	maxRounds int,
+	streamer *llm.FirstSentenceStreamer,
+	hooks LoopHooks,
+) (*llm.ChatResult, bool, error) {
 	if maxRounds <= 0 {
 		maxRounds = 8
 	}
@@ -152,14 +231,50 @@ func RunLoopWithMidTurn(
 	copy(toolMsgs, messages)
 	schemas := reg.OpenAISchemasFor(tc)
 
+	defaultTemp := 0.9
+	defaultTopP := 0.8
+	defaultFreqPen := 0.3
+	defaultPresPen := 0.2
+	retryTemp := 0.8
+
 	executedSigs := map[string]bool{}
+	sentThoughts := map[string]bool{}
 	toolsExecuted := false
+	drawForced := false
+
+	retryForceReply := func(curMsgs []llm.ChatMessage, lastRes *llm.ChatResult) *llm.ChatResult {
+		retryMsgs := append(append([]llm.ChatMessage(nil), curMsgs...), llm.ChatMessage{
+			Role:    "user",
+			Content: "【强制回复】这条消息直接 @ 了你、叫了你的名字或紧接上一轮对话，必须正面自然回应：知道就回答，不知道就如实说不知道，记不清就说记不清；绝对不能输出 [SKIP]，也不能留空。",
+		})
+		out := lastRes
+		for attempt := 0; attempt < 2; attempt++ {
+			r, err := client.Chat(ctx, retryMsgs, llm.ChatOptions{
+				Temperature: &retryTemp,
+				TopP:        &defaultTopP,
+				Stream:      true,
+			})
+			if err != nil {
+				break
+			}
+			out = r
+			if !isSkipOrEmpty(r.Content) {
+				return r
+			}
+			log.Printf("[ToolLoop] [%s] 强呼第 %d 次重试后仍输出 [SKIP]/空", tc.ChatID, attempt+1)
+		}
+		return out
+	}
 
 	for round := 0; round < maxRounds; round++ {
 		opts := llm.ChatOptions{
-			Tools:      schemas,
-			ToolChoice: "auto",
-			Stream:     true,
+			Temperature:      &defaultTemp,
+			TopP:             &defaultTopP,
+			FrequencyPenalty: &defaultFreqPen,
+			PresencePenalty:  &defaultPresPen,
+			Tools:            schemas,
+			ToolChoice:       "auto",
+			Stream:           true,
 		}
 		if streamer != nil && !streamer.HasCommitted() {
 			streamer.Reset()
@@ -173,12 +288,70 @@ func RunLoopWithMidTurn(
 			return nil, toolsExecuted, err
 		}
 		if len(res.ToolCalls) == 0 {
+			// 兜底：嘴上承诺「这就给你画」却忘了调 generate_image -> 强制补一轮
+			if !drawForced && !toolsExecuted && reg.Has("generate_image") && PromisesDrawing(res.Content) {
+				drawForced = true
+				log.Printf("[ToolLoop] [%s] 检测到口头承诺画图但未调用 generate_image，自动补一轮调用", tc.ChatID)
+				if streamer != nil {
+					streamer.Settle()
+					if streamer.HasCommitted() && hooks.OnToolThought != nil {
+						hooks.OnToolThought("", strings.TrimSpace(streamer.SentSentence()))
+					}
+					streamer.HardReset()
+				}
+				toolMsgs = append(toolMsgs,
+					llm.ChatMessage{Role: "assistant", Content: res.Content},
+					llm.ChatMessage{Role: "user", Content: "【系统提醒】你刚才说了要画但还没有调用 generate_image，请现在立刻调用它把图生成出来，不要只口头承诺。"},
+				)
+				continue
+			}
+
+			// 强呼被模型误判输出 [SKIP] 或空白时自动重试最多 2 次
+			hasStreamed := streamer != nil && streamer.HasCommitted() && streamer.SendErr() == nil
+			if !hasStreamed && !res.IsFallback && hooks.ForceReply && tc.Mode == "group" && isSkipOrEmpty(res.Content) {
+				log.Printf("[ToolLoop] [%s] 强呼收到 [SKIP]/空回复，触发强制回复重试", tc.ChatID)
+				res = retryForceReply(toolMsgs, res)
+			}
+
+			// 已执行过工具但模型没再补总结正文：避免发送「幽夜回复了空字符」
+			if !hasStreamed && toolsExecuted && strings.TrimSpace(loopLayoutRe.ReplaceAllString(res.Content, "")) == "" {
+				res.Content = "弄好啦，快看看吧～"
+			}
 			return res, toolsExecuted, nil
 		}
 
-		if streamer != nil && !streamer.HasCommitted() {
-			streamer.Reset()
+		// 工具调用轮次：处理模型顺带输出的阶段性台词（如“画板开工啦，等我一下下哦”）
+		thought := cleanLoopThought(res.Content)
+		if streamer != nil {
+			streamer.Settle()
+			if streamer.HasCommitted() && streamer.SendErr() == nil {
+				committed := streamer.Committed()
+				if thought != "" && !sentThoughts[thought] {
+					sentThoughts[thought] = true
+					rem := strings.TrimSpace(llm.StripCommittedPrefix(thought, committed))
+					if hooks.OnToolThought != nil {
+						hooks.OnToolThought(rem, thought)
+					}
+				} else if hooks.OnToolThought != nil && strings.TrimSpace(streamer.SentSentence()) != "" {
+					hooks.OnToolThought("", strings.TrimSpace(streamer.SentSentence()))
+				}
+				streamer.HardReset()
+			} else {
+				streamer.Reset()
+				if thought != "" && !sentThoughts[thought] {
+					sentThoughts[thought] = true
+					if hooks.OnToolThought != nil {
+						hooks.OnToolThought(thought, thought)
+					}
+				}
+			}
+		} else if thought != "" && !sentThoughts[thought] {
+			sentThoughts[thought] = true
+			if hooks.OnToolThought != nil {
+				hooks.OnToolThought(thought, thought)
+			}
 		}
+
 		toolsExecuted = true
 
 		toolMsgs = append(toolMsgs, llm.ChatMessage{
@@ -187,7 +360,11 @@ func RunLoopWithMidTurn(
 			ToolCalls: res.ToolCalls,
 		})
 
+		skipMidTurnForLongTool := false
 		for _, call := range res.ToolCalls {
+			if call.Function.Name == "generate_image" || call.Function.Name == "generate_group_poster" {
+				skipMidTurnForLongTool = true
+			}
 			sig := call.Function.Name + "::" + strings.TrimSpace(call.Function.Arguments)
 			var result ToolResult
 			if executedSigs[sig] {
@@ -201,8 +378,8 @@ func RunLoopWithMidTurn(
 			}
 			encoded, _ := json.Marshal(result)
 			rawJSON := string(encoded)
-			if onPersistToolResult != nil {
-				onPersistToolResult(call.Function.Name, rawJSON)
+			if hooks.OnPersistToolResult != nil {
+				hooks.OnPersistToolResult(call.Function.Name, rawJSON)
 			}
 			toolMsgs = append(toolMsgs, llm.ChatMessage{
 				Role:       "tool",
@@ -212,9 +389,10 @@ func RunLoopWithMidTurn(
 			})
 		}
 
-		// 回合中途插话感知：工具执行间隙若本群刚来了新消息，顺手以尾部 user 补充并入本轮
-		if onMidTurnDrain != nil {
-			if extra := strings.TrimSpace(onMidTurnDrain()); extra != "" {
+		// 回合中途插话感知：工具执行间隙若本群刚来了新消息，顺手以尾部 user 补充并入本轮；
+		// 但画图/生成群报耗时 60~90 秒，跳过合并让新闲聊留给下一轮，绝不把画图回复带跑题！
+		if hooks.OnMidTurnDrain != nil && !skipMidTurnForLongTool {
+			if extra := strings.TrimSpace(hooks.OnMidTurnDrain()); extra != "" {
 				toolMsgs = append(toolMsgs, llm.ChatMessage{
 					Role:    "user",
 					Content: extra,
@@ -228,9 +406,19 @@ func RunLoopWithMidTurn(
 		Role:    "user",
 		Content: "【系统提示】工具调用轮次已经用完，请直接用已经拿到的结果自然回答，不要再输出任何工具调用标记。",
 	})
-	finalRes, err := client.Chat(ctx, toolMsgs, llm.ChatOptions{Stream: true})
+	finalRes, err := client.Chat(ctx, toolMsgs, llm.ChatOptions{
+		Temperature: &retryTemp,
+		TopP:        &defaultTopP,
+		Stream:      true,
+	})
 	if err != nil {
 		return nil, toolsExecuted, fmt.Errorf("tool loop exhausted final call: %w", err)
+	}
+	if !finalRes.IsFallback && hooks.ForceReply && tc.Mode == "group" && isSkipOrEmpty(finalRes.Content) {
+		finalRes = retryForceReply(toolMsgs, finalRes)
+	}
+	if toolsExecuted && strings.TrimSpace(loopLayoutRe.ReplaceAllString(finalRes.Content, "")) == "" {
+		finalRes.Content = "弄好啦，快看看吧～"
 	}
 	return finalRes, toolsExecuted, nil
 }

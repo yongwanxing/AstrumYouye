@@ -217,16 +217,22 @@ func main() {
 			scope = "private:" + chatID
 		}
 		var diaryTexts []string
-		if cfg.RAG.Enabled && strings.TrimSpace(queryText) != "" {
-			allowedScopes, allowAll := resolveDiaryScopes(chatID, mode)
-			if hits, err := memStore.SearchDiaries(allowedScopes, queryText, 5, allowAll); err == nil {
-				for _, h := range hits {
-					line := h.Content
-					if h.SummaryTime != "" {
-						line = "[" + h.SummaryTime + "] " + line
-					}
-					diaryTexts = append(diaryTexts, line)
+		if cfg.RAG.Enabled {
+			var hits []memory.DiaryRecord
+			if strings.TrimSpace(queryText) != "" {
+				allowedScopes, allowAll := resolveDiaryScopes(chatID, mode)
+				if h, err := memStore.SearchDiaries(allowedScopes, queryText, 5, allowAll); err == nil {
+					hits = h
 				}
+			}
+			// 跨轮回忆缓存：把最近 2 轮各自的 top-1 日记去重回带，防止换代词（「刚才那个」「那后来呢」）丢记忆
+			hits = memStore.MergeRecentRecall(chatID, hits, 5)
+			for _, h := range hits {
+				line := h.Content
+				if h.SummaryTime != "" {
+					line = "[" + h.SummaryTime + "] " + line
+				}
+				diaryTexts = append(diaryTexts, line)
 			}
 		}
 		profilesTxt := memStore.FormatProfilesForSpeakers(chatID, speakerIDs, 5)
@@ -248,6 +254,39 @@ func main() {
 		}
 	}
 
+	mimeFromPath := func(p string) string {
+		switch strings.ToLower(filepath.Ext(p)) {
+		case ".png":
+			return "image/png"
+		case ".webp":
+			return "image/webp"
+		case ".gif":
+			return "image/gif"
+		default:
+			return "image/jpeg"
+		}
+	}
+
+	// formatBatchLines 合并同一发言人连续消息（去除多余外层 XML），并把每条消息自身的图片索引与引用/转发展开就地归属给对应发言人。
+	formatBatchLines := func(batch []pipeline.IncomingMessage, perMsgSuffix []string) string {
+		var lines []string
+		var prevUID int64
+		for i, m := range batch {
+			text := m.Content
+			if m.UserID > 0 && m.UserID == prevUID && len(lines) > 0 {
+				if body, ok := pipeline.ExtractSafeMessageBody(text); ok {
+					text = body
+				}
+			}
+			if i < len(perMsgSuffix) && strings.TrimSpace(perMsgSuffix[i]) != "" {
+				text += " " + strings.TrimSpace(perMsgSuffix[i])
+			}
+			lines = append(lines, text)
+			prevUID = m.UserID
+		}
+		return strings.Join(lines, "\n")
+	}
+
 	var gw *gateway.OneBotGateway
 	var outSender *sender.OutboundSender
 	var sched *scheduler.Engine
@@ -257,9 +296,9 @@ func main() {
 		time.Duration(cfg.Timing.DebounceTime*float64(time.Second)),
 		time.Duration(cfg.Timing.ForceReplyDebounceSeconds*float64(time.Second)),
 		func(runCtx context.Context, chatID, mode string, batch []pipeline.IncomingMessage, forceReply, iceBreak bool) {
-			decision.BoostActivity(chatID, float64(len(batch)))
+			// 1:1 对齐 Python session_pipeline：每个批次仅提升 1 次活跃度，避免热闹群单批拉爆活跃度
+			decision.BoostActivity(chatID, 1)
 			var rawTexts []string
-			var combinedLines []string
 			var speakerIDs []string
 			isMaster := false
 			var primaryUserID int64
@@ -267,7 +306,6 @@ func main() {
 			pureNameCalled := false
 			for _, m := range batch {
 				rawTexts = append(rawTexts, m.RawText)
-				combinedLines = append(combinedLines, m.Content)
 				if m.UserID > 0 {
 					speakerIDs = append(speakerIDs, strconv.FormatInt(m.UserID, 10))
 					primaryUserID = m.UserID
@@ -286,67 +324,149 @@ func main() {
 				}
 			}
 			plainBatch := strings.Join(rawTexts, " ")
-			otherBotMentioned := mode == "group" && !forceReply && !iceBreak && cfg.MentionsOtherBot(chatID, plainBatch)
+			// 1:1 复刻 Python：按发言人隔离判定，绝不因另一群友叫其他 bot 而连坐静默主人
+			otherBotMentioned := mode == "group" && !forceReply && !iceBreak && pipeline.IsBatchOnlyOtherBot(cfg, chatID, batch)
+
+			// 复读队形检测前置到决策前：命中队形时抬高 ragInterest 到 0.85 助推自然跟风（与原版对齐）
+			var echoHint string
+			if mode == "group" && !iceBreak && cfg.ReplyStyle.EchoEnabled {
+				if phrase := echoDet.ObserveBatch(chatID, batch, time.Now()); phrase != "" {
+					echoHint = fmt.Sprintf("【群聊队形】群友正在复读「%s」，可自然跟一句短复读（复读时不带表情包）。", phrase)
+					log.Printf("[GroupEcho] [%s] 检测到群聊复读队形: 「%s」", chatID, phrase)
+				}
+			}
+
 			ragInterest := 0.0
-			if mode == "group" && !forceReply && !iceBreak && cfg.RAG.Enabled && strings.TrimSpace(plainBatch) != "" {
+			if mode == "group" && !forceReply && !iceBreak && !otherBotMentioned && cfg.RAG.Enabled && strings.TrimSpace(plainBatch) != "" {
 				if hits, err := memStore.SearchDiaries([]string{"group:" + chatID}, plainBatch, 1, false); err == nil && len(hits) > 0 {
 					ragInterest = hits[0].Score
 				}
 			}
-			combinedText := strings.Join(combinedLines, " | ")
+			if echoHint != "" && ragInterest < 0.85 {
+				ragInterest = 0.85
+			}
 			nowStr := time.Now().Format("2006年01月02日15:04")
 
-			// 静默提取本批入站图片并分配 [img:XXX] 短索引（0 LLM Token），供旁听/潜水/正常回复共享，绝不丢失群里刚发的图
-			silentCollectImages := func() []string {
-				if iceBreak {
-					return nil
+			gid, _ := strconv.ParseInt(chatID, 10, 64)
+			if mode != "group" {
+				gid = 0
+			}
+
+			// 静默提取本批入站图片与引用/转发信息（0 LLM Token）：保留本地路径进 chat_history.attachments_json，
+			// 让后续 4 轮内幽夜再开口时能直接原生“亲眼看见”旁听期间群里发过的图！
+			collectSilentBatch := func() (string, []chatctx.ImageAttachment, []string) {
+				if iceBreak || len(batch) == 0 {
+					return "", nil, nil
 				}
-				gid, _ := strconv.ParseInt(chatID, 10, 64)
-				if mode != "group" {
-					gid = 0
-				}
+				perSuffix := make([]string, len(batch))
+				var atts []chatctx.ImageAttachment
 				var tags []string
-				for _, m := range batch {
-					if !strings.Contains(string(m.RawSegments), `"image"`) && !strings.Contains(m.RawText, "[CQ:image") {
+				for idx, m := range batch {
+					hasRich := strings.Contains(string(m.RawSegments), `"image"`) ||
+						strings.Contains(string(m.RawSegments), `"reply"`) ||
+						strings.Contains(string(m.RawSegments), `"forward"`) ||
+						strings.Contains(m.RawText, "[CQ:image") ||
+						strings.Contains(m.RawText, "[CQ:reply") ||
+						strings.Contains(m.RawText, "[CQ:forward")
+					if !hasRich {
 						continue
 					}
 					b := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
+					var sfx []string
+					if b.ExtraNote != "" {
+						sfx = append(sfx, b.ExtraNote)
+					}
+					var msgTags []string
 					for _, im := range b.Images {
-						if tag, _ := imageStore.SaveWithSource(chatID, im.Data, im.Mime, "群聊旁听图"); tag != "" {
+						if tag, absPath := imageStore.SaveWithSource(chatID, im.Data, im.Mime, "群聊旁听图"); tag != "" {
+							code := strings.TrimSuffix(strings.TrimPrefix(tag, "[img:"), "]")
 							tags = append(tags, tag)
+							msgTags = append(msgTags, tag)
+							atts = append(atts, chatctx.ImageAttachment{
+								Index:  code,
+								Path:   absPath,
+								IsMeme: im.IsMeme,
+								Hash:   im.Hash,
+							})
 						}
 					}
+					if len(msgTags) > 0 {
+						sfx = append(sfx, "（图片索引："+strings.Join(msgTags, " ")+"）")
+					}
+					perSuffix[idx] = strings.Join(sfx, " ")
 				}
-				return tags
+				return formatBatchLines(batch, perSuffix), atts, tags
 			}
 
 			res := decision.Decide(chatID, mode, batch, forceReply, iceBreak, otherBotMentioned, ragInterest)
 			if !res.ShouldReply {
 				log.Printf("[Decision] [%s] 跳过发言 | reason=%s 精力=%.1f 激素=%.1f 欲=%.1f%% 生物钟=%.2f 活跃=%.2f",
 					chatID, res.Reason, res.Energy, res.Hormone, res.DesirePct, res.BioWeight, res.Activity)
-				// 架构关键：跳过发言 ≠ 失忆！静默把本批群聊内容与图片短索引记入 chat_history，保证后续随时接得上上下文
-				if !iceBreak && combinedText != "" {
-					obsText := combinedText
-					obsTags := silentCollectImages()
-					if len(obsTags) > 0 {
-						obsText += "\n（群聊旁听图片索引：" + strings.Join(obsTags, " ") + "）"
+				// 架构关键：跳过发言 ≠ 失忆！静默把本批群聊内容与图片附件记入 chat_history，后续 4 轮内直接原生可见
+				if !iceBreak && len(batch) > 0 {
+					obsText, obsAtts, obsTags := collectSilentBatch()
+					if obsText != "" {
+						_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+							Role: "user", Content: obsText, Time: nowStr, ImageAttachments: obsAtts,
+						})
+						log.Printf("[Context] [%s] 已静默记录旁听上下文 (%d 条, imgs=%v)", chatID, len(batch), obsTags)
 					}
-					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
-						Role: "user", Content: obsText, Time: nowStr,
-					})
-					log.Printf("[Context] [%s] 已静默记录旁听上下文 (%d 条, imgs=%v)", chatID, len(batch), obsTags)
 				}
 				return
 			}
 			log.Printf("[Decision] [%s] 放行回复 | reason=%s 精力=%.1f 激素=%.1f 欲=%.1f%% 生物钟=%.2f 活跃=%.2f force=%v ice=%v",
 				chatID, res.Reason, res.Energy, res.Hormone, res.DesirePct, res.BioWeight, res.Activity, forceReply, iceBreak)
 
-			var echoHint string
-			if mode == "group" && !iceBreak && cfg.ReplyStyle.EchoEnabled {
-				if phrase := echoDet.ObserveBatch(chatID, batch, time.Now()); phrase != "" {
-					echoHint = fmt.Sprintf("【群聊队形】群友正在复读「%s」，可自然跟一句短复读（复读时不带表情包）。", phrase)
+			// 逐条解析本轮全模态入站媒体（引用 + 合并转发自动展开 + 图片[img:XXX]就地归属 + 音视频 + 文本文件）
+			var curImages []media.ImageItem
+			var curAtts []chatctx.ImageAttachment
+			var allImgTags []string
+			perMsgSuffix := make([]string, len(batch))
+			if !iceBreak {
+				activeRoute := llmClient.ActiveRoute()
+				for idx, m := range batch {
+					bundle := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
+					var sfx []string
+					if bundle.ExtraNote != "" {
+						sfx = append(sfx, bundle.ExtraNote)
+					}
+					var msgTags []string
+					for i := range bundle.Images {
+						if tag, absPath := imageStore.Save(chatID, bundle.Images[i].Data, bundle.Images[i].Mime); tag != "" {
+							code := strings.TrimSuffix(strings.TrimPrefix(tag, "[img:"), "]")
+							bundle.Images[i].Index = code
+							msgTags = append(msgTags, tag)
+							allImgTags = append(allImgTags, tag)
+							curAtts = append(curAtts, chatctx.ImageAttachment{
+								Index:  code,
+								Path:   absPath,
+								IsMeme: bundle.Images[i].IsMeme,
+								Hash:   bundle.Images[i].Hash,
+							})
+						}
+					}
+					if len(msgTags) > 0 {
+						sfx = append(sfx, "（图片索引："+strings.Join(msgTags, " ")+"，画图/发说说可直接引用）")
+					}
+					curImages = append(curImages, bundle.Images...)
+					for _, med := range bundle.Media {
+						desc, channel, err := visionAnalyzer.AnalyzeMedia(runCtx, med, activeRoute)
+						if err != nil {
+							log.Printf("[Media] [%s] %s 解析失败 (model=%s): %v", chatID, med.Kind, activeRoute.Model, err)
+							sfx = append(sfx, fmt.Sprintf("[收到%s，解析失败：%v]", med.Kind, err))
+						} else if desc != "" {
+							label := "视频内容解析"
+							if med.Kind == "audio" {
+								label = "语音内容解析"
+							}
+							sfx = append(sfx, fmt.Sprintf("【%s（%s）】%s", label, channel, desc))
+							log.Printf("[Media] [%s] %s 解析成功 | 渠道=%s model=%s | %s", chatID, med.Kind, channel, activeRoute.Model, desc)
+						}
+					}
+					perMsgSuffix[idx] = strings.Join(sfx, "\n")
 				}
 			}
+			combinedText := formatBatchLines(batch, perMsgSuffix)
 
 			histLimit := cfg.RAG.KeepLastDialogue * 3
 			if histLimit < 64 {
@@ -378,73 +498,67 @@ func main() {
 			dyn := buildDynamicContext(chatID, mode, ragQuery, speakerIDs, isMaster, icePrompt, echoHint)
 			log.Printf("[RAG] [%s] 召回日记=%d 画像=%v 黑话=%v 复读提示=%v",
 				chatID, len(dyn.Diaries), dyn.Profiles != "", dyn.JargonHint != "", echoHint != "")
-			msgs := assembler.BuildMessages(chatctx.AssembleInput{
+			msgs, histImageRefs := assembler.BuildMessagesWithAttachments(chatctx.AssembleInput{
 				ChatID:       chatID,
 				StaticSystem: staticSys,
 				History:      histSnap,
 				CurrentText:  combinedText,
 				CurrentTime:  nowStr,
 				IceBreak:     iceBreak,
+				ForceReply:   forceReply && mode == "group",
 				Dynamic:      dyn,
 			})
 
-			// 全模态入站媒体解析：展开引用消息(reply) + 图片([img:XXX]) + 视频/语音(Gemini 原生 v1beta 或 DeepSeek 抽帧) + 文本文件
-			var persistedMediaSuffix string
-			if !iceBreak && len(msgs) > 0 {
-				var curImages []media.ImageItem
-				var imgTags []string
-				var mediaNotes []string
-				gid, _ := strconv.ParseInt(chatID, 10, 64)
-				if mode != "group" {
-					gid = 0
+			// 全模态多轮视觉路由：还原最近 native_vision_history_turns（默认 4 轮）含图历史 + 当前轮新图！
+			// mediaRouter 会按逆序分配 12 张原生视觉预算，确保当前轮 100% 优先高清直传，剩余额度喂给最近历史轮（含旁听图）。
+			if len(msgs) > 0 {
+				var allTurnMedia []media.TurnMedia
+				histTurnCap := cfg.Model.NativeVisionHistoryTurns
+				if histTurnCap <= 0 {
+					histTurnCap = 4
 				}
-				for _, m := range batch {
-					bundle := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
-					if bundle.ExtraNote != "" {
-						mediaNotes = append(mediaNotes, bundle.ExtraNote)
-					}
-					for i := range bundle.Images {
-						if tag, _ := imageStore.Save(chatID, bundle.Images[i].Data, bundle.Images[i].Mime); tag != "" {
-							bundle.Images[i].Index = strings.TrimSuffix(strings.TrimPrefix(tag, "[img:"), "]")
-							imgTags = append(imgTags, tag)
+				startRef := 0
+				if len(histImageRefs) > histTurnCap {
+					startRef = len(histImageRefs) - histTurnCap
+				}
+				histLoaded := 0
+				for _, ref := range histImageRefs[startRef:] {
+					var items []media.ImageItem
+					for _, att := range ref.Attachments {
+						if att.Path == "" {
+							continue
 						}
-					}
-					curImages = append(curImages, bundle.Images...)
-					activeRoute := llmClient.ActiveRoute()
-					for _, med := range bundle.Media {
-						desc, channel, err := visionAnalyzer.AnalyzeMedia(runCtx, med, activeRoute)
-						if err != nil {
-							log.Printf("[Media] [%s] %s 解析失败 (model=%s): %v", chatID, med.Kind, activeRoute.Model, err)
-							mediaNotes = append(mediaNotes, fmt.Sprintf("[收到%s，解析失败：%v]", med.Kind, err))
-						} else if desc != "" {
-							label := "视频内容解析"
-							if med.Kind == "audio" {
-								label = "语音内容解析"
-							}
-							mediaNotes = append(mediaNotes, fmt.Sprintf("【%s（%s）】%s", label, channel, desc))
-							log.Printf("[Media] [%s] %s 解析成功 | 渠道=%s model=%s | %s", chatID, med.Kind, channel, activeRoute.Model, desc)
+						rawBytes, rerr := os.ReadFile(att.Path)
+						if rerr != nil || len(rawBytes) == 0 {
+							continue
 						}
+						items = append(items, media.ImageItem{
+							Index:  att.Index,
+							Hash:   att.Hash,
+							Data:   rawBytes,
+							Mime:   mimeFromPath(att.Path),
+							IsMeme: att.IsMeme,
+						})
+						histLoaded++
+					}
+					if len(items) > 0 {
+						allTurnMedia = append(allTurnMedia, media.TurnMedia{
+							MessageIndex: ref.MessageIndex,
+							Images:       items,
+						})
 					}
 				}
-				var appendLines []string
-				if len(mediaNotes) > 0 {
-					appendLines = append(appendLines, strings.Join(mediaNotes, "\n"))
+				if !iceBreak && len(curImages) > 0 {
+					allTurnMedia = append(allTurnMedia, media.TurnMedia{
+						MessageIndex: len(msgs) - 1,
+						Images:       curImages,
+					})
 				}
-				if len(imgTags) > 0 {
-					appendLines = append(appendLines, "（本轮图片索引："+strings.Join(imgTags, " ")+"，画图或发说说可直接引用）")
-				}
-				if len(appendLines) > 0 {
-					persistedMediaSuffix = "\n" + strings.Join(appendLines, "\n")
-					if txt, ok := msgs[len(msgs)-1].Content.(string); ok {
-						msgs[len(msgs)-1].Content = txt + persistedMediaSuffix
-					}
-				}
-				if len(curImages) > 0 {
+				if len(allTurnMedia) > 0 {
 					activeRoute := llmClient.ActiveRoute()
-					msgs = mediaRouter.ApplyCapabilities(runCtx, msgs, []media.TurnMedia{
-						{MessageIndex: len(msgs) - 1, Images: curImages},
-					}, activeRoute.Capabilities)
-					log.Printf("[Media] [%s] 已路由 %d 张入站图片 (model=%s native_vision=%v tags=%v)", chatID, len(curImages), activeRoute.Model, activeRoute.Capabilities.NativeVision, imgTags)
+					msgs = mediaRouter.ApplyCapabilities(runCtx, msgs, allTurnMedia, activeRoute.Capabilities)
+					log.Printf("[Media] [%s] 已路由多轮图片: 本轮=%d 历史=%d (model=%s native_vision=%v tags=%v)",
+						chatID, len(curImages), histLoaded, activeRoute.Model, activeRoute.Capabilities.NativeVision, allImgTags)
 				}
 			}
 
@@ -466,8 +580,25 @@ func main() {
 				}
 				var parts []string
 				for _, em := range extraMsgs {
-					if em.Content != "" {
-						parts = append(parts, em.Content)
+					line := em.Content
+					if strings.Contains(string(em.RawSegments), `"image"`) || strings.Contains(em.RawText, "[CQ:image") {
+						b := media.ExtractInboundBundle(runCtx, gw, gid, em.RawText, em.RawSegments, 2, cfg.Model.NativeMediaMaxMB)
+						var eTags []string
+						for _, im := range b.Images {
+							if tag, absPath := imageStore.SaveWithSource(chatID, im.Data, im.Mime, "回合中途图"); tag != "" {
+								code := strings.TrimSuffix(strings.TrimPrefix(tag, "[img:"), "]")
+								eTags = append(eTags, tag)
+								curAtts = append(curAtts, chatctx.ImageAttachment{
+									Index: code, Path: absPath, IsMeme: im.IsMeme, Hash: im.Hash,
+								})
+							}
+						}
+						if len(eTags) > 0 {
+							line += " （图片索引：" + strings.Join(eTags, " ") + "）"
+						}
+					}
+					if line != "" {
+						parts = append(parts, line)
 					}
 					if mode == "group" && !em.IsBot {
 						jargonMiner.RecordMessage(chatID)
@@ -476,9 +607,9 @@ func main() {
 				if len(parts) == 0 {
 					return ""
 				}
-				joined := strings.Join(parts, " | ")
+				joined := strings.Join(parts, "\n")
 				if combinedText != "" {
-					combinedText += " | " + joined
+					combinedText += "\n" + joined
 				} else {
 					combinedText = joined
 				}
@@ -486,17 +617,30 @@ func main() {
 				return "【回合中途刚收到的新补充，请顺带一起回应】\n" + joined
 			}
 
-			chatRes, _, err := tools.RunLoopWithMidTurn(
+			var toolThoughts []string
+			chatRes, _, err := tools.RunLoopWithHooks(
 				runCtx, llmClient, reg,
 				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, UserID: primaryUserID},
 				msgs, cfg.Timing.ToolCallMaxRounds, streamer,
-				func(toolName, rawJSON string) {
-					summary := chatctx.SummarizeToolResultForHistory(rawJSON, toolName, chatctx.MaxPersistedToolChars)
-					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
-						Role: "tool", Content: summary, Time: nowStr,
-					})
+				tools.LoopHooks{
+					ForceReply: forceReply,
+					OnPersistToolResult: func(toolName, rawJSON string) {
+						summary := chatctx.SummarizeToolResultForHistory(rawJSON, toolName, chatctx.MaxPersistedToolChars)
+						_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+							Role: "tool", Content: summary, Time: nowStr,
+						})
+					},
+					OnMidTurnDrain: midTurnDrain,
+					OnToolThought: func(toSend, fullThought string) {
+						if strings.TrimSpace(toSend) != "" {
+							log.Printf("[ToolThought] [%s] 实时发出阶段性台词: %s", chatID, toSend)
+							_ = gw.SendText(runCtx, chatID, mode, toSend)
+						}
+						if strings.TrimSpace(fullThought) != "" {
+							toolThoughts = append(toolThoughts, strings.TrimSpace(fullThought))
+						}
+					},
 				},
-				midTurnDrain,
 			)
 			if streamer != nil {
 				streamer.Settle()
@@ -505,7 +649,7 @@ func main() {
 				log.Printf("[Pipeline] [%s] 生成失败: %v", chatID, err)
 				if !iceBreak && combinedText != "" {
 					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
-						Role: "user", Content: combinedText + persistedMediaSuffix, Time: nowStr,
+						Role: "user", Content: combinedText, Time: nowStr, ImageAttachments: curAtts,
 					})
 				}
 				return
@@ -548,16 +692,16 @@ func main() {
 				log.Printf("[Pipeline] [%s] 发送失败: %v", chatID, sendErr)
 				if !iceBreak && combinedText != "" {
 					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
-						Role: "user", Content: combinedText + persistedMediaSuffix, Time: nowStr,
+						Role: "user", Content: combinedText, Time: nowStr, ImageAttachments: curAtts,
 					})
 				}
 				return
 			}
 			if skipped {
-				// 幽夜自己选择 [SKIP] 潜水时，仍必须把群友的发言与图片索引记入历史，绝不丢上下文
+				// 幽夜自己选择 [SKIP] 潜水时，仍必须把群友的发言与图片附件记入历史，绝不丢上下文
 				if !iceBreak && combinedText != "" {
 					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
-						Role: "user", Content: combinedText + persistedMediaSuffix, Time: nowStr,
+						Role: "user", Content: combinedText, Time: nowStr, ImageAttachments: curAtts,
 					})
 				}
 				return
@@ -567,10 +711,14 @@ func main() {
 			}
 
 			cleanReply := sender.CleanVisibleReply(chatRes.Content)
+			fullAssistantReply := cleanReply
+			if len(toolThoughts) > 0 {
+				fullAssistantReply = strings.Join(append(toolThoughts, cleanReply), "\n")
+			}
 			if !iceBreak && combinedText != "" {
 				_ = memStore.AppendHistory(chatID,
-					chatctx.HistoryEntry{Role: "user", Content: combinedText + persistedMediaSuffix, Time: nowStr},
-					chatctx.HistoryEntry{Role: "assistant", Content: cleanReply, Time: nowStr},
+					chatctx.HistoryEntry{Role: "user", Content: combinedText, Time: nowStr, ImageAttachments: curAtts},
+					chatctx.HistoryEntry{Role: "assistant", Content: fullAssistantReply, Time: nowStr},
 				)
 				if sched != nil {
 					sched.RecordTurn(chatID, mode)
@@ -600,8 +748,11 @@ func main() {
 					log.Printf("[FollowUp] [%s] 已为 %d 开启 %.0fs 对话承接窗口 (pure_call=%v watched=%v)", chatID, lastHumanUID, win.Seconds(), pureNameCalled, watched)
 				}
 			} else {
+				if iceBreak {
+					decision.IncIceBreakFail(chatID)
+				}
 				_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
-					Role: "assistant", Content: cleanReply, Time: nowStr,
+					Role: "assistant", Content: fullAssistantReply, Time: nowStr,
 				})
 			}
 		},
@@ -649,7 +800,6 @@ func main() {
 				}
 				chatID = strconv.FormatInt(ev.GroupID, 10)
 				if !memStore.IsGroupActive(chatID) {
-					log.Printf("[NapCat] [%s] 群已关闭(/关闭)，忽略来自 %d 的戳一戳", chatID, pokerID)
 					return
 				}
 			} else {
@@ -689,9 +839,12 @@ func main() {
 				log.Printf("[Security] 拦截戳一戳冒充主人昵称: raw=%q qq=%d", rawName, pokerID)
 			}
 
-			decision.ResetIceBreakFail(chatID)
-			isKnownBot := cfg.IsKnownBot(pokerID)
+			isKnownBot := cfg.IsBotSender(pokerID, rawName)
+			if sched != nil {
+				sched.TouchActivity(chatID, mode)
+			}
 			if !isKnownBot {
+				decision.ResetIceBreakFail(chatID)
 				replyWatch.OnHumanMessage(chatID)
 			}
 			pokeText := fmt.Sprintf("[%s 戳了戳 %s]", name, cfg.RobotName)
@@ -762,6 +915,9 @@ func main() {
 				return
 			}
 			_ = memStore.SetGroupActive(chatID, false)
+			if queue != nil {
+				queue.ClearBuffer(chatID)
+			}
 			log.Printf("[Admin] 主人关闭会话 %s", chatID)
 			_ = gw.SendText(ctx, chatID, mode, "好哦主人，这个群先安静闭麦啦，想我了再发 /开启 叫我～")
 			return
@@ -786,40 +942,87 @@ func main() {
 		}
 
 		if mode == "group" && !memStore.IsGroupActive(chatID) {
-			log.Printf("[NapCat] [%s] 群已关闭(/关闭)，忽略来自 %d 的消息", chatID, ev.UserID)
 			return
 		}
 
-		decision.ResetIceBreakFail(chatID)
-		isKnownBot := cfg.IsKnownBot(ev.UserID)
+		// 刷新调度活跃时间（无论幽夜是否开口，彻底杜绝热聊群误破冰）
+		if sched != nil {
+			sched.TouchActivity(chatID, mode)
+		}
+
+		rawDisplayName := ev.DisplayName()
+		isKnownBot := cfg.IsBotSender(ev.UserID, rawDisplayName)
+		name, impersonated := pipeline.SanitizeSpeaker(rawDisplayName, cfg.MasterName, isMaster)
+		if impersonated {
+			log.Printf("[Security] 拦截冒充主人昵称: raw=%q qq=%d", rawDisplayName, ev.UserID)
+		}
+
+		// 翻译 [CQ:at,qq=xxx] 为真实昵称（走 2 分钟 RAM 群成员缓存零延迟，绝不让模型猜数字 QQ）
+		resolveAtName := func(qq int64) string {
+			if cfg.Connection.QQ > 0 && qq == cfg.Connection.QQ {
+				return cfg.RobotName
+			}
+			if cfg.Target.QQ > 0 && qq == cfg.Target.QQ && strings.TrimSpace(cfg.MasterName) != "" {
+				return cfg.MasterName
+			}
+			if ev.GroupID > 0 {
+				return gw.ResolveMemberDisplayName(ctx, ev.GroupID, qq)
+			}
+			return ""
+		}
+		cleanText := pipeline.SanitizeUserTextWithResolver(raw, resolveAtName)
+		xmlContent := pipeline.BuildSafeMessageXML(name, ev.UserID, ev.MessageID, isMaster, cleanText)
+
 		if !isKnownBot {
+			decision.ResetIceBreakFail(chatID)
 			replyWatch.OnHumanMessage(chatID)
+			memStore.TouchSpeaker(chatID, mode, strconv.FormatInt(ev.UserID, 10), name)
 			if mode == "group" {
 				jargonMiner.RecordMessage(chatID)
 			}
+		} else if mode == "group" && !cfg.IsWhitelistedBot(ev.UserID) {
+			// 非白名单 Bot：静默记录其群聊文本与图片进 chat_history（0 LLM Token、绝不唤醒防抖回复），
+			// 既防止与野 bot 无限套娃，又能让幽夜记得群里刚刚发生了什么
+			obsText := xmlContent
+			var obsAtts []chatctx.ImageAttachment
+			if strings.Contains(string(ev.Message), `"image"`) || strings.Contains(raw, "[CQ:image") {
+				b := media.ExtractInboundBundle(ctx, gw, ev.GroupID, raw, ev.Message, 2, cfg.Model.NativeMediaMaxMB)
+				var tags []string
+				for _, im := range b.Images {
+					if tag, absPath := imageStore.SaveWithSource(chatID, im.Data, im.Mime, "群聊Bot图"); tag != "" {
+						code := strings.TrimSuffix(strings.TrimPrefix(tag, "[img:"), "]")
+						tags = append(tags, tag)
+						obsAtts = append(obsAtts, chatctx.ImageAttachment{
+							Index: code, Path: absPath, IsMeme: im.IsMeme, Hash: im.Hash,
+						})
+					}
+				}
+				if len(tags) > 0 {
+					obsText += " （图片索引：" + strings.Join(tags, " ") + "）"
+				}
+			}
+			_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+				Role: "user", Content: obsText, Time: time.Now().Format("2006年01月02日15:04"), ImageAttachments: obsAtts,
+			})
+			return
 		}
-		cleanText := pipeline.SanitizeUserText(raw)
+
 		groupBotCall := mode == "group" && !isKnownBot && cfg.CallsGroupBots(chatID, cleanText)
 		directCall := mode != "group" ||
 			(!isKnownBot && (strings.Contains(strings.ToLower(cleanText), strings.ToLower(cfg.RobotName)) || ev.MentionsQQ(cfg.Connection.QQ) || groupBotCall))
 		followUp := false
-		if mode == "group" && !isKnownBot && !directCall && !cfg.MentionsOtherBot(chatID, cleanText) {
+		if mode == "group" && !isKnownBot && !directCall && !cfg.MessageTargetsOtherBot(chatID, raw, ev.Message, false) {
 			followUp = replyWatch.ConsumeFollowUp(chatID, ev.UserID, time.Now())
 			if followUp {
 				log.Printf("[FollowUp] [%s] 命中对话承接窗口: %d 紧接上轮发言，走短防抖优先响应", chatID, ev.UserID)
 			}
 		}
 		called := directCall || followUp
-		name, impersonated := pipeline.SanitizeSpeaker(ev.DisplayName(), cfg.MasterName, isMaster)
-		if impersonated {
-			log.Printf("[Security] 拦截冒充主人昵称: raw=%q qq=%d", ev.DisplayName(), ev.UserID)
-		}
-		xmlContent := pipeline.BuildSafeMessageXML(name, ev.UserID, ev.MessageID, isMaster, cleanText)
 		prevLog := cleanText
 		if r := []rune(prevLog); len(r) > 50 {
 			prevLog = string(r[:50]) + "…"
 		}
-		log.Printf("[NapCat] 收到%s消息 [%s] %s(%d) master=%v called=%v | %s", mode, chatID, name, ev.UserID, isMaster, called, prevLog)
+		log.Printf("[NapCat] 收到%s消息 [%s] %s(%d) bot=%v master=%v called=%v | %s", mode, chatID, name, ev.UserID, isKnownBot, isMaster, called, prevLog)
 
 		msg := &pipeline.IncomingMessage{
 			ChatID:      chatID,
@@ -866,6 +1069,11 @@ func main() {
 	if mcpCount := mcpMgr.RegisterAll(ctx, reg); mcpCount > 0 {
 		log.Printf("[MCP] 共挂载 %d 个外部 MCP 工具", mcpCount)
 	}
+	// 将真实注册的工具名一次性固化进静态 System Prompt（不破坏 KV-Cache），避免模型幻觉“工具未加载”
+	promptMgr.SetLoadedTools(
+		reg.NamesFor(tools.ToolContext{Mode: "group"}),
+		reg.NamesFor(tools.ToolContext{Mode: "master_private", IsMaster: true}),
+	)
 	sched = scheduler.NewEngine(cfg, llmClient, memStore, promptMgr, decision, queue, gw, *testGroup)
 	sched.SetExtras(jargonMiner, imageStore, projectRoot)
 	qzoneMon := scheduler.NewQZoneMonitor(cfg, llmClient, promptMgr, memStore, gw, dataDir, *testGroup, isBlacklisted)

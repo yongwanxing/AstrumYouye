@@ -932,6 +932,81 @@ func (g *OneBotGateway) GetStrangerInfo(ctx context.Context, userID int64) strin
 	return ""
 }
 
+// ResolveMemberDisplayName 优先从 2 分钟群成员 RAM 缓存零延迟解析群友名片/昵称（供入站 @QQ 翻译成 @昵称），
+// 缓存未命中时轻量拉取一次（单次超时 ≤2.5s，失败则返回空串不阻塞入站）。
+func (g *OneBotGateway) ResolveMemberDisplayName(ctx context.Context, groupID, userID int64) string {
+	if g == nil || groupID <= 0 || userID <= 0 {
+		return ""
+	}
+	g.memberMu.Lock()
+	if entry, ok := g.memberCache[groupID]; ok && time.Since(entry.fetchedAt) < 2*time.Minute && len(entry.members) > 0 {
+		for _, m := range entry.members {
+			if m.UserID == userID {
+				g.memberMu.Unlock()
+				if m.Card != "" {
+					return m.Card
+				}
+				return m.Nickname
+			}
+		}
+		g.memberMu.Unlock()
+		return ""
+	}
+	g.memberMu.Unlock()
+
+	tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	if members, err := g.GetGroupMemberList(tctx, groupID, false); err == nil {
+		for _, m := range members {
+			if m.UserID == userID {
+				if m.Card != "" {
+					return m.Card
+				}
+				return m.Nickname
+			}
+		}
+	}
+	card, nick := g.GetGroupMemberInfo(tctx, groupID, userID)
+	if card != "" {
+		return card
+	}
+	return nick
+}
+
+// GetForwardMsg 查询合并转发消息节点（兼容 NapCat id / message_id 字段），供入站自动展开。
+func (g *OneBotGateway) GetForwardMsg(ctx context.Context, forwardID string) ([]map[string]any, error) {
+	forwardID = strings.TrimSpace(forwardID)
+	if forwardID == "" {
+		return nil, fmt.Errorf("empty forward id")
+	}
+	resp, err := g.Call(ctx, "get_forward_msg", map[string]any{
+		"id":         forwardID,
+		"message_id": forwardID,
+	}, 12*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return nil, fmt.Errorf("get_forward_msg failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	}
+	if resp.Data == nil {
+		return nil, nil
+	}
+	rawList, ok := resp.Data["messages"]
+	if !ok || rawList == nil {
+		rawList = resp.Data["message"]
+	}
+	b, err := json.Marshal(rawList)
+	if err != nil {
+		return nil, err
+	}
+	var nodes []map[string]any
+	if err := json.Unmarshal(b, &nodes); err != nil {
+		return nil, err
+	}
+	return nodes, nil
+}
+
 // SendStickerByTag 满足 sender.Transport 接口：经双池表情包管理器选图后以 base64 发送。
 func (g *OneBotGateway) SendStickerByTag(ctx context.Context, chatID, mode, rawTag, fullText string) error {
 	if g.StickerResolver == nil {

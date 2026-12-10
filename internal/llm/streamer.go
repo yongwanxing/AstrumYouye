@@ -181,6 +181,20 @@ func (s *FirstSentenceStreamer) Reset() {
 	}
 }
 
+// HardReset 在工具调用轮次结束（阶段性台词已发完/落盘）后彻底复位流式状态，
+// 让下一轮工具结果收口重新拥有干净的首句流式窗口，绝不误扣后续气泡额度。
+func (s *FirstSentenceStreamer) HardReset() {
+	s.wg.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.buf.Reset()
+	s.blocked = false
+	s.committed = ""
+	s.sentSentence = ""
+	s.sentAt = time.Time{}
+	s.sendErr = nil
+}
+
 func (s *FirstSentenceStreamer) OnDelta(ctx context.Context, delta string) {
 	if delta == "" {
 		return

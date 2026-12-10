@@ -18,6 +18,7 @@ import (
 	chatctx "AstrumYouye/internal/context"
 	"AstrumYouye/internal/embed"
 	"AstrumYouye/internal/gateway"
+	"AstrumYouye/internal/llm"
 	"AstrumYouye/internal/memory"
 )
 
@@ -499,5 +500,132 @@ func TestImageIndexRegisterFileAndIsolation(t *testing.T) {
 	recent := store.ListRecent("G_A", 5)
 	if len(recent) != 1 || recent[0].Tag != "[img:001]" || recent[0].Source != "画图生成" {
 		t.Fatalf("unexpected ListRecent: %+v", recent)
+	}
+}
+
+func TestRunLoopHooksSamplingToolThoughtSkipMidTurnAndForceRetry(t *testing.T) {
+	if !PromisesDrawing("这就给你画一张可爱的猫猫图！") || PromisesDrawing("人家才不画呢") {
+		t.Fatalf("PromisesDrawing regex mismatch")
+	}
+
+	// 1. 验证采样参数注入 + 阶段性台词实时派发 + generate_image 轮次跳过中途合并
+	var gotTemp, gotTopP float64
+	round := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if v, ok := body["temperature"].(float64); ok && round == 0 {
+			gotTemp = v
+		}
+		if v, ok := body["top_p"].(float64); ok && round == 0 {
+			gotTopP = v
+		}
+		round++
+		w.Header().Set("Content-Type", "application/json")
+		if round == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "画板开工啦，等我一下下哦～",
+						"tool_calls": []map[string]any{{
+							"id":   "call_draw_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "generate_image",
+								"arguments": `{"prompt":"cat"}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "画好啦，主人快看看！(✧ω✧)"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.API.LLMBaseURL = srv.URL
+	cfg.API.LLMAPIKey = "sk-test"
+	cfg.Model.LLM = "deepseek-chat"
+	client := llm.NewClient(cfg)
+
+	reg := NewRegistry()
+	reg.Register(Spec{
+		Name: "generate_image",
+		Handler: func(_ context.Context, _ ToolContext, _ string) ToolResult {
+			return ToolResult{Success: true, Content: "图片已生成"}
+		},
+	})
+
+	midTurnCalled := false
+	var sentThought string
+	res, usedTools, err := RunLoopWithHooks(
+		context.Background(), client, reg,
+		ToolContext{ChatID: "G_TEST", Mode: "group"},
+		[]llm.ChatMessage{{Role: "user", Content: "画一张图"}},
+		4, nil,
+		LoopHooks{
+			ForceReply: true,
+			OnMidTurnDrain: func() string {
+				midTurnCalled = true
+				return "别人插嘴聊别的事"
+			},
+			OnToolThought: func(toSend, _ string) {
+				sentThought = toSend
+			},
+		},
+	)
+	if err != nil || !usedTools || res == nil {
+		t.Fatalf("unexpected RunLoopWithHooks result: res=%+v used=%v err=%v", res, usedTools, err)
+	}
+	if gotTemp != 0.9 || gotTopP != 0.8 {
+		t.Fatalf("expected temperature=0.9 top_p=0.8, got temp=%v top_p=%v", gotTemp, gotTopP)
+	}
+	if sentThought != "画板开工啦，等我一下下哦～" {
+		t.Fatalf("expected real-time tool thought sent, got %q", sentThought)
+	}
+	if midTurnCalled {
+		t.Fatalf("expected generate_image round to skip mid-turn drain to avoid topic derail")
+	}
+
+	// 2. 验证强呼收到 [SKIP] 时自动重试并返回正面回答
+	skipCalls := 0
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		skipCalls++
+		w.Header().Set("Content-Type", "application/json")
+		ans := "[SKIP]"
+		if skipCalls >= 2 {
+			ans = "在呢在呢，主人叫人家干嘛呀 (✧ω✧)"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": ans},
+			}},
+		})
+	}))
+	defer srv2.Close()
+
+	cfg2 := config.Default()
+	cfg2.API.LLMBaseURL = srv2.URL
+	cfg2.API.LLMAPIKey = "sk-test"
+	cfg2.Model.LLM = "gemini-4-hydrogen-xhigh"
+	res2, _, err2 := RunLoopWithHooks(
+		context.Background(), llm.NewClient(cfg2), NewRegistry(),
+		ToolContext{ChatID: "G_TEST", Mode: "group"},
+		[]llm.ChatMessage{{Role: "user", Content: "幽夜在吗"}},
+		2, nil,
+		LoopHooks{ForceReply: true},
+	)
+	if err2 != nil || skipCalls != 2 || !strings.Contains(res2.Content, "主人叫人家干嘛呀") {
+		t.Fatalf("expected force-reply anti-SKIP retry to succeed on attempt 2, calls=%d res=%+v err=%v", skipCalls, res2, err2)
 	}
 }

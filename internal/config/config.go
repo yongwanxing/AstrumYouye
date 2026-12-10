@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -524,22 +525,196 @@ func (c *Config) IsKnownBot(userID int64) bool {
 	return false
 }
 
-// MentionsOtherBot 检测消息是否在点名本群其他 bot（而非幽夜），避免插嘴其他 bot 的对话。
-func (c *Config) MentionsOtherBot(groupID, text string) bool {
+// IsBotSender 结合配置 QQ 表与显示名关键词（BOT / 机器人）识别机器人账号，1:1 对齐原版 listen_main._is_bot_sender_name。
+func (c *Config) IsBotSender(userID int64, displayName string) bool {
+	if c.IsKnownBot(userID) {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(displayName))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "bot") || strings.Contains(displayName, "机器人")
+}
+
+var (
+	botNameSplitRe   = regexp.MustCompile(`[（）()、,，/\s]+`)
+	botNameCoreRe    = regexp.MustCompile(`[（(\s]`)
+	otherBotAtCQRe   = regexp.MustCompile(`\[CQ:at,qq=(\d+|all)(?:,[^\]]*)?\]`)
+	otherBotAtNameRe = regexp.MustCompile(`\[CQ:at,qq=(\d+|all),name=([^\],]+)`)
+	botCallPrefixRe  = regexp.MustCompile(`(让|请|叫|喊|找|麻烦|求)\s*$`)
+	botCallVerbRe    = regexp.MustCompile(`(生成|画|做|写|查|找|帮我|给我|帮忙|弄|改|翻译|总结|修|跑|执行|整理|算|看看|试试)`)
+)
+
+// ExpandGroupBotNames 将本群 bots 列表按括号/分隔符拆出全部别名（如 "yuzi（柚子）" -> ["yuzi", "柚子"]），排除自身和过短碎片。
+func (c *Config) ExpandGroupBotNames(groupID string) []string {
 	gm, ok := c.Target.GroupMembers[groupID]
-	if !ok || len(gm.Bots) == 0 || strings.TrimSpace(text) == "" {
+	if !ok || len(gm.Bots) == 0 {
+		return nil
+	}
+	selfLow := strings.ToLower(strings.TrimSpace(c.RobotName))
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range gm.Bots {
+		for _, part := range botNameSplitRe.Split(raw, -1) {
+			part = strings.TrimSpace(part)
+			if len([]rune(part)) < 2 {
+				continue
+			}
+			low := strings.ToLower(part)
+			if low == selfLow || seen[low] {
+				continue
+			}
+			seen[low] = true
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// MentionsOtherBot 检测消息是否提到本群其他 bot 的任一别名（含括号拆词），避免插嘴其他 bot 的对话。
+func (c *Config) MentionsOtherBot(groupID, text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	aliases := c.ExpandGroupBotNames(groupID)
+	if len(aliases) == 0 {
 		return false
 	}
 	low := strings.ToLower(text)
-	selfLow := strings.ToLower(strings.TrimSpace(c.RobotName))
-	for _, botName := range gm.Bots {
-		bn := strings.ToLower(strings.TrimSpace(botName))
-		if bn == "" || bn == selfLow {
-			continue
-		}
-		if strings.Contains(low, bn) {
+	for _, alias := range aliases {
+		if strings.Contains(low, strings.ToLower(alias)) {
 			return true
 		}
+	}
+	return false
+}
+
+// isOtherBotAtTarget 判断被 @ 的 QQ/显示名是否指向本群其他 bot（@普通群友或 @自己 返回 false）。
+func (c *Config) isOtherBotAtTarget(groupID, qqStr, displayName string) bool {
+	qqStr = strings.TrimSpace(qqStr)
+	if qqStr == "" || strings.EqualFold(qqStr, "all") {
+		return false
+	}
+	if qq, err := strconv.ParseInt(qqStr, 10, 64); err == nil {
+		if c.Connection.QQ > 0 && qq == c.Connection.QQ {
+			return false
+		}
+		if c.IsKnownBot(qq) {
+			return true
+		}
+	}
+	low := strings.ToLower(strings.TrimSpace(displayName))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "bot") || strings.Contains(displayName, "机器人") {
+		return true
+	}
+	core := strings.TrimSpace(botNameCoreRe.Split(low, 2)[0])
+	for _, alias := range c.ExpandGroupBotNames(groupID) {
+		al := strings.ToLower(alias)
+		if low == al || (core != "" && core == al) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCallingOtherBot 1:1 复刻 engine_decision._is_calling_other_bot：检测 @其他bot 或带命令前缀/动词点名其他 bot。
+func (c *Config) isCallingOtherBot(groupID, rawText string, rawSegs json.RawMessage) bool {
+	// 1. 检查结构化 at 段（优先）或 CQ:at
+	type atSeg struct {
+		Type string         `json:"type"`
+		Data map[string]any `json:"data"`
+	}
+	var segs []atSeg
+	checkedSegAt := false
+	if len(rawSegs) > 0 && json.Unmarshal(rawSegs, &segs) == nil {
+		for _, s := range segs {
+			if s.Type != "at" {
+				continue
+			}
+			checkedSegAt = true
+			qqStr := strings.TrimSpace(fmt.Sprint(s.Data["qq"]))
+			nameStr := ""
+			if v, ok := s.Data["name"]; ok && v != nil {
+				nameStr = strings.TrimSpace(fmt.Sprint(v))
+			}
+			if c.isOtherBotAtTarget(groupID, qqStr, nameStr) {
+				return true
+			}
+		}
+	}
+	if !checkedSegAt && strings.Contains(rawText, "[CQ:at,") {
+		names := map[string]string{}
+		for _, m := range otherBotAtNameRe.FindAllStringSubmatch(rawText, -1) {
+			if len(m) >= 3 {
+				names[m[1]] = m[2]
+			}
+		}
+		for _, m := range otherBotAtCQRe.FindAllStringSubmatch(rawText, -1) {
+			if len(m) >= 2 && c.isOtherBotAtTarget(groupID, m[1], names[m[1]]) {
+				return true
+			}
+		}
+	}
+
+	// 2. 检查“让/请/叫/喊/找/麻烦/求 + 别名”或“别名 + 动词（排除 得的了着过 描写态）”
+	low := strings.ToLower(rawText)
+	runes := []rune(low)
+	for _, alias := range c.ExpandGroupBotNames(groupID) {
+		alRunes := []rune(strings.ToLower(alias))
+		if len(alRunes) == 0 {
+			continue
+		}
+		for pos := 0; pos+len(alRunes) <= len(runes); pos++ {
+			match := true
+			for k := range alRunes {
+				if runes[pos+k] != alRunes[k] {
+					match = false
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+			bStart := pos - 8
+			if bStart < 0 {
+				bStart = 0
+			}
+			before := string(runes[bStart:pos])
+			if botCallPrefixRe.MatchString(before) {
+				return true
+			}
+			aEnd := pos + len(alRunes) + 8
+			if aEnd > len(runes) {
+				aEnd = len(runes)
+			}
+			after := string(runes[pos+len(alRunes) : aEnd])
+			for _, loc := range botCallVerbRe.FindAllStringIndex(after, -1) {
+				tail := after[loc[1]:]
+				if tail != "" {
+					firstTail := []rune(tail)[0]
+					if strings.ContainsRune("得的了着过", firstTail) {
+						continue
+					}
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// MessageTargetsOtherBot 1:1 复刻 engine_decision._message_targets_other_bot：
+// 判断单条消息是否在叫/提到本群其他 bot（白名单 bot 仅明确使唤第三方 bot 才算）。
+func (c *Config) MessageTargetsOtherBot(groupID, rawText string, rawSegs json.RawMessage, isWhitelistedBot bool) bool {
+	if c.isCallingOtherBot(groupID, rawText, rawSegs) {
+		return true
+	}
+	if !isWhitelistedBot && c.MentionsOtherBot(groupID, rawText) {
+		return true
 	}
 	return false
 }

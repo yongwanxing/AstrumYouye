@@ -35,6 +35,22 @@ func (m *mockOneBotFetcher) GetGroupFileURL(_ context.Context, _ int64, _ string
 	return "", nil
 }
 
+func (m *mockOneBotFetcher) GetForwardMsg(_ context.Context, forwardID string) ([]map[string]any, error) {
+	if forwardID != "fwd_888" {
+		return nil, nil
+	}
+	return []map[string]any{
+		{
+			"sender":  map[string]any{"card": "群友甲"},
+			"message": []map[string]any{{"type": "text", "data": map[string]any{"text": "合并转发第一条内容"}}},
+		},
+		{
+			"nickname": "群友乙",
+			"content":  "合并转发第二条内容",
+		},
+	}, nil
+}
+
 func TestExtractInboundBundleReplyWithVideo(t *testing.T) {
 	segs, _ := json.Marshal([]map[string]any{
 		{"type": "reply", "data": map[string]any{"id": "777"}},
@@ -46,5 +62,17 @@ func TestExtractInboundBundleReplyWithVideo(t *testing.T) {
 	}
 	if len(bundle.Media) != 1 || bundle.Media[0].Kind != "video" || len(bundle.Media[0].Data) == 0 {
 		t.Fatalf("expected 1 extracted video from quoted reply, got %+v", bundle.Media)
+	}
+}
+
+func TestExtractInboundBundleAutoExpandForward(t *testing.T) {
+	segs, _ := json.Marshal([]map[string]any{
+		{"type": "forward", "data": map[string]any{"id": "fwd_888"}},
+	})
+	bundle := ExtractInboundBundle(context.Background(), &mockOneBotFetcher{}, 100001, "[CQ:forward,id=fwd_888]", segs, 4, 18)
+	if !strings.Contains(bundle.ExtraNote, "自动展开的合并转发") ||
+		!strings.Contains(bundle.ExtraNote, "群友甲：合并转发第一条内容") ||
+		!strings.Contains(bundle.ExtraNote, "群友乙：合并转发第二条内容") {
+		t.Fatalf("expected auto-expanded forward content, got %q", bundle.ExtraNote)
 	}
 }

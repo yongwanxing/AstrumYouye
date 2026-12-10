@@ -138,3 +138,40 @@ func TestKaomojiAntiRepeatHint(t *testing.T) {
 		t.Fatalf("expected kaomoji variety hint, got: %s", last)
 	}
 }
+
+func TestBuildMessagesWithAttachmentsAndForceReply(t *testing.T) {
+	a := NewAssembler(4000, 0.65)
+	msgs, refs := a.BuildMessagesWithAttachments(AssembleInput{
+		ChatID:       "G_VISION",
+		StaticSystem: "静态人设",
+		History: []HistoryEntry{
+			{Role: "user", Content: "纯文字消息"},
+			{Role: "assistant", Content: "回复1"},
+			{
+				Role:    "user",
+				Content: "上轮发的图片 [img:003]",
+				ImageAttachments: []ImageAttachment{
+					{Index: "003", Path: "/tmp/img003.png"},
+				},
+			},
+		},
+		CurrentText: "幽夜我也想看你画这样",
+		ForceReply:  true,
+	})
+	if len(refs) != 1 || refs[0].MessageIndex != 3 || len(refs[0].Attachments) != 1 || refs[0].Attachments[0].Index != "003" {
+		t.Fatalf("expected exact MessageIndex=3 for historical image turn, got %+v", refs)
+	}
+	if !strings.Contains(fmt.Sprint(msgs[refs[0].MessageIndex].Content), "上轮发的图片") {
+		t.Fatalf("MessageIndex mismatch: %v", msgs[refs[0].MessageIndex].Content)
+	}
+	lastTxt := fmt.Sprint(msgs[len(msgs)-1].Content)
+	if !strings.Contains(lastTxt, "【强制回复】") || !strings.Contains(lastTxt, "绝不许输出 [SKIP]") {
+		t.Fatalf("expected force reply constraint inside current message, got: %s", lastTxt)
+	}
+	// 确认仍只有 index 0 唯一静态 system，不破坏 KV Cache
+	for i := 1; i < len(msgs); i++ {
+		if msgs[i].Role == "system" {
+			t.Fatalf("unexpected non-zero system message at %d", i)
+		}
+	}
+}

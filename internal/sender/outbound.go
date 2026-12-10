@@ -12,21 +12,35 @@ import (
 )
 
 var (
-	layoutTagRe = regexp.MustCompile(`(?is)<\s*layout\s*>.*?</\s*layout\s*>`)
-	skipReplyRe = regexp.MustCompile(`(?i)^\s*(?:<\s*skip\s*/?\s*>|[\[［【]\s*skip\s*[\]］】])\s*$`)
-	memeSplitRe = regexp.MustCompile(`(?s)(\[MEME:.*?\])`)
-	memeFullRe  = regexp.MustCompile(`(?s)^\[MEME:(.+?)\]$`)
+	layoutTagRe       = regexp.MustCompile(`(?is)<\s*layout\s*>.*?</\s*layout\s*>`)
+	layoutBracketRe   = regexp.MustCompile(`(?is)[\[［【]\s*layout\s*[\]］】].*?[\[［【]\s*/\s*layout\s*[\]］】]`)
+	fullwidthMemeRe   = regexp.MustCompile(`(?s)[【［〔]\s*(?i:meme)\s*[:：]\s*(.+?)\s*[】］〕]`)
+	skipReplyRe       = regexp.MustCompile(`(?i)^\s*\W{0,3}\s*(?:<\s*skip\s*/?\s*>|[\[［【〔]\s*skip\s*[\]］】〕])`)
+	memeSplitRe       = regexp.MustCompile(`(?s)(\[MEME:.*?\])`)
+	memeFullRe        = regexp.MustCompile(`(?s)^\[MEME:(.+?)\]$`)
 )
 
-// CleanVisibleReply 剥离 <layout> 内部思考块并规整空白。
+// NormalizeReplyMarkup 规整模型偶发写错的全角表情包括号（如【MEME:...】）与错括号布局块。
+func NormalizeReplyMarkup(raw string) string {
+	s := fullwidthMemeRe.ReplaceAllString(raw, "[MEME:$1]")
+	s = layoutBracketRe.ReplaceAllString(s, "")
+	return s
+}
+
+// CleanVisibleReply 剥离 <layout> 内部思考块、归一化全角表情包标签并规整空白。
 func CleanVisibleReply(raw string) string {
-	s := layoutTagRe.ReplaceAllString(raw, "")
+	s := NormalizeReplyMarkup(raw)
+	s = layoutTagRe.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.TrimSpace(s)
 }
 
 func IsSkipReply(text string) bool {
-	return skipReplyRe.MatchString(strings.TrimSpace(text))
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	return skipReplyRe.MatchString(t)
 }
 
 // Transport 抽象发送通道（对接 OneBot Gateway，便于单测 mock）。
@@ -63,6 +77,9 @@ type sendItem struct {
 func (s *OutboundSender) SendReply(ctx context.Context, p SendParams) (skipped bool, err error) {
 	answer := CleanVisibleReply(p.RawAnswer)
 	if p.Mode != "private" && p.Mode != "master_private" && IsSkipReply(answer) {
+		if p.ForceReply {
+			log.Printf("[Sender] [%s] 警告：被直接点名且重试后模型仍返回 [SKIP]，本轮保持沉默不敷衍", p.ChatID)
+		}
 		return true, nil
 	}
 	if answer == "" {

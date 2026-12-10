@@ -35,11 +35,18 @@ type chatState struct {
 	bufMu        sync.Mutex
 	buffer       []IncomingMessage
 	pendingForce bool
+	firstAt      time.Time
+	firstForceAt time.Time
 	timer        *time.Timer
 	gen          uint64
 }
 
-// DebounceQueue 实现智能排队（强呼短合并 + 闲聊完整防抖 + 批次强呼继承 + 空缓冲防重入）。
+const (
+	debounceMaxNormalBatch = 12
+	debounceMaxForceBatch  = 8
+)
+
+// DebounceQueue 实现智能排队（强呼短合并 + 闲聊完整防抖 + 防无限延期上限 + 破冰防吞消息 + 空缓冲防重入）。
 type DebounceQueue struct {
 	NormalDelay time.Duration
 	ForceDelay  time.Duration
@@ -69,17 +76,101 @@ func (q *DebounceQueue) state(chatID string) *chatState {
 	return st
 }
 
+// ClearBuffer 清空指定会话待发缓冲并停止防抖定时器（如主人执行 /关闭 时调用）。
+func (q *DebounceQueue) ClearBuffer(chatID string) {
+	if q == nil || chatID == "" {
+		return
+	}
+	st := q.state(chatID)
+	st.bufMu.Lock()
+	defer st.bufMu.Unlock()
+	st.buffer = nil
+	st.pendingForce = false
+	st.firstAt = time.Time{}
+	st.firstForceAt = time.Time{}
+	if st.timer != nil {
+		st.timer.Stop()
+		st.timer = nil
+	}
+	st.gen++
+}
+
+// HasPending 返回指定会话当前缓冲里是否有尚未消费的新消息。
+func (q *DebounceQueue) HasPending(chatID string) bool {
+	if q == nil || chatID == "" {
+		return false
+	}
+	st := q.state(chatID)
+	st.bufMu.Lock()
+	defer st.bufMu.Unlock()
+	return len(st.buffer) > 0
+}
+
+func (q *DebounceQueue) maxNormalWait() time.Duration {
+	if q.NormalDelay <= 0 {
+		return 0
+	}
+	if q.NormalDelay >= 10*time.Second {
+		return q.NormalDelay + 15*time.Second
+	}
+	return q.NormalDelay * 2
+}
+
+func (q *DebounceQueue) maxForceWait() time.Duration {
+	if q.ForceDelay <= 0 {
+		return 0
+	}
+	return q.ForceDelay * 3
+}
+
 // Enqueue 入队一条消息并按批次性质启动/重置防抖定时器。
 // 关键保证：
 // 1. 第一条强呼消息（Called/forceReply=true）记下 pendingForce=true，走 ForceDelay（如 1.8s）；
 // 2. 窗口内紧随其后的补充句（即使未重复叫名字）自动继承 forceReply=true 且维持短窗口合并成 1 轮，
 //    绝不降级成 32s 也不拆成两轮；
-// 3. 拿到群锁消费缓冲瞬间清空 pendingForce，绝不泄漏到下一轮普通闲聊。
+// 3. 防无限延期（Starvation）：活跃群连续发言最多等到 maxWait（或满 12 条/强呼满 8 条）必定放行；
+// 4. 破冰绝不吞噬缓冲里的真人消息：若缓冲非空则直接放弃本次破冰，不影响原定时器；
+// 5. 拿到群锁消费缓冲瞬间清空 pendingForce，绝不泄漏到下一轮普通闲聊。
 func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatID, mode string, debounce, forceReply, iceBreak bool) {
 	st := q.state(chatID)
 	st.bufMu.Lock()
 
+	// 破冰专用防护：只要缓冲里已经有待处理消息，说明群里并不安静，立刻放弃破冰，绝不停掉用户消息定时器
+	if iceBreak && msg == nil {
+		if len(st.buffer) > 0 {
+			st.bufMu.Unlock()
+			return
+		}
+		st.bufMu.Unlock()
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					_ = r
+				}
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			st.bufMu.Lock()
+			hasLive := len(st.buffer) > 0
+			st.bufMu.Unlock()
+			if hasLive {
+				// 等锁期间来了真消息，安静退让，绝不吞掉 buffer
+				return
+			}
+			if q.Handler != nil {
+				log.Printf("[Debounce] [%s] 触发破冰 | mode=%s", chatID, mode)
+				q.Handler(ctx, chatID, mode, nil, false, true)
+			}
+		}()
+		return
+	}
+
+	now := time.Now()
 	hasMsg := msg != nil
+	wasEmpty := len(st.buffer) == 0
 	if hasMsg {
 		merged := false
 		// 1:1 还原 Python session_pipeline：同一人连续戳同一目标时合并为一条并累计 xN，防连戳刷屏
@@ -114,13 +205,21 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 			}
 			st.buffer = append(st.buffer, item)
 		}
+		if wasEmpty && len(st.buffer) > 0 {
+			st.firstAt = now
+		}
 	}
 	if len(st.buffer) == 0 {
 		st.pendingForce = false
+		st.firstAt = time.Time{}
+		st.firstForceAt = time.Time{}
 	}
 
 	effectiveForce := forceReply
 	if forceReply {
+		if !st.pendingForce {
+			st.firstForceAt = now
+		}
 		st.pendingForce = true
 		effectiveForce = true
 	} else if len(st.buffer) > 0 && st.pendingForce {
@@ -136,12 +235,33 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 		if q.NormalDelay > 0 && delay > q.NormalDelay {
 			delay = q.NormalDelay
 		}
+		if len(st.buffer) >= debounceMaxForceBatch {
+			delay = 0
+		} else if maxW := q.maxForceWait(); maxW > 0 && !st.firstForceAt.IsZero() {
+			rem := maxW - now.Sub(st.firstForceAt)
+			if rem <= 0 {
+				delay = 0
+			} else if rem < delay {
+				delay = rem
+			}
+		}
 	default:
 		delay = q.NormalDelay
+		if len(st.buffer) >= debounceMaxNormalBatch {
+			delay = 0
+		} else if maxW := q.maxNormalWait(); maxW > 0 && !st.firstAt.IsZero() {
+			rem := maxW - now.Sub(st.firstAt)
+			if rem <= 0 {
+				delay = 0
+			} else if rem < delay {
+				delay = rem
+			}
+		}
 	}
 
 	if st.timer != nil {
 		st.timer.Stop()
+		st.timer = nil
 	}
 	st.gen++
 	myGen := st.gen
@@ -170,6 +290,8 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 		st.buffer = nil
 		batchForce := effectiveForce || st.pendingForce
 		st.pendingForce = false
+		st.firstAt = time.Time{}
+		st.firstForceAt = time.Time{}
 		st.bufMu.Unlock()
 
 		// 空载保护：携带消息入队但缓冲已被前一轮合并消费完，直接退出不空跑
@@ -215,6 +337,8 @@ func (q *DebounceQueue) DrainMidTurn(chatID string) []IncomingMessage {
 	copy(out, st.buffer)
 	st.buffer = nil
 	st.pendingForce = false
+	st.firstAt = time.Time{}
+	st.firstForceAt = time.Time{}
 	if st.timer != nil {
 		st.timer.Stop()
 		st.timer = nil

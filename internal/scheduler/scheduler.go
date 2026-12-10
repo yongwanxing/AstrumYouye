@@ -68,6 +68,18 @@ func NewEngine(
 	gw *gateway.OneBotGateway,
 	testGroup int64,
 ) *Engine {
+	chats := map[string]*chatActivity{}
+	now := time.Now()
+	if cfg != nil {
+		for _, gid := range cfg.Target.Groups {
+			if gid > 0 {
+				chats[strconv.FormatInt(gid, 10)] = &chatActivity{
+					mode:      "group",
+					lastMsgAt: now,
+				}
+			}
+		}
+	}
 	return &Engine{
 		cfg:       cfg,
 		llm:       llmClient,
@@ -77,8 +89,25 @@ func NewEngine(
 		queue:     queue,
 		gw:        gw,
 		testGroup: testGroup,
-		chats:     map[string]*chatActivity{},
+		chats:     chats,
 	}
+}
+
+// TouchActivity 在每次收到真实群/私聊消息（无论幽夜是否开口）时刷新最后活跃时间，
+// 彻底防止「群里热聊但幽夜潜水 45 分钟后误以为冷场乱破冰」的隐形 Bug。
+func (e *Engine) TouchActivity(chatID, mode string) {
+	if e == nil || chatID == "" || strings.HasPrefix(chatID, "webui_sandbox") {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, ok := e.chats[chatID]
+	if !ok {
+		st = &chatActivity{mode: mode}
+		e.chats[chatID] = st
+	}
+	st.mode = mode
+	st.lastMsgAt = time.Now()
 }
 
 // RecordTurn 在每次真实回复完成后记录活跃时间与待归档轮次。
@@ -133,20 +162,30 @@ func (e *Engine) tickAutoDiary(ctx context.Context, now time.Time) {
 	type job struct {
 		chatID string
 		mode   string
-		turns  int
 	}
 	var ready []job
 	e.mu.Lock()
 	for cid, st := range e.chats {
-		if st.unarchived >= minTurns && now.Sub(st.lastMsgAt) >= time.Duration(idleSec)*time.Second {
-			ready = append(ready, job{chatID: cid, mode: st.mode, turns: st.unarchived})
-			st.unarchived = 0
+		if now.Sub(st.lastMsgAt) >= time.Duration(idleSec)*time.Second {
+			ready = append(ready, job{chatID: cid, mode: st.mode})
 		}
 	}
 	e.mu.Unlock()
 
 	for _, j := range ready {
-		hist, err := e.memory.GetHistory(j.chatID, min(j.turns*2+4, 60))
+		// 严格基于 SQLite 持久化未归档真实对话条数判断（重启不丢失，且按 user+assistant 总条数对齐原版）
+		unarchivedCount := e.memory.UnarchivedDialogueCount(j.chatID)
+		if unarchivedCount < minTurns {
+			continue
+		}
+		fetchLimit := minTurns * 2
+		if fetchLimit < 40 {
+			fetchLimit = 40
+		}
+		if fetchLimit > 80 {
+			fetchLimit = 80
+		}
+		hist, maxID, err := e.memory.GetUnarchivedDialogue(j.chatID, fetchLimit)
 		if err != nil || len(hist) < 4 {
 			continue
 		}
@@ -177,7 +216,8 @@ func (e *Engine) tickAutoDiary(ctx context.Context, now time.Time) {
 			SummaryTime: now.Format("2006-01-02 15:04"),
 			CreatedAt:   now.Unix(),
 		}); err == nil {
-			log.Printf("[AutoDiary] [%s] 自动归档日记成功 (scope=%s, %d 字)", j.chatID, scope, len([]rune(res.Content)))
+			_ = e.memory.MarkHistoryArchived(j.chatID, maxID)
+			log.Printf("[AutoDiary] [%s] 自动归档日记成功 (scope=%s, %d 条 -> %d 字)", j.chatID, scope, len(hist), len([]rune(res.Content)))
 		}
 	}
 }
@@ -191,7 +231,7 @@ func (e *Engine) tickIceBreak(ctx context.Context, now time.Time) {
 		return
 	}
 	const quietThreshold = 45 * time.Minute
-	const iceCooldown = 3 * time.Hour
+	const baseIceCooldown = 3 * time.Hour
 
 	e.mu.Lock()
 	var targets []string
@@ -202,7 +242,19 @@ func (e *Engine) tickIceBreak(ctx context.Context, now time.Time) {
 		if e.memory != nil && !e.memory.IsGroupActive(cid) {
 			continue
 		}
-		if now.Sub(st.lastMsgAt) >= quietThreshold && now.Sub(st.lastIceAt) >= iceCooldown {
+		if e.queue.HasPending(cid) {
+			continue
+		}
+		failCnt := e.decision.IceBreakFailCount(cid)
+		// 连续 2 次破冰无人理睬则暂停，等有真人冒泡重置后再恢复
+		if failCnt >= 2 {
+			continue
+		}
+		cooldown := baseIceCooldown
+		if failCnt == 1 {
+			cooldown = baseIceCooldown * 2
+		}
+		if now.Sub(st.lastMsgAt) >= quietThreshold && now.Sub(st.lastIceAt) >= cooldown {
 			if e.gw != nil && e.gw.AllowSend != nil && !e.gw.AllowSend(cid, "group") {
 				continue
 			}

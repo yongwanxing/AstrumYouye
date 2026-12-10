@@ -16,12 +16,14 @@ const defaultStickerEmotions = "撒娇、吐槽、无语、生气、开心、委
 // Manager 加载并组装完整的幽夜人设提示词（100% 兼容 configs/prompt_overrides.json 与 data/sticker_emotions.json）。
 // 生成的 StaticSystem 在同一会话内逐字稳定，确保 Gemini/DeepSeek/OpenAI/Claude 全系 KV-Cache 命中率最大化。
 type Manager struct {
-	cfg        *config.Config
-	configDir  string
-	dataDir    string
-	mu         sync.RWMutex
-	overrides  map[string]string
-	customEmos []string
+	cfg           *config.Config
+	configDir     string
+	dataDir       string
+	mu            sync.RWMutex
+	overrides     map[string]string
+	customEmos    []string
+	loadedTools   []string
+	masterTools   []string
 }
 
 func NewManager(cfg *config.Config, configDir, dataDir string) *Manager {
@@ -33,6 +35,15 @@ func NewManager(cfg *config.Config, configDir, dataDir string) *Manager {
 	}
 	m.Reload()
 	return m
+}
+
+// SetLoadedTools 在启动注册完所有内置/MCP 工具后调用一次，固定注入静态前缀（不破坏 KV-Cache），
+// 防止模型幻觉“某个工具不存在或还没加载”。
+func (m *Manager) SetLoadedTools(groupTools, masterPrivateTools []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loadedTools = append([]string(nil), groupTools...)
+	m.masterTools = append([]string(nil), masterPrivateTools...)
 }
 
 func (m *Manager) Reload() {
@@ -137,6 +148,45 @@ func (m *Manager) BaseSetting() string {
 	)
 }
 
+// RulesAndToolsGuide 1:1 对齐原版 core/prompts.py 的静态工具导航与行为铁律，
+// 始终固定在 StaticSystem 前缀中，确保全模型 KV-Cache 命中率最大化。
+func (m *Manager) RulesAndToolsGuide(mode string) string {
+	m.mu.RLock()
+	toolList := m.loadedTools
+	if mode == "master_private" && len(m.masterTools) > 0 {
+		toolList = m.masterTools
+	}
+	m.mu.RUnlock()
+
+	loadedLine := ""
+	if len(toolList) > 0 {
+		loadedLine = "【当前已加载的工具】" + strings.Join(toolList, "、") + "。这些都是真实可用的，不要声称某个工具不存在或还没加载；拿不准先试一次，而不是猜。\n\n"
+	}
+
+	skipRule := ""
+	if mode == "group" {
+		skipRule = "\n【不想接话就直接跳过（[SKIP] 精准边界）】只有**明确在叫别人**时才跳过：点名了别的 bot/群友、@ 了别人，或明显是发给别的机器人的指令。普通闲聊、聊到你插得上话的事、或直接叫你/承接你上轮对话时，都正常回。明确该跳过时**只输出 `[SKIP]` 四个字符**，绝不要嘴上解释「不是在叫我」「人家就当没听见」。"
+	}
+
+	return "【规则与工具规范】\n" +
+		"【正文纪律】正文只写对人说的话：不要输出 [RADIO]/[VOICE]/[AUDIO] 等英文方括号标签（[SKIP] 和 [MEME:...] 除外）；不要把工具排查、思考草稿、「工具还没加载」等内心独白写进正文；盘算放进 <layout>。\n\n" +
+		loadedLine +
+		"【工具怎么选】\n" +
+		"· 查日记/回忆 → search_diary；记约定/心愿/待办 → update_notebook\n" +
+		"· 记群友喜好/忌口/生日/特征 → remember_user_profile；记本群专属黑话/梗 → record_group_jargon\n" +
+		"· 查群友/艾特某人 → list_group_members / at_group_member；戳一戳 → poke_user\n" +
+		"· 查 GitHub 用户/仓库 → github_search；查新闻/百科/实时信息 → search_web；读文章链接 → open_webpage；交互网页/截图 → web_browser\n" +
+		"· 点歌/找歌/查歌词/下载歌曲 → kg_search / kg_download / ncm_search\n" +
+		"· 画图/图生图/画群友自设 → generate_image（自己直接调，绝不派小女仆）；查最近图片短索引 → list_recent_images；发图片/音频/文件 → send_qq_file\n" +
+		"· 长内容/代码/对比表手账卡片 → send_markdown_card；生成群聊日报海报 → generate_group_poster\n" +
+		"· 天气 → get_weather；火车票 → query_train_tickets；地图 → amap_search；QQ 空间动态/点赞/评论 → qzone_*；定时提醒 → set_reminder；切换模型 → switch_model\n" +
+		"· 一条命令能查清的宿主状态/文件（仅限主人授权时）→ run_bash，不要派小女仆。\n\n" +
+		"【什么时候才派小女仆 & 小女仆铁律】小女仆是**最后手段**（仅用于多轮改代码、编译整套项目、批量处理大量文件、长时间后台工程）；搜资料/点歌/画图/发文件/读网页/查日记/一条 bash 命令都必须自己完成。要派任务必须在**同一轮立刻调用 `delegate_to_maid`**，不要只口头说「这就去安排」；被问进度前先调 `maid_task_status`。\n\n" +
+		"【画图铁律】只要说了「这就画/马上画/给你画一张/重新画」，必须在**同一轮立刻调用 `generate_image`**（不要光承诺不调工具）。如果主人或群友刚发了图说「按这个风格/照着这张/我也想看你这样的」，必须把对应 `[img:XXX]` 传进 `image_paths` 走图生图；画某位群友的自设形象时传 `target_user`。\n" +
+		skipRule + "\n\n" +
+		"【回忆与档案只是参考，不是定论】召回的【回忆】与【群友档案】只是过去片段或草稿，可能过时或带玩笑梗。若与眼前当前发言冲突，**以当前发言为准**；没检索到相关日记就坦白说记不清，绝不编造细节。"
+}
+
 func (m *Manager) BuildStaticSystem(chatID, mode string) string {
 	var body string
 	switch mode {
@@ -163,6 +213,7 @@ func (m *Manager) BuildStaticSystem(chatID, mode string) string {
 - **态度**：保持优雅又有点别扭的魅魔少女形象。`,
 				m.BaseSetting(), m.MaidSetting(), m.cfg.MasterName, m.StickerEmotionsText())
 		}
+		return strings.Join([]string{body, m.RulesAndToolsGuide(mode)}, "\n\n")
 	case "private":
 		if ov := m.getOverride("yuki_private"); ov != "" {
 			body = ov
@@ -181,6 +232,7 @@ func (m *Manager) BuildStaticSystem(chatID, mode string) string {
 - **长度**：尽量简短，除特殊情况外。`,
 				m.BaseSetting(), m.MaidSetting(), m.cfg.RobotName, m.StickerEmotionsText())
 		}
+		return strings.Join([]string{body, m.RulesAndToolsGuide(mode)}, "\n\n")
 	default:
 		if ov := m.getOverride("yuki_group"); ov != "" {
 			body = ov
@@ -215,9 +267,9 @@ func (m *Manager) BuildStaticSystem(chatID, mode string) string {
 		if note := m.cfg.GroupMembersNote(chatID); note != "" {
 			parts = append(parts, note)
 		}
+		parts = append(parts, m.RulesAndToolsGuide("group"))
 		return strings.Join(parts, "\n\n")
 	}
-	return body
 }
 
 // SummaryPrompt 用于群聊闲置后自动写日记总结。
