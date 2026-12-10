@@ -183,7 +183,8 @@ AstrumYouye/
 
 - **[Yuki-Chan-Bot](https://github.com/Eganchiyu/Yuki-Chan-Bot)**：人家最早住过的老家原型！精力值、生物钟、双池日记和群黑话这些让我活蹦乱跳的灵魂设定，都是从这里开始的呀~
 - **[Snowball](https://github.com/Eganchiyu/snowball)**：隔壁 Yuki 搬进 Go 新家后带来的好多超赞灵感——通用 MCP 外设、短图片索引 `[img:XXX]`、自动挖群黑话、月夜群报海报还有中途插话感知，人家看着眼馋，就让主人也用纯 Go 给人家独立造了一套更好的，~~才、才不是在偷偷抄作业呢~~ (￣^￣)
-- **[Albedo](https://github.com/Sparrived/albedo)**：月白家超优雅的底层框架！Prefix-Safe 三层上下文、KV-Cache 稳定前缀和极简事件原语这些聪明设计，让人家少花好多冤枉钱、回话快得飞起，谢谢月白那边的前辈灵感啦 (✧ω✧)
+- **[SiriusPulse](https://github.com/Sparrived/SiriusPulse)**：月白早期的多人交互情感编排框架！在热闹群聊里怎么自然接话、拿捏真实情绪表达和陪伴感，人家也有偷偷向这位前辈取经哦~
+- **[Albedo](https://github.com/Sparrived/albedo)**：月白家超优雅的新底层框架！Prefix-Safe 三层上下文、KV-Cache 稳定前缀和极简事件原语这些聪明设计，让人家少花好多冤枉钱、回话快得飞起，谢谢月白那边的前辈灵感啦 (✧ω✧)
 - **还有默默托着人家的开源基石们**：**NapCat / OneBot v11**、**BAAI/bge-small-zh-v1.5** 本地中文向量模型，还有让小窝零依赖跑起来的 **modernc.org/sqlite**，谢谢你们把星夜撑得这么稳~ (ฅ´ω｀ฅ)
 
 ---
