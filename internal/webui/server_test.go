@@ -155,4 +155,21 @@ func TestWebUIModelSwitchRedactionAndSandbox(t *testing.T) {
 	if recSB.Code != http.StatusOK || !strings.Contains(recSB.Body.String(), "收到：晚安幽夜") {
 		t.Fatalf("sandbox failed: %d %s", recSB.Code, recSB.Body.String())
 	}
+
+	// 4. QQ 空间自主开关接口（默认全部开启，POST 热切换立即生效并落盘）
+	reqQZGet := httptest.NewRequest(http.MethodGet, "/api/qzone/settings", nil)
+	reqQZGet.AddCookie(cookie)
+	recQZGet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recQZGet, reqQZGet)
+	if recQZGet.Code != http.StatusOK || !strings.Contains(recQZGet.Body.String(), `"auto_publish_mood":true`) {
+		t.Fatalf("qzone default settings should be enabled, got %d %s", recQZGet.Code, recQZGet.Body.String())
+	}
+
+	reqQZSet := httptest.NewRequest(http.MethodPost, "/api/qzone/settings", bytes.NewBufferString(`{"auto_publish_mood":false,"auto_comment_friends":false}`))
+	reqQZSet.AddCookie(cookie)
+	recQZSet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recQZSet, reqQZSet)
+	if recQZSet.Code != http.StatusOK || cfg.GetQZoneConfig().AutoPublishMood || cfg.GetQZoneConfig().AutoCommentFriends || !cfg.GetQZoneConfig().Enabled {
+		t.Fatalf("qzone live toggle failed: %d %s cfg=%+v", recQZSet.Code, recQZSet.Body.String(), cfg.GetQZoneConfig())
+	}
 }

@@ -139,6 +139,29 @@ func buildConfigSections() []ConfigSectionSchema {
 			},
 		},
 		{
+			ID: "qzone", Title: "QQ 空间自主动态", Subtitle: "由幽夜自己决定何时发说说、何时刷动态、要不要点赞与评论（默认开启，概览页支持免重启实时切换）。", Icon: "🌙",
+			Fields: []ConfigFieldSchema{
+				{Path: "qzone_monitor.enabled", Label: "启用 QQ 空间自主模式（总开关）", Type: "bool", Default: true},
+				{Path: "qzone_monitor.auto_publish_mood", Label: "自主决定主动发说说", Hint: "有感而发时自己发动态，深夜静默防打扰", Type: "bool", Default: true},
+				{Path: "qzone_monitor.auto_browse_feeds", Label: "自主刷好友空间动态", Type: "bool", Default: true},
+				{Path: "qzone_monitor.auto_like_friends", Label: "允许自主决定点赞", Type: "bool", Default: true},
+				{Path: "qzone_monitor.auto_comment_friends", Label: "允许自主决定评论", Type: "bool", Default: true},
+				{Path: "qzone_monitor.auto_reply_comments", Label: "自主回复自己说说的新评论", Type: "bool", Default: true},
+				{Path: "qzone_monitor.max_daily_posts", Label: "每日最多自主发说说", Type: "int", Default: 2, Unit: "条"},
+				{Path: "qzone_monitor.min_post_interval_hours", Label: "两次发说说最短间隔", Type: "int", Default: 4, Unit: "小时"},
+				{Path: "qzone_monitor.poll_interval", Label: "空间巡逻基准间隔", Type: "int", Default: 240, Unit: "秒"},
+			},
+		},
+		{
+			ID: "daily_poster", Title: "每日群聊日报海报", Subtitle: "每晚自动总结当日活跃群聊并渲染月夜群报海报（默认关闭，随时可手动点名预览）。", Icon: "🗞️",
+			Fields: []ConfigFieldSchema{
+				{Path: "daily_poster.enabled", Label: "启用每晚自动发群报", Type: "bool", Default: false},
+				{Path: "daily_poster.time", Label: "定时发送时间 (HH:MM)", Type: "str", Default: "23:30"},
+				{Path: "daily_poster.min_messages", Label: "当日最低发言门槛", Type: "int", Default: 20, Unit: "条"},
+				{Path: "daily_poster.theme", Label: "默认配色主题 (gothic / cream)", Type: "str", Default: "gothic"},
+			},
+		},
+		{
 			ID: "search", Title: "外部搜索与状态感知", Subtitle: "配置高德地图、Tavily 联网搜索密钥，以及主人桌面状态按需拉取。", Icon: "🌐",
 			Fields: []ConfigFieldSchema{
 				{Path: "search.amap_api_key", Label: "高德地图 Key", Type: "str", Default: "", Secret: true},

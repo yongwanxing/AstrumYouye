@@ -78,6 +78,7 @@ type Deps struct {
 	OnBlacklistReload func()
 	OnPromptsReload   func()
 	OnRestart         func()
+	QZoneStatus       func() map[string]any
 	TestGroup         int64
 	NoNapCat          bool
 }
@@ -182,6 +183,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/config/raw", s.requireAuth(s.handleConfigRaw))
 	s.mux.HandleFunc("/api/config/schema", s.requireAuth(s.handleConfigSchema))
 	s.mux.HandleFunc("/api/config/structured", s.requireAuth(s.handleConfigStructured))
+	s.mux.HandleFunc("/api/qzone/settings", s.requireAuth(s.handleQZoneSettings))
 	s.mux.HandleFunc("/api/theme", s.handleTheme)
 	s.mux.HandleFunc("/api/account", s.requireAuth(s.handleAccount))
 	s.mux.HandleFunc("/api/account/password", s.requireAuth(s.handleChangePassword))
@@ -418,6 +420,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"diaries":            memStats.Diaries,
 		"stickers":           memStats.Stickers,
 		"user_profiles":      memStats.Profiles,
+		"qzone":              s.qzonePayload(),
 		"upcoming_birthdays": 0,
 		"chats":              len(mergedChats),
 		"messages":           totalMsgs,
@@ -1950,9 +1953,162 @@ func (s *Server) handleConfigStructured(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	// 若包含 qzone_monitor 开关改动，立刻同步热生效到内存
+	s.syncLiveQZoneFromMap(merged)
 	s.configDirty = true
 	log.Printf("[WebUI] 结构化配置已保存（备份 backups/%s），重启后生效", bak)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存，重启后生效（备份 backups/" + bak + "）"})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存（空间自主开关已立即生效，其余项重启后生效；备份 backups/" + bak + "）"})
+}
+
+func (s *Server) qzonePayload() map[string]any {
+	if s.deps.QZoneStatus != nil {
+		if snap := s.deps.QZoneStatus(); snap != nil {
+			return snap
+		}
+	}
+	return map[string]any{
+		"config":            s.deps.Config.GetQZoneConfig(),
+		"posts_today":       0,
+		"last_poll_at":      "",
+		"last_post_at":      "",
+		"next_post_check_at": "",
+		"recent_self_posts": []string{},
+	}
+}
+
+func (s *Server) syncLiveQZoneFromMap(merged map[string]any) {
+	if s.deps.Config == nil {
+		return
+	}
+	cur := s.deps.Config.GetQZoneConfig()
+	if qm, ok := merged["qzone_monitor"].(map[string]any); ok {
+		if v, ok := qm["enabled"].(bool); ok {
+			cur.Enabled = v
+		}
+		if v, ok := qm["auto_publish_mood"].(bool); ok {
+			cur.AutoPublishMood = v
+		}
+		if v, ok := qm["auto_browse_feeds"].(bool); ok {
+			cur.AutoBrowseFeeds = v
+		}
+		if v, ok := qm["auto_like_friends"].(bool); ok {
+			cur.AutoLikeFriends = v
+		}
+		if v, ok := qm["auto_comment_friends"].(bool); ok {
+			cur.AutoCommentFriends = v
+		}
+		if v, ok := qm["auto_reply_comments"].(bool); ok {
+			cur.AutoReplyComments = v
+		}
+		if v, ok := asInt(qm["max_daily_posts"]); ok {
+			cur.MaxDailyPosts = v
+		}
+		if v, ok := asInt(qm["min_post_interval_hours"]); ok {
+			cur.MinPostIntervalHrs = v
+		}
+		if v, ok := asInt(qm["poll_interval"]); ok {
+			cur.PollInterval = v
+		}
+		s.deps.Config.SetQZoneConfig(cur)
+	}
+}
+
+func asInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case float64:
+		return int(x), true
+	default:
+		return 0, false
+	}
+}
+
+func (s *Server) handleQZoneSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		res := s.qzonePayload()
+		res["ok"] = true
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Enabled            *bool `json:"enabled"`
+		AutoPublishMood    *bool `json:"auto_publish_mood"`
+		AutoBrowseFeeds    *bool `json:"auto_browse_feeds"`
+		AutoLikeFriends    *bool `json:"auto_like_friends"`
+		AutoCommentFriends *bool `json:"auto_comment_friends"`
+		AutoReplyComments  *bool `json:"auto_reply_comments"`
+		MaxDailyPosts      *int  `json:"max_daily_posts"`
+		MinPostIntervalHrs *int  `json:"min_post_interval_hours"`
+		PollInterval       *int  `json:"poll_interval"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	cur := s.deps.Config.GetQZoneConfig()
+	if req.Enabled != nil {
+		cur.Enabled = *req.Enabled
+	}
+	if req.AutoPublishMood != nil {
+		cur.AutoPublishMood = *req.AutoPublishMood
+	}
+	if req.AutoBrowseFeeds != nil {
+		cur.AutoBrowseFeeds = *req.AutoBrowseFeeds
+	}
+	if req.AutoLikeFriends != nil {
+		cur.AutoLikeFriends = *req.AutoLikeFriends
+	}
+	if req.AutoCommentFriends != nil {
+		cur.AutoCommentFriends = *req.AutoCommentFriends
+	}
+	if req.AutoReplyComments != nil {
+		cur.AutoReplyComments = *req.AutoReplyComments
+	}
+	if req.MaxDailyPosts != nil {
+		cur.MaxDailyPosts = *req.MaxDailyPosts
+	}
+	if req.MinPostIntervalHrs != nil {
+		cur.MinPostIntervalHrs = *req.MinPostIntervalHrs
+	}
+	if req.PollInterval != nil {
+		cur.PollInterval = *req.PollInterval
+	}
+	s.deps.Config.SetQZoneConfig(cur)
+	live := s.deps.Config.GetQZoneConfig()
+
+	// 持久化写回 configs/config.yaml，确保重启后保持最新开关状态
+	if s.deps.ConfigPath != "" {
+		if raw, err := os.ReadFile(s.deps.ConfigPath); err == nil {
+			var merged map[string]any
+			if yaml.Unmarshal(raw, &merged) == nil && merged != nil {
+				setNestedMap(merged, "qzone_monitor.enabled", live.Enabled)
+				setNestedMap(merged, "qzone_monitor.poll_interval", live.PollInterval)
+				setNestedMap(merged, "qzone_monitor.auto_publish_mood", live.AutoPublishMood)
+				setNestedMap(merged, "qzone_monitor.auto_browse_feeds", live.AutoBrowseFeeds)
+				setNestedMap(merged, "qzone_monitor.auto_reply_comments", live.AutoReplyComments)
+				setNestedMap(merged, "qzone_monitor.auto_like_friends", live.AutoLikeFriends)
+				setNestedMap(merged, "qzone_monitor.auto_comment_friends", live.AutoCommentFriends)
+				setNestedMap(merged, "qzone_monitor.max_daily_posts", live.MaxDailyPosts)
+				setNestedMap(merged, "qzone_monitor.min_post_interval_hours", live.MinPostIntervalHrs)
+				if outBytes, merr := yaml.Marshal(merged); merr == nil {
+					_, _ = saveConfigYAMLWithBackup(s.deps.ProjectRoot, s.deps.ConfigPath, string(outBytes))
+				}
+			}
+		}
+	}
+	log.Printf("[WebUI] QQ 空间自主开关已热更新: enabled=%v publish=%v browse=%v like=%v comment=%v reply=%v",
+		live.Enabled, live.AutoPublishMood, live.AutoBrowseFeeds, live.AutoLikeFriends, live.AutoCommentFriends, live.AutoReplyComments)
+	res := s.qzonePayload()
+	res["ok"] = true
+	res["message"] = "QQ 空间自主开关已立即生效并保存"
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleTheme(w http.ResponseWriter, r *http.Request) {

@@ -13,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"AstrumYouye/internal/config"
+	"AstrumYouye/internal/gateway"
 )
 
 const (
@@ -101,6 +104,94 @@ func ensureQZoneCookieUin(cookies, uin string) string {
 	return c + strings.Join(extra, "; ")
 }
 
+// QZonePublishMood 封装纯 Go QQ 空间发说说（供 publish_qzone_mood 工具与后台自主发动态共用）。
+func QZonePublishMood(ctx context.Context, gw *gateway.OneBotGateway, cfg *config.Config, content string, visible int, safeImagePaths []string) error {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return fmt.Errorf("缺少说说内容")
+	}
+	if gw == nil {
+		return fmt.Errorf("网关未就绪")
+	}
+	if visible != 1 && visible != 4 {
+		visible = 1
+	}
+
+	cResp, err := gw.Call(ctx, "get_cookies", map[string]any{"domain": "user.qzone.qq.com"}, 10*time.Second)
+	if err != nil || (cResp.Status != "ok" && cResp.Retcode != 0) {
+		return fmt.Errorf("获取 QQ 空间 Cookie 失败：%v", err)
+	}
+	cookies := strings.TrimSpace(fmt.Sprint(cResp.Data["cookies"]))
+	kv := parseCookieKV(cookies)
+	pSkey := kv["p_skey"]
+	skey := kv["skey"]
+	if pSkey == "" {
+		return fmt.Errorf("QQ 空间 Cookie 缺少 p_skey")
+	}
+	gtk := computeQZoneGTK(pSkey)
+
+	lResp, err := gw.Call(ctx, "get_login_info", map[string]any{}, 10*time.Second)
+	if err != nil || (lResp.Status != "ok" && lResp.Retcode != 0) {
+		return fmt.Errorf("获取机器人登录 QQ 失败")
+	}
+	uin := formatAnyIDString(lResp.Data["user_id"])
+	if uin == "" && cfg != nil && cfg.Connection.QQ > 0 {
+		uin = strconv.FormatInt(cfg.Connection.QQ, 10)
+	}
+	if uin == "" {
+		return fmt.Errorf("无法解析机器人登录 QQ 号")
+	}
+	cookies = ensureQZoneCookieUin(cookies, uin)
+	referer := "https://user.qzone.qq.com/" + uin
+
+	var llocs, bos []string
+	for _, safePath := range safeImagePaths {
+		lloc, bo, err := uploadQZoneImage(ctx, safePath, cookies, gtk, uin, skey, pSkey)
+		if err != nil {
+			return fmt.Errorf("上传说说配图失败：%w", err)
+		}
+		llocs = append(llocs, lloc)
+		if bo != "" {
+			bos = append(bos, bo)
+		}
+	}
+
+	form := url.Values{
+		"syn_tweet_verson": {"1"}, "paramstr": {"1"}, "pic_template": {""},
+		"richtype": {""}, "richval": {""}, "special_url": {""}, "subrichtype": {""},
+		"pic_bo": {""}, "who": {"1"}, "con": {content},
+		"feedversion": {"1"}, "ver": {"1"}, "ugc_right": {strconv.Itoa(visible)},
+		"to_sign": {"0"}, "hostuin": {uin}, "code_version": {"1"},
+		"format": {"fs"}, "qzreferrer": {referer},
+	}
+	if len(llocs) > 0 {
+		parts := []string{""}
+		for _, ll := range llocs {
+			parts = append(parts, ll, ll, ll)
+		}
+		parts = append(parts, "", "0", "0", "", "0", "0")
+		form.Set("richtype", "1")
+		form.Set("subrichtype", "1")
+		form.Set("richval", strings.Join(parts, ","))
+		if len(bos) > 0 {
+			form.Set("pic_bo", strings.Join(bos, "\t"))
+		}
+	}
+
+	raw, err := postQZoneForm(ctx, fmt.Sprintf("%s?g_tk=%d", qzonePublishURL, gtk), form, cookies, referer)
+	if err != nil {
+		return fmt.Errorf("发布说说网络请求失败：%w", err)
+	}
+	res := parseQZoneJSONP(raw)
+	if res == nil {
+		return fmt.Errorf("QQ 空间返回解析失败")
+	}
+	if codeVal, ok := res["code"].(float64); ok && int(codeVal) == 0 {
+		return nil
+	}
+	return fmt.Errorf("说说发布失败：%v", res["message"])
+}
+
 // RegisterQZoneAndLifeTools 注册 QQ 空间发说说（支持纯文本+带图）、12306 火车票余票查询、手动群打卡与手动点赞工具。
 func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
 	// 1. publish_qzone_mood（1:1 复刻 modules/qzone/publisher.py）
@@ -134,37 +225,7 @@ func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
 			if vis != 1 && vis != 4 {
 				vis = 1
 			}
-
-			// 1. 经 NapCat 获取 QZone Cookie 与登录 QQ
-			cResp, err := deps.Gateway.Call(ctx, "get_cookies", map[string]any{"domain": "user.qzone.qq.com"}, 10*time.Second)
-			if err != nil || (cResp.Status != "ok" && cResp.Retcode != 0) {
-				return ToolResult{Success: false, Error: "qzone_cookie_failed", Content: fmt.Sprintf("获取 QQ 空间 Cookie 失败：%v", err)}
-			}
-			cookies := strings.TrimSpace(fmt.Sprint(cResp.Data["cookies"]))
-			kv := parseCookieKV(cookies)
-			pSkey := kv["p_skey"]
-			skey := kv["skey"]
-			if pSkey == "" {
-				return ToolResult{Success: false, Error: "missing_p_skey", Content: "QQ 空间 Cookie 缺少 p_skey"}
-			}
-			gtk := computeQZoneGTK(pSkey)
-
-			lResp, err := deps.Gateway.Call(ctx, "get_login_info", map[string]any{}, 10*time.Second)
-			if err != nil || (lResp.Status != "ok" && lResp.Retcode != 0) {
-				return ToolResult{Success: false, Error: "login_info_failed", Content: "获取机器人登录 QQ 失败"}
-			}
-			uin := formatAnyIDString(lResp.Data["user_id"])
-			if uin == "" && deps.Config != nil && deps.Config.Connection.QQ > 0 {
-				uin = strconv.FormatInt(deps.Config.Connection.QQ, 10)
-			}
-			if uin == "" {
-				return ToolResult{Success: false, Error: "missing_uin", Content: "无法解析机器人登录 QQ 号"}
-			}
-			cookies = ensureQZoneCookieUin(cookies, uin)
-			referer := "https://user.qzone.qq.com/" + uin
-
-			// 2. 如有附图，逐张上传到 QZone 相册
-			var llocs, bos []string
+			var safePaths []string
 			for _, rawP := range args.ImagePaths {
 				cand := strings.TrimSpace(rawP)
 				if deps.ImageStore != nil {
@@ -176,55 +237,16 @@ func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
 				if err != nil {
 					return ToolResult{Success: false, Error: "invalid_image", Content: "附图路径无效：" + err.Error()}
 				}
-				lloc, bo, err := uploadQZoneImage(ctx, safePath, cookies, gtk, uin, skey, pSkey)
-				if err != nil {
-					return ToolResult{Success: false, Error: "upload_failed", Content: "上传说说配图失败：" + err.Error()}
-				}
-				llocs = append(llocs, lloc)
-				if bo != "" {
-					bos = append(bos, bo)
-				}
+				safePaths = append(safePaths, safePath)
 			}
-
-			// 3. 发布说说
-			form := url.Values{
-				"syn_tweet_verson": {"1"}, "paramstr": {"1"}, "pic_template": {""},
-				"richtype": {""}, "richval": {""}, "special_url": {""}, "subrichtype": {""},
-				"pic_bo": {""}, "who": {"1"}, "con": {content},
-				"feedversion": {"1"}, "ver": {"1"}, "ugc_right": {strconv.Itoa(vis)},
-				"to_sign": {"0"}, "hostuin": {uin}, "code_version": {"1"},
-				"format": {"fs"}, "qzreferrer": {referer},
+			if err := QZonePublishMood(ctx, deps.Gateway, deps.Config, content, vis, safePaths); err != nil {
+				return ToolResult{Success: false, Error: "publish_failed", Content: err.Error()}
 			}
-			if len(llocs) > 0 {
-				parts := []string{""}
-				for _, ll := range llocs {
-					parts = append(parts, ll, ll, ll)
-				}
-				parts = append(parts, "", "0", "0", "", "0", "0")
-				form.Set("richtype", "1")
-				form.Set("subrichtype", "1")
-				form.Set("richval", strings.Join(parts, ","))
-				if len(bos) > 0 {
-					form.Set("pic_bo", strings.Join(bos, "\t"))
-				}
+			suffix := ""
+			if len(safePaths) > 0 {
+				suffix = fmt.Sprintf("（带 %d 张图）", len(safePaths))
 			}
-
-			raw, err := postQZoneForm(ctx, fmt.Sprintf("%s?g_tk=%d", qzonePublishURL, gtk), form, cookies, referer)
-			if err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "发布说说网络请求失败：" + err.Error()}
-			}
-			res := parseQZoneJSONP(raw)
-			if res == nil {
-				return ToolResult{Success: false, Error: "bad_response", Content: "QQ 空间返回解析失败"}
-			}
-			if codeVal, ok := res["code"].(float64); ok && int(codeVal) == 0 {
-				suffix := ""
-				if len(llocs) > 0 {
-					suffix = fmt.Sprintf("（带 %d 张图）", len(llocs))
-				}
-				return ToolResult{Success: true, Content: fmt.Sprintf("QQ 空间说说发布成功%s：%s", suffix, content)}
-			}
-			return ToolResult{Success: false, Error: "publish_failed", Content: fmt.Sprintf("说说发布失败：%v", res["message"])}
+			return ToolResult{Success: true, Content: fmt.Sprintf("QQ 空间说说发布成功%s：%s", suffix, content)}
 		},
 	})
 

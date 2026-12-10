@@ -141,6 +141,17 @@ button.danger:hover{
 }
 button.mini{padding:5px 10px;font-size:12px;border-radius:9px}
 button.icon-btn{padding:7px 9px}
+.qz-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px}
+.qz-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border:1px solid var(--line);border-radius:var(--radius-sm);background:rgba(255,255,255,.025)}
+.qz-item .qz-lbl{font-size:13px;font-weight:600;color:var(--text)}
+.qz-item .qz-sub{font-size:11.5px;color:var(--dim);margin-top:2px}
+.qz-switch{position:relative;display:inline-block;width:42px;height:24px;flex:none}
+.qz-switch input{opacity:0;width:0;height:0}
+.qz-slider{position:absolute;inset:0;cursor:pointer;border-radius:999px;background:rgba(255,255,255,.14);border:1px solid var(--line);transition:.22s var(--ease)}
+.qz-slider::before{content:"";position:absolute;height:16px;width:16px;left:3px;top:3px;border-radius:50%;background:var(--muted);transition:.22s var(--ease)}
+.qz-switch input:checked+.qz-slider{background:var(--ok-soft);border-color:rgba(123,201,160,.55)}
+.qz-switch input:checked+.qz-slider::before{transform:translateX(18px);background:var(--ok)}
+.qz-switch input:disabled+.qz-slider{opacity:.45;cursor:not-allowed}
 button:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none}
 button.spinning svg{animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -1058,6 +1069,54 @@ function renderGoCardsData(d){
   ];
 }
 
+function renderQZoneAutonomyHtml(d){
+  const q=d.qzone||{};
+  const c=q.config||{enabled:true,auto_publish_mood:true,auto_browse_feeds:true,auto_like_friends:true,auto_comment_friends:true,auto_reply_comments:true,max_daily_posts:2,min_post_interval_hours:4};
+  const masterOn=c.enabled!==false;
+  const items=[
+    ["enabled","总开关 · 空间自主模式","关闭后暂停一切后台发动态与巡逻",masterOn,false],
+    ["auto_publish_mood","自主发说说","她有感而发时自己发（无需提醒）",c.auto_publish_mood!==false,!masterOn],
+    ["auto_browse_feeds","自主刷好友空间","按自然节奏随机逛空间",c.auto_browse_feeds!==false,!masterOn],
+    ["auto_like_friends","自主决定点赞","由幽夜自己看心情点不点赞",c.auto_like_friends!==false,!masterOn],
+    ["auto_comment_friends","自主决定评论","有话想说才评，不想评就划走",c.auto_comment_friends!==false,!masterOn],
+    ["auto_reply_comments","自主回复评论","有人在她动态留言时自动回复",c.auto_reply_comments!==false,!masterOn],
+  ];
+  const recent=(q.recent_self_posts||[]).slice(-2).reverse();
+  const meta=`今日自主发 ${esc(q.posts_today??0)} / ${esc(c.max_daily_posts??2)} 条`
+    +(q.last_poll_at?` · 上次逛空间 ${esc(q.last_poll_at)}`:"")
+    +(q.last_post_at?` · 上次自发 ${esc(q.last_post_at)}`:"");
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <span class="muted small">${meta}</span>
+      <span class="badge ${masterOn?"ok":"bad"}">${masterOn?"自主生活开启中（实时生效）":"已暂停"}</span>
+    </div>
+    <div class="qz-grid">
+      ${items.map(([k,lbl,sub,checked,disabled])=>`
+        <div class="qz-item">
+          <div><div class="qz-lbl">${esc(lbl)}</div><div class="qz-sub">${esc(sub)}</div></div>
+          <label class="qz-switch"><input type="checkbox" ${checked?"checked":""} ${disabled?"disabled":""} onchange="toggleQZoneFlag('${k}',this.checked)"/><span class="qz-slider"></span></label>
+        </div>`).join("")}
+    </div>
+    ${recent.length?`<div class="muted small" style="margin-top:10px">最近自主发的说说：${recent.map(t=>`「${esc(t)}」`).join(" / ")}</div>`:""}`;
+}
+
+async function toggleQZoneFlag(key,val){
+  try{
+    const res=await api("/api/qzone/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({[key]:!!val})});
+    if(res&&res.ok){
+      toast(res.message||"已更新 QQ 空间开关","ok");
+      const box=el("ovQZone");
+      if(box)box.innerHTML=renderQZoneAutonomyHtml({qzone:res});
+    }else{
+      toast("更新失败："+(res?.error||""),"err");
+      refreshCurrent(true);
+    }
+  }catch(e){
+    toast("更新失败："+(e.message||""),"err");
+    refreshCurrent(true);
+  }
+}
+
 function renderGroupMoodHtml(d){
   const list=d.groups_mood||[];
   if(!list.length)return '<div class="muted small">暂无群聊活跃记录（收到群消息后自动显示各群精力、欲望与生物钟）</div>';
@@ -1099,6 +1158,7 @@ async function loadOverview(silent=false,seq=state.navSeq){
     goCards.forEach((c,i)=>{const v=el("ovGoV"+i);if(v)v.textContent=c.v;const s=el("ovGoS"+i);if(s)s.textContent=c.s});
     kpis.forEach(([v],i)=>{const n=el("ovKpiV"+i);if(n)n.textContent=String(v??0)});
     const hp=el("ovHealth");if(hp)hp.innerHTML=renderOverviewHealthHtml(d);
+    const qz=el("ovQZone");if(qz)qz.innerHTML=renderQZoneAutonomyHtml(d);
     const gm=el("ovGroupMood");if(gm)gm.innerHTML=renderGroupMoodHtml(d);
     const raw=el("ovRaw");if(raw)raw.textContent=JSON.stringify(d.health||{},null,2);
     return;
@@ -1127,6 +1187,10 @@ async function loadOverview(silent=false,seq=state.navSeq){
   <div class="card span-4">
     <div class="card-head"><h2>健康与调度</h2><span class="card-sub">实时状态</span></div>
     <div id="ovHealth">${renderOverviewHealthHtml(d)}</div>
+  </div>
+  <div class="card span-12">
+    <div class="card-head"><h2>🌙 QQ 空间自主动态与社交互动</h2><span class="card-sub">默认开启 · 幽夜自主决定何时发说说、何时刷动态与赞评 · 切换立即生效无需重启</span></div>
+    <div id="ovQZone">${renderQZoneAutonomyHtml(d)}</div>
   </div>
   <div class="card span-12">
     <div class="card-head"><h2>群聊精力、发言欲望与生物钟</h2><span class="card-sub">1:1 精力恢复 · 非线性活跃度 · Sigmoid 欲望</span></div>

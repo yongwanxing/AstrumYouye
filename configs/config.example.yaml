@@ -160,11 +160,15 @@ github_monitor:
   repos: []
 
 qzone_monitor:
-  enabled: false
+  enabled: true
   poll_interval: 240
+  auto_publish_mood: true
+  auto_browse_feeds: true
   auto_reply_comments: true
   auto_like_friends: true
-  auto_comment_friends: false
+  auto_comment_friends: true
+  max_daily_posts: 2
+  min_post_interval_hours: 4
 
 # 每日群聊日报海报（默认关闭自动定时推送；随时可让幽夜手动调用 generate_group_poster 预览）
 daily_poster:

@@ -780,7 +780,7 @@ func main() {
 	}
 	sched = scheduler.NewEngine(cfg, llmClient, memStore, promptMgr, decision, queue, gw, *testGroup)
 	sched.SetExtras(jargonMiner, imageStore, projectRoot)
-	qzoneMon := scheduler.NewQZoneMonitor(cfg, llmClient, promptMgr, gw, dataDir, *testGroup, isBlacklisted)
+	qzoneMon := scheduler.NewQZoneMonitor(cfg, llmClient, promptMgr, memStore, gw, dataDir, *testGroup, isBlacklisted)
 	log.Printf("[Tools] 已注册 %d 个内置/扩展工具", len(reg.OpenAISchemas()))
 
 	// 启动内嵌 Go Web 控制台
@@ -801,6 +801,17 @@ func main() {
 			ListenAddr:        *webuiAddr,
 			OnBlacklistReload: reloadBlacklist,
 			OnPromptsReload:   promptMgr.Reload,
+			QZoneStatus: func() map[string]any {
+				snap := qzoneMon.StatusSnapshot()
+				return map[string]any{
+					"config":             snap.Config,
+					"posts_today":        snap.PostsToday,
+					"last_poll_at":       snap.LastPollAt,
+					"last_post_at":       snap.LastPostAt,
+					"next_post_check_at": snap.NextPostCheckAt,
+					"recent_self_posts":  snap.RecentSelfPosts,
+				}
+			},
 			OnRestart: func() {
 				stop()
 				_ = memStore.Close()

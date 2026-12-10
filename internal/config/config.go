@@ -183,11 +183,15 @@ type GitHubMonitorConfig struct {
 }
 
 type QZoneMonitorConfig struct {
-	Enabled            bool `yaml:"enabled"`
-	PollInterval       int  `yaml:"poll_interval"`
-	AutoReplyComments  bool `yaml:"auto_reply_comments"`
-	AutoLikeFriends    bool `yaml:"auto_like_friends"`
-	AutoCommentFriends bool `yaml:"auto_comment_friends"`
+	Enabled            bool `yaml:"enabled" json:"enabled"`
+	PollInterval       int  `yaml:"poll_interval" json:"poll_interval"`
+	AutoPublishMood    bool `yaml:"auto_publish_mood" json:"auto_publish_mood"`
+	AutoBrowseFeeds    bool `yaml:"auto_browse_feeds" json:"auto_browse_feeds"`
+	AutoReplyComments  bool `yaml:"auto_reply_comments" json:"auto_reply_comments"`
+	AutoLikeFriends    bool `yaml:"auto_like_friends" json:"auto_like_friends"`
+	AutoCommentFriends bool `yaml:"auto_comment_friends" json:"auto_comment_friends"`
+	MaxDailyPosts      int  `yaml:"max_daily_posts" json:"max_daily_posts"`
+	MinPostIntervalHrs int  `yaml:"min_post_interval_hours" json:"min_post_interval_hours"`
 }
 
 type JargonConfig struct {
@@ -318,6 +322,17 @@ func Default() *Config {
 			MinMessages: 20,
 			Theme:       "gothic",
 		},
+		QZoneMonitor: QZoneMonitorConfig{
+			Enabled:            true,
+			PollInterval:       240,
+			AutoPublishMood:    true,
+			AutoBrowseFeeds:    true,
+			AutoReplyComments:  true,
+			AutoLikeFriends:    true,
+			AutoCommentFriends: true,
+			MaxDailyPosts:      2,
+			MinPostIntervalHrs: 4,
+		},
 		ReplyStyle: ReplyStyleConfig{
 			EchoEnabled:      true,
 			EchoMinHumans:    2,
@@ -398,6 +413,42 @@ func (c *Config) SetActiveProfile(profile string) {
 	} else {
 		c.activeProfile = "main"
 	}
+}
+
+// GetQZoneConfig 线程安全读取 QQ 空间自主动态与社交互动开关（支持 WebUI 运行时热切换）。
+func (c *Config) GetQZoneConfig() QZoneMonitorConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	q := c.QZoneMonitor
+	if q.PollInterval <= 0 {
+		q.PollInterval = 240
+	}
+	if q.MaxDailyPosts <= 0 {
+		q.MaxDailyPosts = 2
+	}
+	if q.MinPostIntervalHrs <= 0 {
+		q.MinPostIntervalHrs = 4
+	}
+	return q
+}
+
+// SetQZoneConfig 线程安全热更新 QQ 空间自主开关，WebUI 切换后无需重启立即生效。
+func (c *Config) SetQZoneConfig(next QZoneMonitorConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if next.PollInterval < 60 {
+		next.PollInterval = 240
+	}
+	if next.MaxDailyPosts < 0 {
+		next.MaxDailyPosts = 0
+	}
+	if next.MaxDailyPosts > 10 {
+		next.MaxDailyPosts = 10
+	}
+	if next.MinPostIntervalHrs < 1 {
+		next.MinPostIntervalHrs = 4
+	}
+	c.QZoneMonitor = next
 }
 
 // PrimaryAndBackupRoutes 按当前激活的 profile 返回 (首选线路, 备用线路)。
