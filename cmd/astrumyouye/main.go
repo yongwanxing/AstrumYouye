@@ -293,17 +293,53 @@ func main() {
 					ragInterest = hits[0].Score
 				}
 			}
+			combinedText := strings.Join(combinedLines, " | ")
+			nowStr := time.Now().Format("2006年01月02日15:04")
+
+			// 静默提取本批入站图片并分配 [img:XXX] 短索引（0 LLM Token），供旁听/潜水/正常回复共享，绝不丢失群里刚发的图
+			silentCollectImages := func() []string {
+				if iceBreak {
+					return nil
+				}
+				gid, _ := strconv.ParseInt(chatID, 10, 64)
+				if mode != "group" {
+					gid = 0
+				}
+				var tags []string
+				for _, m := range batch {
+					if !strings.Contains(string(m.RawSegments), `"image"`) && !strings.Contains(m.RawText, "[CQ:image") {
+						continue
+					}
+					b := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
+					for _, im := range b.Images {
+						if tag, _ := imageStore.SaveWithSource(chatID, im.Data, im.Mime, "群聊旁听图"); tag != "" {
+							tags = append(tags, tag)
+						}
+					}
+				}
+				return tags
+			}
+
 			res := decision.Decide(chatID, mode, batch, forceReply, iceBreak, otherBotMentioned, ragInterest)
 			if !res.ShouldReply {
 				log.Printf("[Decision] [%s] 跳过发言 | reason=%s 精力=%.1f 激素=%.1f 欲=%.1f%% 生物钟=%.2f 活跃=%.2f",
 					chatID, res.Reason, res.Energy, res.Hormone, res.DesirePct, res.BioWeight, res.Activity)
+				// 架构关键：跳过发言 ≠ 失忆！静默把本批群聊内容与图片短索引记入 chat_history，保证后续随时接得上上下文
+				if !iceBreak && combinedText != "" {
+					obsText := combinedText
+					obsTags := silentCollectImages()
+					if len(obsTags) > 0 {
+						obsText += "\n（群聊旁听图片索引：" + strings.Join(obsTags, " ") + "）"
+					}
+					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+						Role: "user", Content: obsText, Time: nowStr,
+					})
+					log.Printf("[Context] [%s] 已静默记录旁听上下文 (%d 条, imgs=%v)", chatID, len(batch), obsTags)
+				}
 				return
 			}
 			log.Printf("[Decision] [%s] 放行回复 | reason=%s 精力=%.1f 激素=%.1f 欲=%.1f%% 生物钟=%.2f 活跃=%.2f force=%v ice=%v",
 				chatID, res.Reason, res.Energy, res.Hormone, res.DesirePct, res.BioWeight, res.Activity, forceReply, iceBreak)
-
-			combinedText := strings.Join(combinedLines, " | ")
-			nowStr := time.Now().Format("2006年01月02日15:04")
 
 			var echoHint string
 			if mode == "group" && !iceBreak && cfg.ReplyStyle.EchoEnabled {
@@ -312,9 +348,9 @@ func main() {
 				}
 			}
 
-			histLimit := cfg.RAG.KeepLastDialogue * 2
-			if histLimit < 30 {
-				histLimit = 30
+			histLimit := cfg.RAG.KeepLastDialogue * 3
+			if histLimit < 64 {
+				histLimit = 64
 			}
 			histSnap, _ := memStore.GetHistory(chatID, histLimit)
 
@@ -353,6 +389,7 @@ func main() {
 			})
 
 			// 全模态入站媒体解析：展开引用消息(reply) + 图片([img:XXX]) + 视频/语音(Gemini 原生 v1beta 或 DeepSeek 抽帧) + 文本文件
+			var persistedMediaSuffix string
 			if !iceBreak && len(msgs) > 0 {
 				var curImages []media.ImageItem
 				var imgTags []string
@@ -397,8 +434,9 @@ func main() {
 					appendLines = append(appendLines, "（本轮图片索引："+strings.Join(imgTags, " ")+"，画图或发说说可直接引用）")
 				}
 				if len(appendLines) > 0 {
+					persistedMediaSuffix = "\n" + strings.Join(appendLines, "\n")
 					if txt, ok := msgs[len(msgs)-1].Content.(string); ok {
-						msgs[len(msgs)-1].Content = txt + "\n" + strings.Join(appendLines, "\n")
+						msgs[len(msgs)-1].Content = txt + persistedMediaSuffix
 					}
 				}
 				if len(curImages) > 0 {
@@ -465,6 +503,11 @@ func main() {
 			}
 			if err != nil {
 				log.Printf("[Pipeline] [%s] 生成失败: %v", chatID, err)
+				if !iceBreak && combinedText != "" {
+					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+						Role: "user", Content: combinedText + persistedMediaSuffix, Time: nowStr,
+					})
+				}
 				return
 			}
 
@@ -503,9 +546,20 @@ func main() {
 			})
 			if sendErr != nil {
 				log.Printf("[Pipeline] [%s] 发送失败: %v", chatID, sendErr)
+				if !iceBreak && combinedText != "" {
+					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+						Role: "user", Content: combinedText + persistedMediaSuffix, Time: nowStr,
+					})
+				}
 				return
 			}
 			if skipped {
+				// 幽夜自己选择 [SKIP] 潜水时，仍必须把群友的发言与图片索引记入历史，绝不丢上下文
+				if !iceBreak && combinedText != "" {
+					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+						Role: "user", Content: combinedText + persistedMediaSuffix, Time: nowStr,
+					})
+				}
 				return
 			}
 			if mode == "group" {
@@ -515,7 +569,7 @@ func main() {
 			cleanReply := sender.CleanVisibleReply(chatRes.Content)
 			if !iceBreak && combinedText != "" {
 				_ = memStore.AppendHistory(chatID,
-					chatctx.HistoryEntry{Role: "user", Content: combinedText, Time: nowStr},
+					chatctx.HistoryEntry{Role: "user", Content: combinedText + persistedMediaSuffix, Time: nowStr},
 					chatctx.HistoryEntry{Role: "assistant", Content: cleanReply, Time: nowStr},
 				)
 				if sched != nil {
