@@ -1381,6 +1381,123 @@ func (b *BrowserController) ExtractDouyinPage(ctx context.Context, shareURL, coo
 	return res, nil
 }
 
+// BilibiliDOMResult 表示通过真实无头 Chrome 打开 B 站视频页提取到的完整元数据与音画合一 HTML5 MP4 直链。
+type BilibiliDOMResult struct {
+	BVID     string `json:"bvid"`
+	Title    string `json:"title"`
+	Author   string `json:"author"`
+	Desc     string `json:"desc"`
+	CoverURL string `json:"cover_url"`
+	VideoURL string `json:"video_url"`
+	Stats    string `json:"stats"`
+}
+
+// ExtractBilibiliPage 使用真实无头 Chrome（国内直连）先打开极轻量的 bilibili.com 同源页（0.2s、零重型 JS 卡顿），
+// 在真浏览器 TLS 与同源上下文里领 buvid3 并调用 view + html5 playurl（qn=32/64 音画合一 MP4），
+// 既绕开纯 Go 412 风控又彻底避免桌面版 B 站重型脚本卡死主线程；用完立刻切回 about:blank。
+func (b *BrowserController) ExtractBilibiliPage(ctx context.Context, rawURL string) (BilibiliDOMResult, error) {
+	bv := biliBVRe.FindString(rawURL)
+	if bv == "" {
+		return BilibiliDOMResult{}, fmt.Errorf("未从链接中提取到 B 站 BV 号")
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.ensureStartedLocked(ctx); err != nil {
+		return BilibiliDOMResult{}, err
+	}
+	b.applyViewportAndUALocked(ctx, false)
+
+	defer func() {
+		if b.isRunningLocked() {
+			_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.stopLoading", nil, 2*time.Second, false)
+			_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.navigate", map[string]any{"url": "about:blank"}, 3*time.Second, false)
+			b.currentURL = "about:blank"
+			b.currentTit = ""
+		}
+	}()
+
+	// 1. 先打开极轻量的 bilibili.com/robots.txt 建立同源上下文（0 JS、不阻塞主线程、不吃内存）
+	if _, err := b.callCDPWithTimeoutLocked(ctx, "Page.navigate", map[string]any{"url": "https://www.bilibili.com/robots.txt"}, 10*time.Second, false); err != nil {
+		_, _ = b.callCDPWithTimeoutLocked(ctx, "Page.stopLoading", nil, 2*time.Second, false)
+	}
+	time.Sleep(400 * time.Millisecond)
+
+	var res BilibiliDOMResult
+	apiJS := fmt.Sprintf(`(async () => {
+  const bvid = %q;
+  // 先请求 spi 接口让 B 站给真浏览器种下合法的 buvid3/buvid4 Cookie
+  try {
+    const spi = await fetch('https://api.bilibili.com/x/frontend/finger/spi', { credentials: 'include' });
+    if (spi.ok) {
+      const sj = await spi.json();
+      if (sj && sj.data && sj.data.b_3) {
+        document.cookie = 'buvid3=' + encodeURIComponent(sj.data.b_3) + '; domain=.bilibili.com; path=/';
+      }
+      if (sj && sj.data && sj.data.b_4) {
+        document.cookie = 'buvid4=' + encodeURIComponent(sj.data.b_4) + '; domain=.bilibili.com; path=/';
+      }
+    }
+  } catch (_) {}
+
+  const vr = await fetch('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), { credentials: 'include' });
+  if (!vr.ok) return { bvid, title: '', author: '', desc: '', cover_url: '', video_url: '', stats: 'HTTP_' + vr.status };
+  const vj = await vr.json();
+  if (!vj || vj.code !== 0 || !vj.data) {
+    return { bvid, title: '', author: '', desc: '', cover_url: '', video_url: '', stats: 'CODE_' + (vj ? vj.code : 'nil') };
+  }
+  const vd = vj.data;
+  const title = String(vd.title || '').trim();
+  const author = (vd.owner && vd.owner.name) ? String(vd.owner.name).trim() : '';
+  const desc = String(vd.desc || '').trim();
+  let cover = String(vd.pic || '').trim();
+  if (cover.startsWith('//')) cover = 'https:' + cover;
+  const stat = vd.stat || {};
+  const statBits = [];
+  if (stat.view) statBits.push('播放 ' + stat.view);
+  if (stat.like) statBits.push('点赞 ' + stat.like);
+  if (stat.danmaku) statBits.push('弹幕 ' + stat.danmaku);
+  if (stat.coin) statBits.push('投币 ' + stat.coin);
+
+  let videoUrl = '';
+  const cid = vd.cid || (Array.isArray(vd.pages) && vd.pages[0] && vd.pages[0].cid) || 0;
+  if (cid) {
+    for (const qn of [32, 64, 16]) {
+      try {
+        const api = 'https://api.bilibili.com/x/player/playurl?otype=json&fnver=0&fnval=0&qn=' + qn + '&bvid=' + encodeURIComponent(bvid) + '&cid=' + cid + '&platform=html5';
+        const resp = await fetch(api, { credentials: 'include' });
+        if (resp.ok) {
+          const j = await resp.json();
+          const durl = j && j.data && Array.isArray(j.data.durl) && j.data.durl[0];
+          if (durl && durl.url && /^https?:\/\//i.test(durl.url)) {
+            videoUrl = durl.url;
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+  }
+  return {
+    bvid,
+    title: title.slice(0, 200),
+    author: author.slice(0, 80),
+    desc: desc.slice(0, 600),
+    cover_url: cover,
+    video_url: videoUrl,
+    stats: statBits.join(' | '),
+  };
+})()`, bv)
+
+	if err := b.evalJSONLocked(ctx, apiJS, &res); err != nil {
+		return BilibiliDOMResult{}, err
+	}
+	if res.Title == "" && res.VideoURL == "" {
+		return res, fmt.Errorf("B站接口返回为空(%s)", res.Stats)
+	}
+	b.touchIdleLocked()
+	return res, nil
+}
+
 // RegisterBrowserTools 注册可交互无头浏览器工具 `web_browser`，返回控制器供进程退出时回收子进程。
 func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 	ctrl := NewBrowserController(deps.ProjectRoot)

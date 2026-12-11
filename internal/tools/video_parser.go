@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -81,6 +82,13 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 		if err := ValidateBrowserURL(u); err != nil {
 			return ToolResult{Success: false, Error: "ssrf_blocked", Content: "拒绝解析受限链接：" + err.Error()}
 		}
+	}
+
+	// 自动展开 B 站全系短链（bili2233.cn / bili22.cn / bili33.cn / bili23.cn / acg.tv / b23.tv）及通用短链为标准长链
+	if expandedInput, expandedURLs := expandShortShareURLs(ctx, rawInput, urls); expandedInput != rawInput {
+		log.Printf("[VideoParser] [%s] 已展开短链 -> %v", tc.ChatID, expandedURLs)
+		rawInput = expandedInput
+		urls = expandedURLs
 	}
 
 	// 自动热加载 configs/douyin_cookie.txt；若未手工填写，则自动申领/续期匿名访客 ttwid（12h 缓存）
@@ -158,6 +166,31 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 				}
 			} else {
 				log.Printf("[VideoParser] [%s] 真实 Chrome 兜底失败: %v", tc.ChatID, bErr)
+			}
+		}
+		// B 站直连 Go HTTP 被 412 风控时，自动降级用本机真实 Chrome（自动带 buvid3 + html5 音画合一 MP4）提取
+		if err != nil && isBilibiliShareText(rawInput) && browser != nil {
+			log.Printf("[VideoParser] [%s] B站直连解析失败(%v)，自动切换本机真实 Chrome 兜底读取", tc.ChatID, err)
+			bRes, bErr := browser.ExtractBilibiliPage(ctx, urls[0])
+			if bErr == nil && (bRes.VideoURL != "" || bRes.Title != "" || bRes.CoverURL != "") {
+				titleText := bRes.Title
+				if bRes.Desc != "" && bRes.Desc != "-" {
+					titleText += "\n简介：" + bRes.Desc
+				}
+				if bRes.Stats != "" {
+					titleText += "\n数据：" + bRes.Stats
+				}
+				converted := &parser.VideoParseInfo{
+					Title:    titleText,
+					VideoUrl: bRes.VideoURL,
+					CoverUrl: bRes.CoverURL,
+				}
+				converted.Author.Name = bRes.Author
+				info = converted
+				err = nil
+				log.Printf("[VideoParser] [%s] B站真实 Chrome 兜底成功 bvid=%s has_video=%v", tc.ChatID, bRes.BVID, converted.VideoUrl != "")
+			} else if bErr != nil {
+				log.Printf("[VideoParser] [%s] B站真实 Chrome 兜底失败: %v", tc.ChatID, bErr)
 			}
 		}
 	}
@@ -361,10 +394,14 @@ func downloadPublicMedia(ctx context.Context, rawURL string, maxBytes int64) ([]
 		return nil, "", err
 	}
 	lowURL := strings.ToLower(rawURL)
-	if strings.Contains(lowURL, "douyin") || strings.Contains(lowURL, "byteimg") || strings.Contains(lowURL, "zjcdn") {
+	switch {
+	case strings.Contains(lowURL, "douyin") || strings.Contains(lowURL, "byteimg") || strings.Contains(lowURL, "zjcdn"):
 		req.Header.Set("User-Agent", browserDesktopUA)
 		req.Header.Set("Referer", "https://www.douyin.com/")
-	} else {
+	case strings.Contains(lowURL, "bilivideo") || strings.Contains(lowURL, "bilibili") || strings.Contains(lowURL, "hdslb"):
+		req.Header.Set("User-Agent", browserDesktopUA)
+		req.Header.Set("Referer", "https://www.bilibili.com/")
+	default:
 		req.Header.Set("User-Agent", browserMobileUA)
 	}
 	req.Header.Set("Accept", "*/*")
@@ -473,6 +510,101 @@ func ListSupportedVideoPlatforms() []string {
 	return keys
 }
 
+var biliBVRe = regexp.MustCompile(`BV[0-9A-Za-z]{10}`)
+
+func isExpandableShortHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	for _, dom := range []string{
+		"bili2233.cn", "bili22.cn", "bili33.cn", "bili23.cn", "b23.tv", "acg.tv",
+		"t.cn", "url.cn", "dwz.cn",
+	} {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
+// expandShortShareURLs 跟随 B 站及常见短链的 302 跳转（每跳执行 SSRF 校验），将 bili2233.cn 等非标短链规范化为标准长链。
+func expandShortShareURLs(ctx context.Context, rawInput string, urls []string) (string, []string) {
+	updated := rawInput
+	outURLs := append([]string(nil), urls...)
+	for i, orig := range urls {
+		if !isExpandableShortHost(orig) {
+			continue
+		}
+		resolved := resolveShortRedirectURL(ctx, orig)
+		if resolved == "" || resolved == orig {
+			continue
+		}
+		updated = strings.ReplaceAll(updated, orig, resolved)
+		outURLs[i] = resolved
+	}
+	return updated, outURLs
+}
+
+func resolveShortRedirectURL(ctx context.Context, rawURL string) string {
+	finalURL := rawURL
+	client := &http.Client{
+		Timeout: 8 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 6 {
+				return http.ErrUseLastResponse
+			}
+			nextStr := req.URL.String()
+			if err := ValidateBrowserURL(nextStr); err != nil {
+				return err
+			}
+			finalURL = nextStr
+			// 一旦落到 B 站标准视频链接立即停下，不必下载整页 HTML
+			if biliBVRe.MatchString(nextStr) && strings.Contains(strings.ToLower(req.URL.Hostname()), "bilibili.com") {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", browserDesktopUA)
+	resp, err := client.Do(req)
+	if err != nil {
+		if finalURL != rawURL {
+			return normalizeExpandedShareURL(finalURL)
+		}
+		return ""
+	}
+	_ = resp.Body.Close()
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if baseU, bErr := url.Parse(finalURL); bErr == nil {
+			if nextU, nErr := baseU.Parse(loc); nErr == nil {
+				if ValidateBrowserURL(nextU.String()) == nil {
+					finalURL = nextU.String()
+				}
+			}
+		}
+	}
+	return normalizeExpandedShareURL(finalURL)
+}
+
+func normalizeExpandedShareURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return rawURL
+	}
+	if strings.Contains(strings.ToLower(u.Hostname()), "bilibili.com") {
+		if bv := biliBVRe.FindString(u.Path); bv != "" {
+			return "https://www.bilibili.com/video/" + bv
+		}
+	}
+	return rawURL
+}
+
 var (
 	autoTTWIDMu       sync.Mutex
 	autoTTWIDCookie   string
@@ -485,6 +617,11 @@ const autoTTWIDTTL = 12 * time.Hour
 func isDouyinShareText(s string) bool {
 	low := strings.ToLower(s)
 	return strings.Contains(low, "douyin.com") || strings.Contains(low, "iesdouyin.com")
+}
+
+func isBilibiliShareText(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "bilibili.com") || strings.Contains(low, "b23.tv") || strings.Contains(low, "bili2233.cn") || biliBVRe.MatchString(s)
 }
 
 // loadVideoParserCookies 每次解析前轻量热加载 configs/*_cookie.txt 到 parse-video 读取的环境变量，

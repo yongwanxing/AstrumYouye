@@ -375,16 +375,82 @@ func summarizeQuotedText(segs []rawSegment, fallbackRaw string) string {
 			parts = append(parts, "[语音]")
 		case "file":
 			parts = append(parts, "[文件:"+strField(s.Data, "file", "name")+"]")
+		case "json":
+			if card := summarizeInboundJSONCard(strField(s.Data, "data")); card != "" {
+				parts = append(parts, card)
+			} else {
+				parts = append(parts, "[卡片消息]")
+			}
 		}
 	}
 	out := strings.TrimSpace(strings.Join(parts, " "))
 	if out == "" && fallbackRaw != "" && fallbackRaw != "<nil>" {
 		out = fallbackRaw
 	}
-	if r := []rune(out); len(r) > 200 {
-		out = string(r[:200]) + "…"
+	if r := []rune(out); len(r) > 360 {
+		out = string(r[:360]) + "…"
 	}
 	return out
+}
+
+func summarizeInboundJSONCard(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "{") {
+		return ""
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(raw), &root); err != nil {
+		return ""
+	}
+	pick := func(m map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		return ""
+	}
+	var source, title, link string
+	prompt := pick(root, "prompt")
+	if meta, ok := root["meta"].(map[string]any); ok {
+		for _, sec := range []string{"detail_1", "news", "music", "video", "miniapp"} {
+			sub, ok := meta[sec].(map[string]any)
+			if !ok {
+				continue
+			}
+			if source == "" {
+				source = pick(sub, "title", "tag")
+			}
+			if title == "" {
+				title = pick(sub, "desc", "title")
+			}
+			if link == "" {
+				link = pick(sub, "qqdocurl", "jumpUrl", "url", "musicUrl", "shareUrl")
+			}
+		}
+	}
+	if title == "" {
+		title = prompt
+	}
+	if title == "" && link == "" {
+		return ""
+	}
+	if source == title {
+		source = ""
+	}
+	prefix := "[分享卡片]"
+	if source != "" {
+		prefix = fmt.Sprintf("[分享卡片·%s]", source)
+	}
+	var bits []string
+	bits = append(bits, prefix)
+	if title != "" {
+		bits = append(bits, title)
+	}
+	if link != "" {
+		bits = append(bits, "链接："+link)
+	}
+	return strings.Join(bits, " ")
 }
 
 // fetchSegmentBytes 依次尝试：1) segment.url 直下；2) 本地可读路径；3) NapCat get_file (base64/url/file)；4) 群文件 get_group_file_url。

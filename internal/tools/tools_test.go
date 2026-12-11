@@ -804,6 +804,14 @@ func TestParseVideoLinkToolRegistrationAndGuards(t *testing.T) {
 	if err != nil || vid != "7716836237688065331" || !isNote {
 		t.Fatalf("unexpected resolveDouyinVideoID: vid=%q note=%v err=%v", vid, isNote, err)
 	}
+
+	// 验证 B 站全系短链识别与展开后链接规范化
+	if !isExpandableShortHost("https://bili2233.cn/ZivdkLI") || !isExpandableShortHost("https://b23.tv/abc") {
+		t.Fatalf("expected bili2233.cn and b23.tv recognized as expandable short hosts")
+	}
+	if norm := normalizeExpandedShareURL("https://www.bilibili.com/video/BV1xx411c7mD/?buvid=abc&spm_id_from=333"); norm != "https://www.bilibili.com/video/BV1xx411c7mD" {
+		t.Fatalf("unexpected normalized bilibili url: %q", norm)
+	}
 }
 
 func TestRememberUserProfileSavesPersonaImageAndLinksImageGen(t *testing.T) {

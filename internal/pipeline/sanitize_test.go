@@ -36,3 +36,13 @@ func TestAntiInjectionAndSpeakerSanitization(t *testing.T) {
 		t.Fatalf("expected master=\"1\" on true master xml: %s", xmlMaster)
 	}
 }
+
+func TestSummarizeCQJsonBilibiliMiniappCard(t *testing.T) {
+	cq := `[CQ:json,data={"app":"com.tencent.miniapp_01"&#44;"prompt":"[QQ小程序]《打上花火》，但是一口气弹出9国曲风"&#44;"meta":{"detail_1":{"title":"哔哩哔哩"&#44;"desc":"《打上花火》，但是一口气弹出9国曲风"&#44;"qqdocurl":"https://b23.tv/ZivdkLI?share_medium=android&amp;bbid=123"}}}]`
+	got := SanitizeUserText(cq)
+	for _, want := range []string{"[分享卡片·哔哩哔哩]", "《打上花火》", "https://b23.tv/ZivdkLI"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected sanitized card to contain %q, got %q", want, got)
+		}
+	}
+}
