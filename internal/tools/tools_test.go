@@ -656,3 +656,57 @@ func TestRecallMyMessageToolListAndIsolation(t *testing.T) {
 		t.Fatalf("expected cross-chat message_id rejected, got %+v", denyRes)
 	}
 }
+
+func TestWebBrowserRegistrationSSRFAndFormatting(t *testing.T) {
+	// 1. SSRF 校验必须拦截本机/私网/非 HTTP 协议
+	for _, bad := range []string{
+		"file:///etc/passwd",
+		"http://127.0.0.1:8777/",
+		"http://localhost:3100/",
+		"http://192.168.1.1/",
+		"http://10.0.0.1/",
+		"chrome://settings",
+	} {
+		if err := ValidateBrowserURL(bad); err == nil {
+			t.Fatalf("expected SSRF block for %q", bad)
+		}
+	}
+
+	// 2. 灵活 ref 解析（兼容数字和字符串 "[3]"）
+	if parseFlexibleRef(json.RawMessage(`5`)) != 5 || parseFlexibleRef(json.RawMessage(`"[12]"`)) != 12 {
+		t.Fatalf("unexpected parseFlexibleRef results")
+	}
+
+	// 3. 快照格式化包含标题、地址、正文和编号元素
+	txt := formatBrowserSnapshot(browserSnapshot{
+		URL:    "https://example.com",
+		Title:  "测试页面",
+		Scroll: browserScrollInfo{Y: 0, Viewport: 800, Total: 1600},
+		Text:   "你好，幽夜浏览器",
+		Elements: []browserElement{
+			{Ref: 1, Tag: "input", Type: "text", Label: "搜索框", Value: "猫猫"},
+			{Ref: 2, Tag: "button", Label: "提交按钮"},
+		},
+	})
+	for _, want := range []string{"测试页面", "https://example.com", "[1] <input:text> 搜索框", "[2] <button> 提交按钮"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("snapshot missing %q:\n%s", want, txt)
+		}
+	}
+
+	// 4. 工具注册与 status/close/SSRF 拦截全链路
+	reg := NewRegistry()
+	ctrl := RegisterBrowserTools(reg, ActionDeps{ProjectRoot: t.TempDir()})
+	defer ctrl.Close()
+
+	tc := ToolContext{ChatID: "G_TEST", Mode: "group"}
+	if st := reg.Execute(context.Background(), tc, "web_browser", `{"action":"status"}`); !st.Success || !strings.Contains(st.Content, "0 MiB") {
+		t.Fatalf("expected idle browser status=0 MiB, got %+v", st)
+	}
+	if blocked := reg.Execute(context.Background(), tc, "web_browser", `{"action":"open","url":"http://127.0.0.1:8777"}`); blocked.Success {
+		t.Fatalf("expected localhost open blocked by SSRF guard, got %+v", blocked)
+	}
+	if closed := reg.Execute(context.Background(), tc, "web_browser", `{"action":"close"}`); !closed.Success {
+		t.Fatalf("expected close ok, got %+v", closed)
+	}
+}

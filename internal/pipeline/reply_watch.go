@@ -27,19 +27,11 @@ type watchEntry struct {
 	followups int
 }
 
-type followUpEntry struct {
-	userID   int64
-	expireAt time.Time
-}
-
-// ReplyWatch 1:1 复刻 core/reply_watch.py，并增强「对话承接窗口」：
-// 1. 幽夜问完话在等回应时静默订阅；真人发言即取消；超时没人回轻轻追问一次（最多 2 次）；
-// 2. 幽夜刚回应完某位真人点名/提问后，为其开启 60s（纯叫名字 90s）对话承接窗口，
-//    该真人紧接着发的下一句（未叫其他 Bot）走短防抖立刻接住，不被 32s 长防抖冲掉。
+// ReplyWatch 1:1 复刻 core/reply_watch.py：
+// 幽夜问完话在等回应时静默订阅；真人发言即取消；超时没人回轻轻追问一次（最多 2 次）。
 type ReplyWatch struct {
 	mu          sync.Mutex
 	watches     map[string]*watchEntry
-	followUps   map[string]followUpEntry
 	lastHumanAt map[string]time.Time
 	intervals   map[string][]float64
 }
@@ -47,62 +39,9 @@ type ReplyWatch struct {
 func NewReplyWatch() *ReplyWatch {
 	return &ReplyWatch{
 		watches:     map[string]*watchEntry{},
-		followUps:   map[string]followUpEntry{},
 		lastHumanAt: map[string]time.Time{},
 		intervals:   map[string][]float64{},
 	}
-}
-
-// SetFollowUp 为指定群里刚互动过的真人开启短期对话承接窗口。
-func (w *ReplyWatch) SetFollowUp(chatID string, userID int64, window time.Duration) {
-	if w == nil || chatID == "" || userID <= 0 || window <= 0 {
-		return
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.followUps[chatID] = followUpEntry{
-		userID:   userID,
-		expireAt: time.Now().Add(window),
-	}
-}
-
-// ConsumeFollowUp 检查同一真人是否在对话承接窗口内续接发言；命中即单次消费返回 true。
-func (w *ReplyWatch) ConsumeFollowUp(chatID string, userID int64, now time.Time) bool {
-	if w == nil || chatID == "" || userID <= 0 {
-		return false
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	ent, ok := w.followUps[chatID]
-	if !ok {
-		return false
-	}
-	if now.After(ent.expireAt) {
-		delete(w.followUps, chatID)
-		return false
-	}
-	if ent.userID != userID {
-		return false
-	}
-	delete(w.followUps, chatID)
-	return true
-}
-
-// IsPureNameCall 判断消息是否为“只叫了名字/简单打招呼还没说正事”（如「幽夜」「幽夜在吗」「幽夜？」），匹配时给予更长的 90s 承接窗口。
-func IsPureNameCall(rawText, robotName string) bool {
-	clean := strings.TrimSpace(SanitizeUserText(rawText))
-	if clean == "" {
-		return false
-	}
-	low := strings.ToLower(clean)
-	rn := strings.ToLower(strings.TrimSpace(robotName))
-	if rn != "" {
-		low = strings.ReplaceAll(low, rn, "")
-	}
-	for _, filler := range []string{"在吗", "在不在", "在嘛", "你好", "哈喽", "喂", "哎", "呀", "啊", "呢", "哦", "？", "?", "！", "!", "。", ".", "，", ",", "~", "～", " "} {
-		low = strings.ReplaceAll(low, filler, "")
-	}
-	return len([]rune(strings.TrimSpace(low))) <= 2
 }
 
 // OnHumanMessage 真人发消息到达：记录消息间隔并立刻取消当前等待订阅。

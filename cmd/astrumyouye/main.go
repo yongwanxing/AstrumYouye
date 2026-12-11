@@ -302,19 +302,11 @@ func main() {
 			var speakerIDs []string
 			isMaster := false
 			var primaryUserID int64
-			var lastHumanUID int64
-			pureNameCalled := false
 			for _, m := range batch {
 				rawTexts = append(rawTexts, m.RawText)
 				if m.UserID > 0 {
 					speakerIDs = append(speakerIDs, strconv.FormatInt(m.UserID, 10))
 					primaryUserID = m.UserID
-					if !m.IsBot {
-						lastHumanUID = m.UserID
-						if m.Called && pipeline.IsPureNameCall(m.RawText, cfg.RobotName) {
-							pureNameCalled = true
-						}
-					}
 				}
 				if m.IsMaster {
 					isMaster = true
@@ -732,7 +724,7 @@ func main() {
 				}
 				// 回复订阅：问完话期待回应时静默订阅，超时无人理睬轻轻追问（最多 2 次）
 				eR, bR, aR := decision.RatiosForReplyWatch(chatID)
-				watched := replyWatch.MaybeSubscribe(ctx, chatID, mode, cleanReply, eR, bR, aR, func(wChat, wMode string, _ int) {
+				replyWatch.MaybeSubscribe(ctx, chatID, mode, cleanReply, eR, bR, aR, func(wChat, wMode string, _ int) {
 					if wMode == "group" && !memStore.IsGroupActive(wChat) {
 						return
 					}
@@ -745,15 +737,6 @@ func main() {
 					}
 					queue.Enqueue(ctx, nudge, wChat, wMode, false, true, false)
 				})
-				// 对话承接窗口：对所有刚叫过幽夜或正在等对方回话的真人开启短期承接（纯叫名字 90s / 普通问答 60s）
-				if mode == "group" && lastHumanUID > 0 && (forceReply || watched) {
-					win := 60 * time.Second
-					if pureNameCalled {
-						win = 90 * time.Second
-					}
-					replyWatch.SetFollowUp(chatID, lastHumanUID, win)
-					log.Printf("[FollowUp] [%s] 已为 %d 开启 %.0fs 对话承接窗口 (pure_call=%v watched=%v)", chatID, lastHumanUID, win.Seconds(), pureNameCalled, watched)
-				}
 			} else {
 				if iceBreak {
 					decision.IncIceBreakFail(chatID)
@@ -1015,16 +998,8 @@ func main() {
 		}
 
 		groupBotCall := mode == "group" && !isKnownBot && cfg.CallsGroupBots(chatID, cleanText)
-		directCall := mode != "group" ||
+		called := mode != "group" ||
 			(!isKnownBot && (strings.Contains(strings.ToLower(cleanText), strings.ToLower(cfg.RobotName)) || ev.MentionsQQ(cfg.Connection.QQ) || groupBotCall))
-		followUp := false
-		if mode == "group" && !isKnownBot && !directCall && !cfg.MessageTargetsOtherBot(chatID, raw, ev.Message, false) {
-			followUp = replyWatch.ConsumeFollowUp(chatID, ev.UserID, time.Now())
-			if followUp {
-				log.Printf("[FollowUp] [%s] 命中对话承接窗口: %d 紧接上轮发言，走短防抖优先响应", chatID, ev.UserID)
-			}
-		}
-		called := directCall || followUp
 		prevLog := cleanText
 		if r := []rune(prevLog); len(r) > 50 {
 			prevLog = string(r[:50]) + "…"
@@ -1072,6 +1047,8 @@ func main() {
 	tools.RegisterActionTools(reg, actionDeps)
 	tools.RegisterMusicTools(reg, actionDeps)
 	tools.RegisterQZoneAndLifeTools(reg, actionDeps)
+	browserCtrl := tools.RegisterBrowserTools(reg, actionDeps)
+	defer browserCtrl.Close()
 	poster.RegisterPosterTool(reg, cfg, llmClient, memStore, imageStore, gw, projectRoot, *noNapCat)
 	if mcpCount := mcpMgr.RegisterAll(ctx, reg); mcpCount > 0 {
 		log.Printf("[MCP] 共挂载 %d 个外部 MCP 工具", mcpCount)
@@ -1120,6 +1097,7 @@ func main() {
 			},
 			OnRestart: func() {
 				stop()
+				browserCtrl.Close()
 				_ = memStore.Close()
 				if logMgr != nil {
 					_ = logMgr.Close()

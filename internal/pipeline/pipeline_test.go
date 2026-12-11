@@ -278,28 +278,7 @@ func TestDebounceQueueDrainMidTurn(t *testing.T) {
 	}
 }
 
-func TestFollowUpWindowPureCallAndMultiBotGroup(t *testing.T) {
-	if !IsPureNameCall("幽夜", "幽夜") || !IsPureNameCall("幽夜在吗？", "幽夜") {
-		t.Fatalf("expected bare name call recognized as pure name call")
-	}
-	if IsPureNameCall("幽夜帮我查一下今天的天气预报", "幽夜") {
-		t.Fatalf("long question should not be classified as bare name call")
-	}
-
-	w := NewReplyWatch()
-	w.SetFollowUp("G_TEST", 10001, 90*time.Second)
-	// 其他人说话不应消费该窗口
-	if w.ConsumeFollowUp("G_TEST", 20002, time.Now()) {
-		t.Fatalf("different user should not consume follow-up window")
-	}
-	// 同一真人在窗口内紧接着发「回答一下」必须命中，且单次消费后清空
-	if !w.ConsumeFollowUp("G_TEST", 10001, time.Now()) {
-		t.Fatalf("same human speaker should hit active follow-up window")
-	}
-	if w.ConsumeFollowUp("G_TEST", 10001, time.Now()) {
-		t.Fatalf("follow-up window should be single-shot consumed")
-	}
-
+func TestMultiBotGroupCallAndQuestionThenCallMergesIntoOneBatch(t *testing.T) {
 	// 五小只仅在多 Bot 群聊生效，单 Bot 群聊绝不误触发
 	cfg := config.Default()
 	cfg.Target.GroupMembers = map[string]config.GroupMembers{
@@ -311,6 +290,40 @@ func TestFollowUpWindowPureCallAndMultiBotGroup(t *testing.T) {
 	}
 	if cfg.CallsGroupBots("G_SOLO", "五小只来回答一下") {
 		t.Fatalf("expected 五小只 NOT to trigger in single-bot group")
+	}
+
+	// 复现防双回：先发普通问句（走长防抖），2s 后补喊「幽夜」（走短防抖），必须合并成 1 批只回 1 次
+	var mu sync.Mutex
+	var batches [][]IncomingMessage
+	done := make(chan struct{}, 2)
+	q := NewDebounceQueue(450*time.Millisecond, 60*time.Millisecond, func(_ context.Context, _, _ string, batch []IncomingMessage, forceReply, _ bool) {
+		mu.Lock()
+		batches = append(batches, append([]IncomingMessage(nil), batch...))
+		mu.Unlock()
+		if !forceReply {
+			t.Errorf("expected merged batch with trailing call to have forceReply=true")
+		}
+		done <- struct{}{}
+	})
+	ctx := context.Background()
+	q.Enqueue(ctx, &IncomingMessage{UserID: 10001, RawText: "你喜欢吗 需不需要我再修改一回"}, "G_MERGE", "group", true, false, false)
+	time.Sleep(100 * time.Millisecond)
+	q.Enqueue(ctx, &IncomingMessage{UserID: 10001, RawText: "幽夜", Called: true}, "G_MERGE", "group", true, true, false)
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for merged batch")
+	}
+	select {
+	case <-done:
+		t.Fatalf("expected single merged reply, got duplicate second turn")
+	case <-time.After(200 * time.Millisecond):
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 1 || len(batches[0]) != 2 {
+		t.Fatalf("expected 1 merged batch of 2 messages, got %d batches (%v)", len(batches), batches)
 	}
 }
 
