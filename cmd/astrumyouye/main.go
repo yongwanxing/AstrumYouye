@@ -1041,6 +1041,7 @@ func main() {
 		Gateway:     gw,
 		Memory:      memStore,
 		ImageStore:  imageStore,
+		LLMClient:   llmClient,
 		ProjectRoot: projectRoot,
 		NoNapCat:    *noNapCat,
 	}
@@ -1049,6 +1050,7 @@ func main() {
 	tools.RegisterQZoneAndLifeTools(reg, actionDeps)
 	browserCtrl := tools.RegisterBrowserTools(reg, actionDeps)
 	defer browserCtrl.Close()
+	tools.RegisterVideoParserTools(reg, actionDeps, browserCtrl)
 	poster.RegisterPosterTool(reg, cfg, llmClient, memStore, imageStore, gw, projectRoot, *noNapCat)
 	if mcpCount := mcpMgr.RegisterAll(ctx, reg); mcpCount > 0 {
 		log.Printf("[MCP] 共挂载 %d 个外部 MCP 工具", mcpCount)

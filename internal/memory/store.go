@@ -29,22 +29,31 @@ type DiaryRecord struct {
 	Embedding   []float32 `json:"-"`
 }
 
+// PersonaImage 表示一条归档在群友档案里的自设/人设参考图（图生图联动）。
+type PersonaImage struct {
+	ID      string `json:"id"`
+	Path    string `json:"path"`
+	Note    string `json:"note"`
+	AddedAt string `json:"added_at"`
+}
+
 // UserProfile 表示群友长期档案。
 type UserProfile struct {
-	ProfileKey       string   `json:"profile_key"`
-	UserID           string   `json:"user_id"`
-	Scope            string   `json:"scope"`
-	PrimaryName      string   `json:"primary_name"`
-	Aliases          []string `json:"aliases"`
-	Birthday         string   `json:"birthday"`
-	Preferences      []string `json:"preferences"`
-	Dislikes         []string `json:"dislikes"`
-	Habits           []string `json:"habits"`
-	Traits           []string `json:"traits"`
-	Facts            []string `json:"facts"`
-	Notes            []string `json:"notes"`
-	InteractionCount int      `json:"interaction_count"`
-	LastSeen         string   `json:"last_seen"`
+	ProfileKey       string         `json:"profile_key"`
+	UserID           string         `json:"user_id"`
+	Scope            string         `json:"scope"`
+	PrimaryName      string         `json:"primary_name"`
+	Aliases          []string       `json:"aliases"`
+	Birthday         string         `json:"birthday"`
+	Preferences      []string       `json:"preferences"`
+	Dislikes         []string       `json:"dislikes"`
+	Habits           []string       `json:"habits"`
+	Traits           []string       `json:"traits"`
+	Facts            []string       `json:"facts"`
+	Notes            []string       `json:"notes"`
+	PersonaImages    []PersonaImage `json:"persona_images"`
+	InteractionCount int            `json:"interaction_count"`
+	LastSeen         string         `json:"last_seen"`
 }
 
 // JargonRecord 表示一条分群隔离的黑话记录。
@@ -170,6 +179,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
 	traits_json TEXT NOT NULL DEFAULT '[]',
 	facts_json TEXT NOT NULL DEFAULT '[]',
 	notes_json TEXT NOT NULL DEFAULT '[]',
+	persona_images_json TEXT NOT NULL DEFAULT '[]',
 	interaction_count INTEGER NOT NULL DEFAULT 0,
 	last_seen TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL DEFAULT ''
@@ -222,8 +232,9 @@ CREATE TABLE IF NOT EXISTS group_state (
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err
 	}
-	// 幂等兼容老库：自动补齐 jargon.evidence_json 与 chat_history.attachments_json / archived 列，绝不丢失已有数据
+	// 幂等兼容老库：自动补齐 jargon.evidence_json、user_profiles.persona_images_json 与 chat_history.attachments_json / archived 列，绝不丢失已有数据
 	_, _ = s.db.Exec(`ALTER TABLE jargon ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE user_profiles ADD COLUMN persona_images_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE chat_history ADD COLUMN attachments_json TEXT NOT NULL DEFAULT ''`)
 	if _, aerr := s.db.Exec(`ALTER TABLE chat_history ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`); aerr == nil {
 		// 首次迁移老库时把 1 小时前的陈旧历史标记为已归档，避免把几周前写过日记的记录重复总结一遍
@@ -796,21 +807,28 @@ func (s *Store) UpsertProfile(p UserProfile) error {
 		b, _ := json.Marshal(v)
 		return string(b)
 	}
+	pj := "[]"
+	if len(p.PersonaImages) > 0 {
+		if b, err := json.Marshal(p.PersonaImages); err == nil {
+			pj = string(b)
+		}
+	}
 	_, err := s.db.Exec(`
 		INSERT INTO user_profiles(
 			profile_key, user_id, scope, primary_name, aliases_json, birthday,
-			preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json,
+			preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, persona_images_json,
 			interaction_count, last_seen, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(profile_key) DO UPDATE SET
 			primary_name=excluded.primary_name, aliases_json=excluded.aliases_json,
 			birthday=excluded.birthday, preferences_json=excluded.preferences_json,
 			dislikes_json=excluded.dislikes_json, habits_json=excluded.habits_json,
 			traits_json=excluded.traits_json, facts_json=excluded.facts_json,
-			notes_json=excluded.notes_json, interaction_count=excluded.interaction_count,
+			notes_json=excluded.notes_json, persona_images_json=excluded.persona_images_json,
+			interaction_count=excluded.interaction_count,
 			last_seen=excluded.last_seen, updated_at=excluded.updated_at
 	`, p.ProfileKey, p.UserID, p.Scope, p.PrimaryName, j(p.Aliases), p.Birthday,
-		j(p.Preferences), j(p.Dislikes), j(p.Habits), j(p.Traits), j(p.Facts), j(p.Notes),
+		j(p.Preferences), j(p.Dislikes), j(p.Habits), j(p.Traits), j(p.Facts), j(p.Notes), pj,
 		p.InteractionCount, p.LastSeen, time.Now().Format("2006-01-02 15:04:05"))
 	return err
 }
@@ -822,9 +840,9 @@ func (s *Store) ListProfiles(scope string, limit int) ([]UserProfile, error) {
 	var rows *sql.Rows
 	var err error
 	if scope != "" && scope != "all" {
-		rows, err = s.db.Query(`SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday, preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, interaction_count, last_seen FROM user_profiles WHERE scope = ? ORDER BY interaction_count DESC LIMIT ?`, scope, limit)
+		rows, err = s.db.Query(`SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday, preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, persona_images_json, interaction_count, last_seen FROM user_profiles WHERE scope = ? ORDER BY interaction_count DESC LIMIT ?`, scope, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday, preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, interaction_count, last_seen FROM user_profiles ORDER BY interaction_count DESC LIMIT ?`, limit)
+		rows, err = s.db.Query(`SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday, preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, persona_images_json, interaction_count, last_seen FROM user_profiles ORDER BY interaction_count DESC LIMIT ?`, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -837,8 +855,8 @@ func scanProfiles(rows *sql.Rows) []UserProfile {
 	var out []UserProfile
 	for rows.Next() {
 		var p UserProfile
-		var al, pr, di, ha, tr, fa, no string
-		if rows.Scan(&p.ProfileKey, &p.UserID, &p.Scope, &p.PrimaryName, &al, &p.Birthday, &pr, &di, &ha, &tr, &fa, &no, &p.InteractionCount, &p.LastSeen) != nil {
+		var al, pr, di, ha, tr, fa, no, pi string
+		if rows.Scan(&p.ProfileKey, &p.UserID, &p.Scope, &p.PrimaryName, &al, &p.Birthday, &pr, &di, &ha, &tr, &fa, &no, &pi, &p.InteractionCount, &p.LastSeen) != nil {
 			continue
 		}
 		_ = json.Unmarshal([]byte(al), &p.Aliases)
@@ -848,7 +866,162 @@ func scanProfiles(rows *sql.Rows) []UserProfile {
 		_ = json.Unmarshal([]byte(tr), &p.Traits)
 		_ = json.Unmarshal([]byte(fa), &p.Facts)
 		_ = json.Unmarshal([]byte(no), &p.Notes)
+		_ = json.Unmarshal([]byte(pi), &p.PersonaImages)
 		out = append(out, p)
+	}
+	return out
+}
+
+// FindProfile 按 scope + userID 查找已有档案（兼容历史 `:` 或 `::` key）；若 scope 为空则返回互动最多的那条。
+func (s *Store) FindProfile(scope, userID string) (*UserProfile, bool) {
+	uid := strings.TrimSpace(userID)
+	sc := strings.TrimSpace(scope)
+	if uid == "" {
+		return nil, false
+	}
+	var rows *sql.Rows
+	var err error
+	if sc != "" {
+		rows, err = s.db.Query(`
+			SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday,
+				preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, persona_images_json,
+				interaction_count, last_seen
+			FROM user_profiles WHERE scope = ? AND user_id = ? LIMIT 1
+		`, sc, uid)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday,
+				preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, persona_images_json,
+				interaction_count, last_seen
+			FROM user_profiles WHERE user_id = ? ORDER BY interaction_count DESC LIMIT 1
+		`, uid)
+	}
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+	ps := scanProfiles(rows)
+	if len(ps) == 0 {
+		return nil, false
+	}
+	return &ps[0], true
+}
+
+// AddPersonaImage 将一张自设/人设参考图正式写入指定用户的 SQLite 档案（按路径去重，不存在档案时自动建档）。
+func (s *Store) AddPersonaImage(scope, userID, primaryName string, img PersonaImage) (*UserProfile, error) {
+	uid := strings.TrimSpace(userID)
+	sc := strings.TrimSpace(scope)
+	if uid == "" {
+		return nil, fmt.Errorf("missing user_id")
+	}
+	if sc == "" {
+		sc = "global"
+	}
+	if strings.TrimSpace(img.ID) == "" {
+		img.ID = fmt.Sprintf("pi_%d", time.Now().UnixNano())
+	}
+	if strings.TrimSpace(img.AddedAt) == "" {
+		img.AddedAt = time.Now().Format("2006-01-02 15:04")
+	}
+	var p UserProfile
+	if old, ok := s.FindProfile(sc, uid); ok {
+		p = *old
+		if p.PrimaryName == "" && strings.TrimSpace(primaryName) != "" {
+			p.PrimaryName = strings.TrimSpace(primaryName)
+		}
+	} else {
+		p = UserProfile{
+			ProfileKey:       sc + ":" + uid,
+			UserID:           uid,
+			Scope:            sc,
+			PrimaryName:      strings.TrimSpace(primaryName),
+			InteractionCount: 1,
+		}
+	}
+	p.LastSeen = time.Now().Format("2006-01-02 15:04:05")
+	replaced := false
+	for i := range p.PersonaImages {
+		if p.PersonaImages[i].Path == img.Path {
+			if img.Note != "" {
+				p.PersonaImages[i].Note = img.Note
+			}
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		p.PersonaImages = append(p.PersonaImages, img)
+	}
+	if err := s.UpsertProfile(p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// DeletePersonaImage 从指定用户档案中移除一张自设参考图，返回被删除图片的相对路径。
+func (s *Store) DeletePersonaImage(scope, userID, imageID string) (string, error) {
+	old, ok := s.FindProfile(scope, userID)
+	if !ok {
+		return "", fmt.Errorf("未找到用户档案")
+	}
+	target := strings.TrimSpace(imageID)
+	var removedPath string
+	var kept []PersonaImage
+	for _, pi := range old.PersonaImages {
+		if pi.ID == target || pi.Path == target {
+			removedPath = pi.Path
+			continue
+		}
+		kept = append(kept, pi)
+	}
+	if removedPath == "" {
+		return "", fmt.Errorf("未找到对应人设图")
+	}
+	old.PersonaImages = kept
+	if err := s.UpsertProfile(*old); err != nil {
+		return "", err
+	}
+	return removedPath, nil
+}
+
+// FindPersonaImagesByTarget 按 QQ 号、主昵称或别名跨群检索某位群友已归档的自设/人设参考图（供 generate_image 联动图生图）。
+func (s *Store) FindPersonaImagesByTarget(target string) []PersonaImage {
+	tu := strings.TrimSpace(target)
+	if tu == "" {
+		return nil
+	}
+	all, err := s.ListProfiles("", 500)
+	if err != nil {
+		return nil
+	}
+	low := strings.ToLower(tu)
+	seen := map[string]bool{}
+	var out []PersonaImage
+	for _, p := range all {
+		if len(p.PersonaImages) == 0 {
+			continue
+		}
+		matched := p.UserID == tu ||
+			strings.ToLower(strings.TrimSpace(p.PrimaryName)) == low ||
+			(len([]rune(low)) >= 2 && strings.Contains(strings.ToLower(p.PrimaryName), low))
+		if !matched {
+			for _, al := range p.Aliases {
+				alLow := strings.ToLower(strings.TrimSpace(al))
+				if alLow == low || (len([]rune(low)) >= 2 && strings.Contains(alLow, low)) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		for _, pi := range p.PersonaImages {
+			if pi.Path != "" && !seen[pi.Path] {
+				seen[pi.Path] = true
+				out = append(out, pi)
+			}
+		}
 	}
 	return out
 }
@@ -871,7 +1044,7 @@ func (s *Store) FormatProfilesForSpeakers(chatID string, userIDs []string, maxPr
 		seen[uid] = true
 		rows, err := s.db.Query(`
 			SELECT profile_key, user_id, scope, primary_name, aliases_json, birthday,
-				preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json,
+				preferences_json, dislikes_json, habits_json, traits_json, facts_json, notes_json, persona_images_json,
 				interaction_count, last_seen
 			FROM user_profiles
 			WHERE user_id = ?

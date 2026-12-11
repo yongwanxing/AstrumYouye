@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -221,10 +222,11 @@ func (b *BrowserController) checkMemoryGuardLocked(starting bool) error {
 		return fmt.Errorf("服务器可用内存跌破 %.0f MiB（当前 %.0f MiB），已紧急关闭浏览器保底", browserEmergencyAvailMemMB, avail)
 	}
 	if !starting && b.cmd != nil && b.cmd.Process != nil {
-		rss := readProcessGroupRSSMB(b.cmd.Process.Pid)
-		if rss > browserMaxRSSMB {
+		pss := readProcessGroupRSSMB(b.cmd.Process.Pid)
+		if pss > browserMaxRSSMB {
+			log.Printf("[WebBrowser] 真实物理内存 PSS=%.0f MiB 超过上限 %.0f MiB，触发自动回收", pss, browserMaxRSSMB)
 			b.closeLocked("rss_limit_exceeded")
-			return fmt.Errorf("浏览器内存占用过高（%.0f MiB > %.0f MiB），已自动回收防 OOM", rss, browserMaxRSSMB)
+			return fmt.Errorf("浏览器真实物理内存占用过高（%.0f MiB > %.0f MiB），已自动回收防 OOM", pss, browserMaxRSSMB)
 		}
 	}
 	return nil
@@ -263,25 +265,42 @@ func (b *BrowserController) ensureStartedLocked(ctx context.Context) error {
 		"--no-sandbox",
 		"--disable-setuid-sandbox",
 		"--disable-gpu",
+		"--disable-software-rasterizer",
 		"--disable-dev-shm-usage",
+		"--renderer-process-limit=1",
 		"--disable-extensions",
 		"--disable-background-networking",
+		"--disable-background-timer-throttling",
 		"--disable-default-apps",
 		"--disable-sync",
 		"--disable-translate",
+		"--disable-component-update",
+		"--disable-domain-reliability",
+		"--disable-client-side-phishing-detection",
+		"--disable-crash-reporter",
+		"--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
 		"--metrics-recording-only",
 		"--mute-audio",
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-blink-features=AutomationControlled",
+		"--lang=zh-CN",
+		"--disk-cache-size=16777216",
 		"--hide-scrollbars",
 		fmt.Sprintf("--window-size=%d,%d", browserViewportW, browserViewportH),
 		"--js-flags=--max-old-space-size=320",
 		"--remote-debugging-address=127.0.0.1",
 		fmt.Sprintf("--remote-debugging-port=%d", port),
 		"--user-data-dir=" + tmpDir,
-		"about:blank",
 	}
+	if proxyURL := resolveOutboundProxy(b.projectRoot); proxyURL != "" {
+		args = append(args,
+			"--proxy-server="+proxyURL,
+			// 国内主流站点直连，避免海外出口代理触发抖音/B站/小红书地区锁区，同时海外站仍正常走代理
+			"--proxy-bypass-list=localhost;127.0.0.1;*.douyin.com;*.iesdouyin.com;*.douyinvod.com;*.douyincdn.com;*.byteimg.com;*.bilibili.com;*.b23.tv;*.bilivideo.com;*.xiaohongshu.com;*.xhslink.com;*.kuaishou.com;*.weibo.com;*.weibo.cn;*.qq.com",
+		)
+	}
+	args = append(args, "about:blank")
 	baseLower := strings.ToLower(filepath.Base(bin))
 	if !strings.Contains(baseLower, "headless") {
 		args = append([]string{"--headless=new"}, args...)
@@ -950,6 +969,416 @@ func parseFlexibleRef(raw json.RawMessage) int {
 		}
 	}
 	return 0
+}
+
+// DouyinDOMResult 表示通过真实无头 Chrome 打开抖音详情页后提取到的公开内容与媒体地址。
+type DouyinDOMResult struct {
+	VideoID       string   `json:"video_id"`
+	PageURL       string   `json:"page_url"`
+	Title         string   `json:"title"`
+	Author        string   `json:"author"`
+	Desc          string   `json:"desc"`
+	VideoURL      string   `json:"video_url"`
+	CoverURL      string   `json:"cover_url"`
+	Images        []string `json:"images"`
+	BlockedReason string   `json:"blocked_reason,omitempty"`
+}
+
+var douyinVideoIDRe = regexp.MustCompile(`/(?:video|note)/(\d{15,22})`)
+
+// resolveDouyinVideoID 跟随短链 302 提取抖音作品 ID 与是否为图文 note（直连国内，不走海外代理，且每跳做 SSRF 校验）。
+func resolveDouyinVideoID(ctx context.Context, rawURL string) (videoID string, isNote bool, err error) {
+	if m := douyinVideoIDRe.FindStringSubmatch(rawURL); len(m) >= 2 {
+		return m[1], strings.Contains(rawURL, "/note/"), nil
+	}
+	if u, uErr := url.Parse(rawURL); uErr == nil {
+		if mid := strings.TrimSpace(u.Query().Get("modal_id")); len(mid) >= 15 {
+			return mid, false, nil
+		}
+	}
+	finalURL := rawURL
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 6 {
+				return http.ErrUseLastResponse
+			}
+			if err := ValidateBrowserURL(req.URL.String()); err != nil {
+				return err
+			}
+			finalURL = req.URL.String()
+			if douyinVideoIDRe.MatchString(finalURL) || req.URL.Query().Get("modal_id") != "" {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", false, err
+	}
+	req.Header.Set("User-Agent", browserMobileUA)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false, err
+	}
+	_ = resp.Body.Close()
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if baseU, bErr := url.Parse(finalURL); bErr == nil {
+			if nextU, nErr := baseU.Parse(loc); nErr == nil {
+				finalURL = nextU.String()
+			}
+		}
+	}
+	if m := douyinVideoIDRe.FindStringSubmatch(finalURL); len(m) >= 2 {
+		return m[1], strings.Contains(finalURL, "/note/"), nil
+	}
+	if u, uErr := url.Parse(finalURL); uErr == nil {
+		if mid := strings.TrimSpace(u.Query().Get("modal_id")); len(mid) >= 15 {
+			return mid, false, nil
+		}
+	}
+	return "", false, fmt.Errorf("未能从链接提取抖音作品 ID（最终跳转=%s）", finalURL)
+}
+
+func parseCookieHeaderPairs(cookieStr string) [][2]string {
+	var out [][2]string
+	for _, seg := range strings.Split(cookieStr, ";") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		eq := strings.IndexByte(seg, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(seg[:eq])
+		v := strings.TrimSpace(seg[eq+1:])
+		if k == "" || v == "" {
+			continue
+		}
+		out = append(out, [2]string{k, v})
+	}
+	return out
+}
+
+// ExtractDouyinPage 使用本机真实无头 Chrome（国内直连 + 用户自有 Cookie，零第三方服务）打开抖音作品页，
+// 优先捕获浏览器自身请求回来的 /aweme/v1/web/aweme/detail/ 响应 JSON 及首屏 SSR 嵌入数据提取无水印 MP4/图集直链，
+// 完成后立即切回 about:blank 卸载抖音重型页面释放内存，防止后台推荐流撑爆 PSS。
+// 若页面触发人机验证码/登录墙，如实返回 BlockedReason，绝不绕过验证码。
+func (b *BrowserController) ExtractDouyinPage(ctx context.Context, shareURL, cookieStr string) (DouyinDOMResult, error) {
+	videoID, isNote, err := resolveDouyinVideoID(ctx, shareURL)
+	if err != nil {
+		return DouyinDOMResult{}, err
+	}
+	targetURL := fmt.Sprintf("https://www.douyin.com/video/%s", videoID)
+	if isNote {
+		targetURL = fmt.Sprintf("https://www.douyin.com/note/%s", videoID)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.ensureStartedLocked(ctx); err != nil {
+		return DouyinDOMResult{}, err
+	}
+	b.applyViewportAndUALocked(ctx, false)
+
+	// 注册一次性 XHR/Fetch 观察钩子，无侵入记录抖音页面自己请求回来的 aweme/detail 详情 JSON
+	var hookID string
+	hookScript := fmt.Sprintf(`(() => {
+  const TARGET_ID = %q;
+  window.__YOUYE_DY_DETAIL = null;
+  const captureText = (url, text) => {
+    if (!text || typeof text !== 'string' || text.length < 40) return;
+    if (!url || (!url.includes('/aweme/detail') && !url.includes('aweme_detail') && !url.includes('/aweme/slidesinfo'))) return;
+    try {
+      const obj = JSON.parse(text);
+      const d = obj && (obj.aweme_detail || (Array.isArray(obj.aweme_details) && obj.aweme_details[0]));
+      if (d && (!TARGET_ID || String(d.aweme_id || '') === TARGET_ID || !window.__YOUYE_DY_DETAIL)) {
+        window.__YOUYE_DY_DETAIL = d;
+      }
+    } catch (_) {}
+  };
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function(...args) {
+      const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+      return origFetch.apply(this, args).then(resp => {
+        try {
+          if (url && (url.includes('/aweme/detail') || url.includes('/aweme/slidesinfo'))) {
+            resp.clone().text().then(t => captureText(url, t)).catch(() => {});
+          }
+        } catch (_) {}
+        return resp;
+      });
+    };
+  }
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    this.__youye_url = String(url || '');
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function() {
+    this.addEventListener('load', function() {
+      try {
+        if (this.__youye_url && (this.__youye_url.includes('/aweme/detail') || this.__youye_url.includes('/aweme/slidesinfo'))) {
+          captureText(this.__youye_url, this.responseText);
+        }
+      } catch (_) {}
+    });
+    return origSend.apply(this, arguments);
+  };
+})();`, videoID)
+	if rawHook, hErr := b.callCDPWithTimeoutLocked(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": hookScript}, 5*time.Second, false); hErr == nil {
+		var hResp struct {
+			Identifier string `json:"identifier"`
+		}
+		if json.Unmarshal(rawHook, &hResp) == nil {
+			hookID = hResp.Identifier
+		}
+	}
+	// 无论成败，退出前卸载钩子并立刻切回 about:blank，掐断抖音后台推荐流预加载，防止内存暴涨
+	defer func() {
+		if b.isRunningLocked() {
+			if hookID != "" {
+				_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.removeScriptToEvaluateOnNewDocument", map[string]any{"identifier": hookID}, 2*time.Second, false)
+			}
+			_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.stopLoading", nil, 2*time.Second, false)
+			_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.navigate", map[string]any{"url": "about:blank"}, 3*time.Second, false)
+			b.currentURL = "about:blank"
+			b.currentTit = ""
+		}
+	}()
+
+	// 注入用户自有抖音 Cookie 到真实 Chrome 会话（让真浏览器自带真 TLS 与 JS 环境访问）
+	if pairs := parseCookieHeaderPairs(cookieStr); len(pairs) > 0 {
+		var cdpCookies []map[string]any
+		for _, kv := range pairs {
+			cdpCookies = append(cdpCookies, map[string]any{
+				"name":   kv[0],
+				"value":  kv[1],
+				"domain": ".douyin.com",
+				"path":   "/",
+				"secure": true,
+			})
+		}
+		_, _ = b.callCDPWithTimeoutLocked(ctx, "Network.setCookies", map[string]any{"cookies": cdpCookies}, 5*time.Second, false)
+	}
+
+	if _, err := b.callCDPWithTimeoutLocked(ctx, "Page.navigate", map[string]any{"url": targetURL}, 15*time.Second, false); err != nil {
+		_, _ = b.callCDPWithTimeoutLocked(ctx, "Page.stopLoading", nil, 3*time.Second, false)
+	}
+
+	// 等待 XHR 捕获到 aweme_detail、或页面内嵌出 play_addr / 拦截提示（最多等 9s）
+	deadline := time.Now().Add(9 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		var ready bool
+		_ = b.evalJSONLocked(ctx, `(() => {
+  if (window.__YOUYE_DY_DETAIL) return true;
+  const txt = (document.body && document.body.innerText) || '';
+  if (txt.includes('验证码') || txt.includes('验证以继续') || txt.includes('滑块') || txt.includes('请尝试在抖音')) return true;
+  const rd = document.getElementById('RENDER_DATA');
+  if (rd && rd.textContent && rd.textContent.includes('play_addr')) return true;
+  if (document.querySelector('video') && document.querySelector('[data-e2e="detail-video-info"], [data-e2e="video-desc"]')) {
+    const scripts = Array.from(document.scripts || []);
+    for (const sc of scripts) {
+      if (sc.textContent && sc.textContent.includes('play_addr') && sc.textContent.includes('url_list')) return true;
+    }
+  }
+  return false;
+})()`, &ready)
+		if ready {
+			time.Sleep(450 * time.Millisecond)
+			break
+		}
+		time.Sleep(350 * time.Millisecond)
+	}
+
+	if err := b.checkMemoryGuardLocked(false); err != nil {
+		return DouyinDOMResult{}, err
+	}
+
+	var res DouyinDOMResult
+	extractJS := fmt.Sprintf(`(() => {
+  const TARGET_ID = %q;
+  const bodyText = ((document.body && document.body.innerText) || '').replace(/\r/g, '');
+  const title = (document.title || '').trim();
+  let blocked = '';
+  if (bodyText.includes('拖动滑块') || bodyText.includes('安全验证') || bodyText.includes('完成验证') || title.includes('验证码')) {
+    blocked = '抖音对当前服务器 IP 弹出了人机安全验证（无法自动绕过）';
+  } else if (bodyText.includes('抱歉出错了') || bodyText.includes('请尝试在抖音')) {
+    blocked = '抖音页面拒绝播放（提示需在抖音 App 内观看或当前 IP 受限）';
+  }
+
+  const pickBestVideoURL = (videoObj) => {
+    if (!videoObj || typeof videoObj !== 'object') return '';
+    // 优先在 bit_rate 里挑体积合适（<= 16MB）的 H.264/MP4 无水印直链，下载最快且不超多模态 18MB 上限
+    const rates = Array.isArray(videoObj.bit_rate) ? videoObj.bit_rate : [];
+    const cands = [];
+    for (const r of rates) {
+      const pa = r && r.play_addr;
+      const urls = (pa && Array.isArray(pa.url_list)) ? pa.url_list : [];
+      const u = urls.find(x => typeof x === 'string' && /^https?:\/\//i.test(x) && !x.includes('playwm')) || urls.find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
+      if (!u) continue;
+      const sz = Number((pa && pa.data_size) || 0);
+      const isH265 = Number(r.is_h265 || 0) === 1;
+      cands.push({ url: u.replace('playwm', 'play'), size: sz, isH265 });
+    }
+    if (cands.length > 0) {
+      const maxOK = 16 * 1024 * 1024;
+      const fit = cands.filter(c => c.size > 0 && c.size <= maxOK);
+      const pool = fit.length > 0 ? fit : cands;
+      pool.sort((a, b) => {
+        if (a.isH265 !== b.isH265) return a.isH265 ? 1 : -1;
+        return (a.size || 9e12) - (b.size || 9e12);
+      });
+      return pool[0].url;
+    }
+    const pa = videoObj.play_addr;
+    if (pa && Array.isArray(pa.url_list)) {
+      const u = pa.url_list.find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
+      if (u) return u.replace('playwm', 'play');
+    }
+    return '';
+  };
+
+  let videoUrl = '';
+  let coverUrl = '';
+  let desc = '';
+  let author = '';
+  const imgList = [];
+
+  const applyDetailObj = (d) => {
+    if (!d || typeof d !== 'object') return;
+    if (!desc && typeof d.desc === 'string') desc = d.desc.trim();
+    if (!author && d.author && typeof d.author.nickname === 'string') author = d.author.nickname.trim();
+    if (!videoUrl && d.video) videoUrl = pickBestVideoURL(d.video);
+    if (!coverUrl && d.video && d.video.cover && Array.isArray(d.video.cover.url_list)) {
+      const cu = d.video.cover.url_list.find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
+      if (cu) coverUrl = cu;
+    }
+    if (Array.isArray(d.images) && d.images.length > 0) {
+      for (const im of d.images) {
+        const ul = im && Array.isArray(im.url_list) ? im.url_list : [];
+        const iu = ul.find(x => typeof x === 'string' && /^https?:\/\//i.test(x) && !x.includes('.webp')) || ul.find(x => typeof x === 'string' && /^https?:\/\//i.test(x));
+        if (iu && imgList.length < 6) imgList.push(iu);
+      }
+    }
+  };
+
+  // 1. 优先读取 XHR/Fetch 捕获的完整 aweme_detail JSON
+  if (window.__YOUYE_DY_DETAIL) {
+    applyDetailObj(window.__YOUYE_DY_DETAIL);
+  }
+
+  // 2. 扫描首屏 SSR 内嵌数据（RENDER_DATA 或 script 中的 aweme_detail / play_addr）
+  const scanForAweme = (node, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 8) return null;
+    if (node.aweme_id && (String(node.aweme_id) === TARGET_ID || !TARGET_ID) && (node.video || node.images)) {
+      return node;
+    }
+    if (Array.isArray(node)) {
+      for (const it of node) {
+        const found = scanForAweme(it, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+    for (const k of Object.keys(node)) {
+      const found = scanForAweme(node[k], depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  if (!videoUrl && imgList.length === 0) {
+    const rd = document.getElementById('RENDER_DATA');
+    if (rd && rd.textContent) {
+      try {
+        const parsed = JSON.parse(decodeURIComponent(rd.textContent));
+        const found = scanForAweme(parsed);
+        if (found) applyDetailObj(found);
+      } catch (_) {}
+    }
+  }
+
+  // 3. 兜底扫描页面脚本文本中的 douyinvod / play_addr 直链（支持 Next.js/React SSR 逃逸字符串）
+  if (!videoUrl && imgList.length === 0) {
+    const scripts = Array.from(document.scripts || []);
+    for (const sc of scripts) {
+      const raw = sc.textContent || '';
+      if (!raw.includes('douyinvod.com') && !raw.includes('play_addr')) continue;
+      const unesc = raw.replace(/\\u002F/gi, '/').replace(/\\u0026/gi, '&').replace(/\\\//g, '/').replace(/\\"/g, '"');
+      const m = unesc.match(/https?:\/\/[a-z0-9.\-]*douyinvod\.com\/[^\s"'<>\\]+/i);
+      if (m && m[0]) {
+        videoUrl = m[0].replace('playwm', 'play');
+        break;
+      }
+    }
+  }
+
+  // 4. DOM 文本与 video/img 元素兜底
+  const vids = Array.from(document.querySelectorAll('video'));
+  for (const v of vids) {
+    if (!coverUrl && v.poster && /^https?:\/\//i.test(v.poster)) coverUrl = v.poster;
+    if (!videoUrl) {
+      const cand = [v.currentSrc, v.src, ...Array.from(v.querySelectorAll('source')).map(s => s.src)];
+      for (const c of cand) {
+        if (c && /^https?:\/\//i.test(c) && !c.startsWith('blob:')) { videoUrl = c; break; }
+      }
+    }
+  }
+  const pickText = (sels) => {
+    for (const s of sels) {
+      const el = document.querySelector(s);
+      if (el && el.innerText && el.innerText.trim()) return el.innerText.trim();
+    }
+    return '';
+  };
+  if (!desc) desc = pickText(['[data-e2e="detail-video-info"] h1', '[data-e2e="video-desc"]', 'h1']);
+  if (!author) author = pickText(['[data-e2e="user-info"] a', '[data-e2e="detail-video-info"] a[href*="/user/"]', 'a[href*="/user/"]']);
+  if (!desc) {
+    const metaDesc = document.querySelector('meta[name="description"], meta[property="og:description"]');
+    if (metaDesc) desc = (metaDesc.getAttribute('content') || '').trim();
+  }
+  if (!desc) {
+    desc = bodyText.split('\n').map(l => l.trim()).filter(l => l.length > 4).slice(0, 12).join('\n').slice(0, 800);
+  }
+  if (imgList.length === 0 && !videoUrl) {
+    for (const img of Array.from(document.querySelectorAll('img'))) {
+      const src = img.currentSrc || img.src || '';
+      if (!/^https?:\/\//i.test(src)) continue;
+      const r = img.getBoundingClientRect();
+      if (r.width >= 260 && r.height >= 200 && !src.includes('avatar') && !src.includes('logo')) {
+        imgList.push(src);
+      }
+      if (imgList.length >= 6) break;
+    }
+  }
+  if (!coverUrl && imgList.length > 0) coverUrl = imgList[0];
+
+  return {
+    page_url: location.href,
+    title,
+    author: author.slice(0, 80),
+    desc: desc.slice(0, 1000),
+    video_url: videoUrl,
+    cover_url: coverUrl,
+    images: imgList,
+    blocked_reason: blocked,
+  };
+})()`, videoID)
+
+	if err := b.evalJSONLocked(ctx, extractJS, &res); err != nil {
+		return DouyinDOMResult{}, err
+	}
+	res.VideoID = videoID
+	b.touchIdleLocked()
+	return res, nil
 }
 
 // RegisterBrowserTools 注册可交互无头浏览器工具 `web_browser`，返回控制器供进程退出时回收子进程。

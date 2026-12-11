@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -141,8 +143,15 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 				return ToolResult{Success: false, Error: err.Error(), Content: "拒绝访问该地址：" + err.Error()}
 			}
 			isMobile := isMobileShareHost(target)
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			if proxyStr := resolveOutboundProxy(""); proxyStr != "" {
+				if pu, pErr := url.Parse(proxyStr); pErr == nil {
+					transport.Proxy = http.ProxyURL(pu)
+				}
+			}
 			client := &http.Client{
-				Timeout: 15 * time.Second,
+				Timeout:   15 * time.Second,
+				Transport: transport,
 				CheckRedirect: func(req *http.Request, via []*http.Request) error {
 					if len(via) >= 8 {
 						return fmt.Errorf("重定向次数过多")
@@ -764,4 +773,67 @@ func asInt64Field(v any) int64 {
 		return int64(n)
 	}
 	return 0
+}
+
+// resolveOutboundProxy 读取 configs/proxy.json（或代理环境变量）并做 350ms TCP 探活，不可达自动回退直连。
+func resolveOutboundProxy(projectRoot string) string {
+	var candidates []string
+	if projectRoot != "" {
+		candidates = append(candidates, filepath.Join(projectRoot, "configs", "proxy.json"))
+	}
+	candidates = append(candidates, filepath.Join("configs", "proxy.json"))
+
+	var proxyStr string
+	for _, p := range candidates {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+			proxyStr = strings.TrimSpace(s)
+			break
+		}
+		var m map[string]any
+		if json.Unmarshal(raw, &m) == nil {
+			for _, k := range []string{"https", "http", "all", "proxy"} {
+				if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+					proxyStr = strings.TrimSpace(v)
+					break
+				}
+			}
+		}
+		if proxyStr != "" {
+			break
+		}
+	}
+	if proxyStr == "" {
+		for _, envKey := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+			if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+				proxyStr = v
+				break
+			}
+		}
+	}
+	if proxyStr == "" {
+		return ""
+	}
+	u, err := url.Parse(proxyStr)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	addr := u.Host
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		if u.Scheme == "https" {
+			addr += ":443"
+		} else {
+			addr += ":80"
+		}
+	}
+	conn, err := net.DialTimeout("tcp", addr, 350*time.Millisecond)
+	if err != nil {
+		return ""
+	}
+	_ = conn.Close()
+	return proxyStr
 }

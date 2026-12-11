@@ -54,7 +54,8 @@ func readLinuxMemAvailableMB() float64 {
 	return -1
 }
 
-// readProcessGroupRSSMB 统计指定进程组（pgid == rootPID）的物理内存总和（MiB），无法读取时返回 -1。
+// readProcessGroupRSSMB 统计指定进程组（pgid == rootPID）的真实物理内存总和（优先读 smaps_rollup 的 Pss，
+// 避免 Chrome 多进程把同一份 200+ MiB 共享代码段按 VmRSS 重复累加 5~6 次导致误杀）；无 smaps_rollup 时回退 RssAnon。
 func readProcessGroupRSSMB(rootPID int) float64 {
 	if rootPID <= 0 {
 		return -1
@@ -77,25 +78,59 @@ func readProcessGroupRSSMB(rootPID int) float64 {
 		if err != nil || pgid != rootPID {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join("/proc", ent.Name(), "status"))
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.HasPrefix(line, "VmRSS:") {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 {
-					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
-						totalKB += kb
-						found = true
-					}
-				}
-				break
-			}
+		if kb, ok := readProcPSSKB(ent.Name()); ok {
+			totalKB += kb
+			found = true
 		}
 	}
 	if !found {
 		return -1
 	}
 	return totalKB / 1024.0
+}
+
+func readProcPSSKB(pidStr string) (float64, bool) {
+	if raw, err := os.ReadFile(filepath.Join("/proc", pidStr, "smaps_rollup")); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "Pss:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
+						return kb, true
+					}
+				}
+				break
+			}
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join("/proc", pidStr, "status")); err == nil {
+		var anonKB, rssKB float64
+		hasAnon, hasRSS := false, false
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "RssAnon:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
+						anonKB = kb
+						hasAnon = true
+					}
+				}
+			} else if strings.HasPrefix(line, "VmRSS:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
+						rssKB = kb
+						hasRSS = true
+					}
+				}
+			}
+		}
+		if hasAnon {
+			return anonKB, true
+		}
+		if hasRSS {
+			return rssKB, true
+		}
+	}
+	return 0, false
 }

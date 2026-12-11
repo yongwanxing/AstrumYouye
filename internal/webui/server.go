@@ -1086,6 +1086,23 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = s.deps.Memory.DeleteProfile(sc, uid)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已删除档案"})
+		case "persona_delete":
+			sc := strings.TrimSpace(fmt.Sprint(req["scope"]))
+			uid := strings.TrimSpace(fmt.Sprint(req["user_id"]))
+			imgID := strings.TrimSpace(fmt.Sprint(req["image_id"]))
+			if uid == "" || uid == "<nil>" || imgID == "" || imgID == "<nil>" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 user_id 或 image_id"})
+				return
+			}
+			removedRel, err := s.deps.Memory.DeletePersonaImage(sc, uid, imgID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			if removedRel != "" && strings.HasPrefix(normalizeMediaRelPath(removedRel), "data/user_personas/") {
+				_ = os.Remove(filepath.Join(s.deps.ProjectRoot, filepath.FromSlash(normalizeMediaRelPath(removedRel))))
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已删除人设参考图"})
 		case "upsert", "save", "add":
 			sc := strings.TrimSpace(fmt.Sprint(req["scope"]))
 			uid := strings.TrimSpace(fmt.Sprint(req["user_id"]))
@@ -1096,20 +1113,30 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 			if sc == "" || sc == "<nil>" {
 				sc = "global"
 			}
+			pKey := sc + ":" + uid
+			var oldPersonas []memory.PersonaImage
+			var oldCount int
+			if old, ok := s.deps.Memory.FindProfile(sc, uid); ok {
+				pKey = old.ProfileKey
+				oldPersonas = old.PersonaImages
+				oldCount = old.InteractionCount
+			}
 			p := memory.UserProfile{
-				ProfileKey:  sc + "::" + uid,
-				UserID:      uid,
-				Scope:       sc,
-				PrimaryName: strings.TrimSpace(fmt.Sprint(req["primary_name"])),
-				Aliases:     toStringSlice(req["aliases"]),
-				Birthday:    strings.TrimSpace(fmt.Sprint(req["birthday"])),
-				Preferences: toStringSlice(req["preferences"]),
-				Dislikes:    toStringSlice(req["dislikes"]),
-				Habits:      toStringSlice(req["habits"]),
-				Traits:      toStringSlice(req["traits"]),
-				Facts:       toStringSlice(req["facts"]),
-				Notes:       toStringSlice(req["notes"]),
-				LastSeen:    time.Now().Format("2006-01-02 15:04"),
+				ProfileKey:       pKey,
+				UserID:           uid,
+				Scope:            sc,
+				PrimaryName:      strings.TrimSpace(fmt.Sprint(req["primary_name"])),
+				Aliases:          toStringSlice(req["aliases"]),
+				Birthday:         strings.TrimSpace(fmt.Sprint(req["birthday"])),
+				Preferences:      toStringSlice(req["preferences"]),
+				Dislikes:         toStringSlice(req["dislikes"]),
+				Habits:           toStringSlice(req["habits"]),
+				Traits:           toStringSlice(req["traits"]),
+				Facts:            toStringSlice(req["facts"]),
+				Notes:            toStringSlice(req["notes"]),
+				PersonaImages:    oldPersonas,
+				InteractionCount: oldCount,
+				LastSeen:         time.Now().Format("2006-01-02 15:04"),
 			}
 			if p.PrimaryName == "<nil>" {
 				p.PrimaryName = ""
@@ -1163,6 +1190,21 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 		if p.Birthday != "" {
 			detailCount++
 		}
+		personaViews := make([]map[string]any, 0, len(p.PersonaImages))
+		for _, pi := range p.PersonaImages {
+			rel := normalizeMediaRelPath(pi.Path)
+			imgURL := ""
+			if rel != "" {
+				imgURL = "/api/media?path=" + url.QueryEscape(rel)
+			}
+			personaViews = append(personaViews, map[string]any{
+				"id":        pi.ID,
+				"path":      rel,
+				"note":      pi.Note,
+				"added_at":  pi.AddedAt,
+				"image_url": imgURL,
+			})
+		}
 		filtered = append(filtered, map[string]any{
 			"profile_key":       p.ProfileKey,
 			"user_id":           p.UserID,
@@ -1178,8 +1220,8 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 			"traits":            nonNilSlice(p.Traits),
 			"facts":             nonNilSlice(p.Facts),
 			"notes":             nonNilSlice(p.Notes),
-			"persona_images":    []any{},
-			"persona_count":     0,
+			"persona_images":    personaViews,
+			"persona_count":     len(personaViews),
 			"detail_count":      detailCount,
 			"interaction_count": p.InteractionCount,
 			"last_seen":         p.LastSeen,
@@ -1216,13 +1258,19 @@ func (s *Server) handlePersonaUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "multipart 解析失败"})
 		return
 	}
-	file, header, err := r.FormFile("file")
+	file, header, err := r.FormFile("files")
+	if err != nil {
+		file, header, err = r.FormFile("file")
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少图片文件"})
 		return
 	}
 	defer file.Close()
+	scope := strings.TrimSpace(r.FormValue("scope"))
 	uid := strings.TrimSpace(r.FormValue("user_id"))
+	primaryName := strings.TrimSpace(r.FormValue("primary_name"))
+	note := strings.TrimSpace(r.FormValue("note"))
 	if uid == "" {
 		uid = "unknown"
 	}
@@ -1235,18 +1283,36 @@ func (s *Server) handlePersonaUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取图片失败"})
 		return
 	}
-	relPath := filepath.ToSlash(filepath.Join("data", "user_personas", fmt.Sprintf("%s_%d%s", uid, time.Now().Unix(), ext)))
+	safeUID := strings.NewReplacer(":", "_", "/", "_", "\\", "_", " ", "_").Replace(uid)
+	relPath := filepath.ToSlash(filepath.Join("data", "user_personas", fmt.Sprintf("%s_%d%s", safeUID, time.Now().UnixNano(), ext)))
 	absPath := filepath.Join(s.deps.ProjectRoot, filepath.FromSlash(relPath))
 	_ = os.MkdirAll(filepath.Dir(absPath), 0o755)
 	if err := os.WriteFile(absPath, data, 0o644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	var updatedProf any
+	if s.deps.Memory != nil && uid != "unknown" {
+		if prof, pErr := s.deps.Memory.AddPersonaImage(scope, uid, primaryName, memory.PersonaImage{
+			ID:      fmt.Sprintf("pi_%d", time.Now().UnixNano()),
+			Path:    relPath,
+			Note:    note,
+			AddedAt: time.Now().Format("2006-01-02 15:04"),
+		}); pErr == nil && prof != nil {
+			updatedProf = map[string]any{
+				"profile_key":  prof.ProfileKey,
+				"scope":        prof.Scope,
+				"user_id":      prof.UserID,
+				"primary_name": prof.PrimaryName,
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"path":      relPath,
 		"image_url": "/api/media?path=" + url.QueryEscape(relPath),
-		"message":   "人设参考图已上传",
+		"profile":   updatedProf,
+		"message":   "人设参考图已上传并入库",
 	})
 }
 

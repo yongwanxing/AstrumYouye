@@ -296,15 +296,32 @@ func personaRefImagePath(projectRoot string) string {
 	return ""
 }
 
-// findMemberPersonaImages 在 data/user_personas/ 或 user_profiles.json 中查找目标群友的自设参考图。
-func findMemberPersonaImages(projectRoot, targetUser string) []string {
+// findMemberPersonaImages 优先从 SQLite 群友档案（并兼容旧版 user_profiles.json）查找目标群友的自设参考图。
+func findMemberPersonaImages(deps ActionDeps, targetUser string) []string {
 	tu := strings.TrimSpace(targetUser)
 	if tu == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(projectRoot, "data", "user_profiles.json"))
+	seen := map[string]bool{}
+	var out []string
+	addPath := func(rel string) {
+		rel = strings.TrimSpace(rel)
+		if rel == "" || rel == "<nil>" {
+			return
+		}
+		if full, err := resolveSafeProjectFile(deps.ProjectRoot, rel); err == nil && !seen[full] {
+			seen[full] = true
+			out = append(out, full)
+		}
+	}
+	if deps.Memory != nil {
+		for _, pi := range deps.Memory.FindPersonaImagesByTarget(tu) {
+			addPath(pi.Path)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(deps.ProjectRoot, "data", "user_profiles.json"))
 	if err != nil {
-		return nil
+		return out
 	}
 	var parsed struct {
 		Profiles map[string]struct {
@@ -315,10 +332,9 @@ func findMemberPersonaImages(projectRoot, targetUser string) []string {
 		} `json:"profiles"`
 	}
 	if json.Unmarshal(raw, &parsed) != nil {
-		return nil
+		return out
 	}
 	low := strings.ToLower(tu)
-	var out []string
 	for _, p := range parsed.Profiles {
 		if len(p.PersonaImages) == 0 {
 			continue
@@ -336,18 +352,11 @@ func findMemberPersonaImages(projectRoot, targetUser string) []string {
 			continue
 		}
 		for _, item := range p.PersonaImages {
-			var rel string
 			switch v := item.(type) {
 			case string:
-				rel = v
+				addPath(v)
 			case map[string]any:
-				rel = fmt.Sprint(v["path"])
-			}
-			if rel == "" || rel == "<nil>" {
-				continue
-			}
-			if full, err := resolveSafeProjectFile(projectRoot, rel); err == nil {
-				out = append(out, full)
+				addPath(fmt.Sprint(v["path"]))
 			}
 		}
 	}
@@ -389,9 +398,9 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 		}
 	}
 
-	// 2. 群友自设参考图自动挂载
+	// 2. 群友自设参考图自动挂载（优先从 SQLite 档案实时读取，兼容旧版 user_profiles.json）
 	if strings.TrimSpace(args.TargetUser) != "" {
-		memberRefs := findMemberPersonaImages(deps.ProjectRoot, args.TargetUser)
+		memberRefs := findMemberPersonaImages(deps, args.TargetUser)
 		refInputs = append(refInputs, memberRefs...)
 	}
 

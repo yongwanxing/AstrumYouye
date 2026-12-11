@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"AstrumYouye/internal/config"
 	chatctx "AstrumYouye/internal/context"
@@ -725,5 +727,144 @@ func TestWebBrowserRegistrationSSRFAndFormatting(t *testing.T) {
 	ogSum := ExtractSharePageSummary(ogHTML, "https://www.xiaohongshu.com/explore/123")
 	if !strings.Contains(ogSum, "测试图文标题") || !strings.Contains(ogSum, "这是一条小红书分享摘要") {
 		t.Fatalf("unexpected OG share summary:\n%s", ogSum)
+	}
+}
+
+func TestParseVideoLinkToolRegistrationAndGuards(t *testing.T) {
+	platforms := ListSupportedVideoPlatforms()
+	joined := strings.Join(platforms, ",")
+	for _, want := range []string{"douyin", "redbook", "bilibili", "kuaishou"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected parse-video to support %q, got %v", want, platforms)
+		}
+	}
+
+	reg := NewRegistry()
+	RegisterVideoParserTools(reg, ActionDeps{ProjectRoot: t.TempDir()}, nil)
+	tc := ToolContext{ChatID: "G_TEST", Mode: "group"}
+
+	if r := reg.Execute(context.Background(), tc, "parse_video_link", `{}`); r.Success || r.Error != "missing_input" {
+		t.Fatalf("expected missing_input error, got %+v", r)
+	}
+	if r := reg.Execute(context.Background(), tc, "parse_video_link", `{"input":"没有链接的纯文案"}`); r.Success || r.Error != "no_url_found" {
+		t.Fatalf("expected no_url_found error, got %+v", r)
+	}
+	if r := reg.Execute(context.Background(), tc, "parse_video_link", `{"input":"http://127.0.0.1:8777/admin"}`); r.Success || r.Error != "ssrf_blocked" {
+		t.Fatalf("expected ssrf_blocked error, got %+v", r)
+	}
+
+	// 验证 configs/douyin_cookie.txt 自动热加载并跳过注释行与 Cookie: 前缀
+	tmpRoot := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(tmpRoot, "configs"), 0o755)
+	_ = os.WriteFile(filepath.Join(tmpRoot, "configs", "douyin_cookie.txt"), []byte("# 注释行\nCookie: sessionid=demo_test_cookie; ttwid=abc123\n"), 0o600)
+	t.Setenv("PARSE_VIDEO_DOUYIN_COOKIE", "")
+	if !loadVideoParserCookies(tmpRoot) {
+		t.Fatalf("expected manual douyin cookie detected")
+	}
+	if got := os.Getenv("PARSE_VIDEO_DOUYIN_COOKIE"); got != "sessionid=demo_test_cookie; ttwid=abc123" {
+		t.Fatalf("expected hot-loaded douyin cookie, got %q", got)
+	}
+
+	// 验证自动申领与缓存抖音访客 ttwid（含强制刷新）
+	hits := 0
+	ttSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		http.SetCookie(w, &http.Cookie{Name: "ttwid", Value: fmt.Sprintf("auto_token_%d", hits)})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ttSrv.Close()
+	oldEP := autoTTWIDEndpoint
+	autoTTWIDEndpoint = ttSrv.URL
+	autoTTWIDCookie = ""
+	autoTTWIDAt = time.Time{}
+	defer func() {
+		autoTTWIDEndpoint = oldEP
+		autoTTWIDCookie = ""
+		autoTTWIDAt = time.Time{}
+	}()
+	t.Setenv("PARSE_VIDEO_DOUYIN_COOKIE", "")
+	if !ensureAutoDouyinCookie(context.Background(), tmpRoot, false) || os.Getenv("PARSE_VIDEO_DOUYIN_COOKIE") != "ttwid=auto_token_1" {
+		t.Fatalf("expected first auto ttwid fetch, got %q", os.Getenv("PARSE_VIDEO_DOUYIN_COOKIE"))
+	}
+	// 12h 内复用缓存，不应重复请求
+	if !ensureAutoDouyinCookie(context.Background(), tmpRoot, false) || hits != 1 {
+		t.Fatalf("expected cached ttwid reused, hits=%d", hits)
+	}
+	// 强制刷新后重新领一枚
+	if !ensureAutoDouyinCookie(context.Background(), tmpRoot, true) || hits != 2 || os.Getenv("PARSE_VIDEO_DOUYIN_COOKIE") != "ttwid=auto_token_2" {
+		t.Fatalf("expected forced refresh ttwid=auto_token_2, hits=%d got=%q", hits, os.Getenv("PARSE_VIDEO_DOUYIN_COOKIE"))
+	}
+
+	// 验证真实 Chrome Cookie 拆分与抖音作品 ID 提取
+	pairs := parseCookieHeaderPairs("ttwid=1%7Cabc; sessionid=xyz123; invalid_seg; k=v=2")
+	if len(pairs) != 3 || pairs[0][0] != "ttwid" || pairs[2][1] != "v=2" {
+		t.Fatalf("unexpected parseCookieHeaderPairs: %+v", pairs)
+	}
+	vid, isNote, err := resolveDouyinVideoID(context.Background(), "https://www.douyin.com/note/7716836237688065331?from=share")
+	if err != nil || vid != "7716836237688065331" || !isNote {
+		t.Fatalf("unexpected resolveDouyinVideoID: vid=%q note=%v err=%v", vid, isNote, err)
+	}
+}
+
+func TestRememberUserProfileSavesPersonaImageAndLinksImageGen(t *testing.T) {
+	root := t.TempDir()
+	st, err := memory.Open(filepath.Join(root, "youye.db"), embed.NewHashedNgramEmbedder(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 先建立一条已有群友档案
+	_ = st.UpsertProfile(memory.UserProfile{
+		ProfileKey:  "group:G_PERSONA:555001",
+		UserID:      "555001",
+		Scope:       "group:G_PERSONA",
+		PrimaryName: "汝且侯",
+	})
+
+	imgStore := NewImageIndexStore(filepath.Join(root, "data", "image_store"))
+	fakePNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+	tag1, _ := imgStore.SaveWithSource("G_PERSONA", fakePNG, "image/png", "群聊引用图")
+	tag2, _ := imgStore.SaveWithSource("G_PERSONA", fakePNG, "image/png", "群聊引用图")
+
+	deps := ActionDeps{
+		Config:      config.Default(),
+		Memory:      st,
+		ImageStore:  imgStore,
+		ProjectRoot: root,
+	}
+	reg := NewRegistry()
+	RegisterActionTools(reg, deps)
+	tc := ToolContext{ChatID: "G_PERSONA", Mode: "group", IsMaster: true}
+
+	// 1. 显式传 persona_image="[img:001]" 入库
+	r1 := reg.Execute(context.Background(), tc, "remember_user_profile", fmt.Sprintf(`{"user_id":"555001","name":"汝且侯","persona_image":%q,"persona_note":"黑发红瞳三视图"}`, tag1))
+	if !r1.Success || !strings.Contains(r1.Content, "自设参考图已永久入库") {
+		t.Fatalf("expected persona image saved via persona_image arg, got %+v", r1)
+	}
+
+	// 2. 即使模型漏传 persona_image、只把 [img:002] 写在 fact 里且仅传昵称，也能自动匹配档案并入库
+	r2 := reg.Execute(context.Background(), tc, "remember_user_profile", fmt.Sprintf(`{"user_id":"汝且侯","fact":"自设形象为冷淡少年（三视图参考图 %s）"}`, tag2))
+	if !r2.Success || !strings.Contains(r2.Content, "自设参考图已永久入库") {
+		t.Fatalf("expected fallback persona image extraction from fact, got %+v", r2)
+	}
+
+	// 3. 验证 SQLite 持久化与 generate_image 自动查图联动
+	prof, ok := st.FindProfile("group:G_PERSONA", "555001")
+	if !ok || len(prof.PersonaImages) != 2 {
+		t.Fatalf("expected 2 persona images in SQLite profile, got ok=%v prof=%+v", ok, prof)
+	}
+	refs := findMemberPersonaImages(deps, "汝且侯")
+	if len(refs) != 2 {
+		t.Fatalf("expected generate_image to find 2 persona images for 汝且侯, got %v", refs)
+	}
+
+	// 4. 验证删除人设图
+	if _, err := st.DeletePersonaImage("group:G_PERSONA", "555001", prof.PersonaImages[0].ID); err != nil {
+		t.Fatalf("DeletePersonaImage failed: %v", err)
+	}
+	prof2, _ := st.FindProfile("group:G_PERSONA", "555001")
+	if len(prof2.PersonaImages) != 1 {
+		t.Fatalf("expected 1 persona image left after delete, got %d", len(prof2.PersonaImages))
 	}
 }

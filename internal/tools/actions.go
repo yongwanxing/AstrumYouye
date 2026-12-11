@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -14,8 +15,11 @@ import (
 
 	"AstrumYouye/internal/config"
 	"AstrumYouye/internal/gateway"
+	"AstrumYouye/internal/llm"
 	"AstrumYouye/internal/memory"
 )
+
+var imgShortTagRe = regexp.MustCompile(`(?i)\[img:\d+\]`)
 
 // ActionDeps 汇聚动作类工具所需的网关、存储与安全开关。
 type ActionDeps struct {
@@ -23,6 +27,7 @@ type ActionDeps struct {
 	Gateway     *gateway.OneBotGateway
 	Memory      *memory.Store
 	ImageStore  *ImageIndexStore
+	LLMClient   *llm.Client
 	ProjectRoot string
 	NoNapCat    bool
 }
@@ -320,19 +325,21 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 	// 3d. send_markdown_card（幽夜专属 Markdown 手账卡片渲染发图）
 	registerMarkdownCardTool(reg, deps)
 
-	// 4. remember_user_profile（实时沉淀群友/主人喜好、忌口、生日、特征进 SQLite）
+	// 4. remember_user_profile（实时沉淀群友/主人喜好、忌口、生日、特征及自设/人设参考图进 SQLite）
 	reg.Register(Spec{
 		Name:        "remember_user_profile",
-		Description: "把群友或主人的重要信息（生日、喜好、忌口、特点或事实）长期记入 SQLite 档案。",
+		Description: "把群友或主人的重要信息（生日、喜好、忌口、特点、事实，以及自设/人设参考图 [img:XXX]）长期记入 SQLite 档案与自设图库（供画图自动图生图联动）。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"user_id":    map[string]any{"type": "string", "description": "对方 QQ 号"},
-				"name":       map[string]any{"type": "string", "description": "对方昵称"},
-				"birthday":   map[string]any{"type": "string", "description": "可选：生日 MM-DD"},
-				"preference": map[string]any{"type": "string", "description": "可选：新增一条喜好"},
-				"dislike":    map[string]any{"type": "string", "description": "可选：新增一条忌口/雷点"},
-				"fact":       map[string]any{"type": "string", "description": "可选：新增一条印象或事实"},
+				"user_id":       map[string]any{"type": "string", "description": "对方 QQ 号（如只知道昵称也可先填昵称，自动匹配本群档案）"},
+				"name":          map[string]any{"type": "string", "description": "对方昵称"},
+				"birthday":      map[string]any{"type": "string", "description": "可选：生日 MM-DD"},
+				"preference":    map[string]any{"type": "string", "description": "可选：新增一条喜好"},
+				"dislike":       map[string]any{"type": "string", "description": "可选：新增一条忌口/雷点"},
+				"fact":          map[string]any{"type": "string", "description": "可选：新增一条印象或事实"},
+				"persona_image": map[string]any{"type": "string", "description": "可选：要存入该用户「自设/人设参考图库」的图片索引（如 [img:007]）或本地路径"},
+				"persona_note":  map[string]any{"type": "string", "description": "可选：自设参考图备注/外貌标签（如 黑发红瞳三视图）"},
 			},
 			"required": []string{"user_id"},
 		},
@@ -341,48 +348,89 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 				return ToolResult{Success: false, Error: "no_memory", Content: "记忆库未就绪"}
 			}
 			var args struct {
-				UserID     string `json:"user_id"`
-				Name       string `json:"name"`
-				Birthday   string `json:"birthday"`
-				Preference string `json:"preference"`
-				Dislike    string `json:"dislike"`
-				Fact       string `json:"fact"`
+				UserID       string `json:"user_id"`
+				Name         string `json:"name"`
+				Birthday     string `json:"birthday"`
+				Preference   string `json:"preference"`
+				Dislike      string `json:"dislike"`
+				Fact         string `json:"fact"`
+				PersonaImage string `json:"persona_image"`
+				PersonaNote  string `json:"persona_note"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
 			uid := strings.TrimSpace(args.UserID)
-			if uid == "" {
-				return ToolResult{Success: false, Error: "missing_user_id", Content: "缺少用户 QQ 号"}
+			name := strings.TrimSpace(args.Name)
+			if uid == "" && name == "" {
+				return ToolResult{Success: false, Error: "missing_user_id", Content: "缺少用户 QQ 号或昵称"}
 			}
 			scope := "group:" + tc.ChatID
 			if tc.Mode != "group" {
 				scope = "private:" + tc.ChatID
 			}
-			key := scope + ":" + uid
-			p := memory.UserProfile{
-				ProfileKey:       key,
-				UserID:           uid,
-				Scope:            scope,
-				PrimaryName:      strings.TrimSpace(args.Name),
-				Birthday:         strings.TrimSpace(args.Birthday),
-				InteractionCount: 1,
-				LastSeen:         time.Now().Format("2006-01-02 15:04:05"),
-			}
-			if list, err := deps.Memory.ListProfiles(scope, 200); err == nil {
+
+			var p memory.UserProfile
+			foundOld := false
+			if list, err := deps.Memory.ListProfiles(scope, 300); err == nil {
+				// 优先按 QQ 精确匹配，其次按昵称/别名匹配（防模型把昵称填进 user_id 或漏填 QQ）
 				for _, old := range list {
-					if old.UserID == uid {
+					if uid != "" && old.UserID == uid {
 						p = old
-						if args.Name != "" {
-							p.PrimaryName = strings.TrimSpace(args.Name)
-						}
-						if args.Birthday != "" {
-							p.Birthday = strings.TrimSpace(args.Birthday)
-						}
-						p.InteractionCount++
-						p.LastSeen = time.Now().Format("2006-01-02 15:04:05")
+						foundOld = true
 						break
 					}
 				}
+				if !foundOld {
+					matchName := name
+					if matchName == "" {
+						matchName = uid
+					}
+					low := strings.ToLower(matchName)
+					for _, old := range list {
+						if strings.ToLower(strings.TrimSpace(old.PrimaryName)) == low ||
+							(len([]rune(low)) >= 2 && strings.Contains(strings.ToLower(old.PrimaryName), low)) {
+							p = old
+							uid = old.UserID
+							foundOld = true
+							break
+						}
+						for _, al := range old.Aliases {
+							if strings.ToLower(strings.TrimSpace(al)) == low {
+								p = old
+								uid = old.UserID
+								foundOld = true
+								break
+							}
+						}
+						if foundOld {
+							break
+						}
+					}
+				}
 			}
+			if !foundOld {
+				if uid == "" {
+					uid = "name:" + name
+				}
+				p = memory.UserProfile{
+					ProfileKey:       scope + ":" + uid,
+					UserID:           uid,
+					Scope:            scope,
+					PrimaryName:      name,
+					Birthday:         strings.TrimSpace(args.Birthday),
+					InteractionCount: 1,
+					LastSeen:         time.Now().Format("2006-01-02 15:04:05"),
+				}
+			} else {
+				if name != "" {
+					p.PrimaryName = name
+				}
+				if args.Birthday != "" {
+					p.Birthday = strings.TrimSpace(args.Birthday)
+				}
+				p.InteractionCount++
+				p.LastSeen = time.Now().Format("2006-01-02 15:04:05")
+			}
+
 			appendUnique := func(sl []string, v string) []string {
 				v = strings.TrimSpace(v)
 				if v == "" {
@@ -398,10 +446,67 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 			p.Preferences = appendUnique(p.Preferences, args.Preference)
 			p.Dislikes = appendUnique(p.Dislikes, args.Dislike)
 			p.Facts = appendUnique(p.Facts, args.Fact)
+
+			// 自动解析并永久落盘自设/人设参考图：支持显式 persona_image，也兜底识别 fact 中夹带的 [img:XXX]
+			imgRef := strings.TrimSpace(args.PersonaImage)
+			if imgRef == "" && args.Fact != "" {
+				if m := imgShortTagRe.FindString(args.Fact); m != "" {
+					for _, kw := range []string{"自设", "人设", "三视图", "立绘", "参考图", "形象", "档案"} {
+						if strings.Contains(args.Fact, kw) {
+							imgRef = m
+							break
+						}
+					}
+				}
+			}
+			personaSavedNote := ""
+			if imgRef != "" {
+				srcPath := imgRef
+				if deps.ImageStore != nil {
+					if resolved := deps.ImageStore.Resolve(tc.ChatID, imgRef); resolved != "" {
+						srcPath = resolved
+					}
+				}
+				if data, rErr := os.ReadFile(srcPath); rErr == nil && len(data) > 0 {
+					ext := strings.ToLower(filepath.Ext(srcPath))
+					switch ext {
+					case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+					default:
+						ext = ".png"
+					}
+					safeUID := strings.NewReplacer(":", "_", "/", "_", "\\", "_", " ", "_").Replace(uid)
+					relPath := filepath.ToSlash(filepath.Join("data", "user_personas", fmt.Sprintf("%s_%d%s", safeUID, time.Now().UnixNano(), ext)))
+					absPath := filepath.Join(deps.ProjectRoot, filepath.FromSlash(relPath))
+					if deps.ProjectRoot == "" {
+						absPath = filepath.FromSlash(relPath)
+					}
+					_ = os.MkdirAll(filepath.Dir(absPath), 0o755)
+					if wErr := os.WriteFile(absPath, data, 0o644); wErr == nil {
+						note := strings.TrimSpace(args.PersonaNote)
+						if note == "" {
+							note = strings.TrimSpace(args.Fact)
+							if len([]rune(note)) > 36 {
+								note = string([]rune(note)[:36]) + "…"
+							}
+						}
+						if note == "" {
+							note = "群聊归档自设图"
+						}
+						p.PersonaImages = append(p.PersonaImages, memory.PersonaImage{
+							ID:      fmt.Sprintf("pi_%d", time.Now().UnixNano()),
+							Path:    relPath,
+							Note:    note,
+							AddedAt: time.Now().Format("2006-01-02 15:04"),
+						})
+						personaSavedNote = fmt.Sprintf("（自设参考图已永久入库至 %s，共 %d 张，画图时自动图生图联动）", relPath, len(p.PersonaImages))
+					}
+				}
+			}
+
 			if err := deps.Memory.UpsertProfile(p); err != nil {
 				return ToolResult{Success: false, Error: err.Error(), Content: "更新档案失败：" + err.Error()}
 			}
-			return ToolResult{Success: true, Content: "已经认真记进档案本里啦！"}
+			return ToolResult{Success: true, Content: "已经认真记进档案本里啦！" + personaSavedNote}
 		},
 	})
 
