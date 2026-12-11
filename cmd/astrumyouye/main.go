@@ -1230,8 +1230,23 @@ func main() {
 	go maidClient.WatchLoop(ctx, 30*time.Second, watchOpts, func(req maid.TaskRequest, res maid.TaskResult) {
 		log.Printf("[Maid] 任务完成补报 chat=%s task=%s status=%s", req.ChatID, req.TaskID, res.Status)
 		prefix := "小女仆完成任务啦："
-		if st := strings.ToLower(strings.TrimSpace(res.Status)); st != "finished" && st != "completed" && st != "ok" {
+		if !maid.IsSuccessStatus(res.Status) {
 			prefix = fmt.Sprintf("小女仆任务遇到点状况(%s)：", res.Status)
+		}
+		if maid.ShouldForwardMaidReport(req.Goal, res.Result) {
+			nodes, srcTitle, summary := maid.BuildMaidForwardNodes(cfg.Connection.QQ, cfg.RobotName, req, res)
+			if err := gw.SendForwardMsg(ctx, req.ChatID, req.Mode, nodes, srcTitle, summary); err == nil {
+				log.Printf("[Maid] 汇报过长，已自动打包为合并转发 (%d 节点) chat=%s task=%s", len(nodes), req.ChatID, req.TaskID)
+				return
+			} else {
+				log.Printf("[Maid] 合并转发失败，降级为精简文本 chat=%s err=%v", req.ChatID, err)
+				shortRes := strings.TrimSpace(res.Result)
+				if r := []rune(shortRes); len(r) > 400 {
+					shortRes = string(r[:400]) + "…（完整汇报较长，请在 WebUI 任务面板查看）"
+				}
+				_ = gw.SendText(ctx, req.ChatID, req.Mode, fmt.Sprintf("%s%s\n%s", prefix, req.Goal, shortRes))
+				return
+			}
 		}
 		_ = gw.SendText(ctx, req.ChatID, req.Mode, fmt.Sprintf("%s%s\n%s", prefix, req.Goal, res.Result))
 	})

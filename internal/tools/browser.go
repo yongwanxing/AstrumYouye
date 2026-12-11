@@ -25,8 +25,8 @@ import (
 const (
 	browserMinAvailMemMB       = 320.0
 	browserEmergencyAvailMemMB = 200.0
-	browserMaxRSSMB            = 650.0
-	browserIdleTimeout         = 120 * time.Second
+	browserMaxRSSMB            = 850.0
+	browserIdleTimeout         = 180 * time.Second
 	browserMaxShotsKept        = 20
 	browserViewportW           = 1280
 	browserViewportH           = 800
@@ -272,7 +272,7 @@ func (b *BrowserController) ensureStartedLocked(ctx context.Context) error {
 		"--no-default-browser-check",
 		"--hide-scrollbars",
 		fmt.Sprintf("--window-size=%d,%d", browserViewportW, browserViewportH),
-		"--js-flags=--max-old-space-size=192",
+		"--js-flags=--max-old-space-size=320",
 		"--remote-debugging-address=127.0.0.1",
 		fmt.Sprintf("--remote-debugging-port=%d", port),
 		"--user-data-dir=" + tmpDir,
@@ -903,7 +903,7 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 	ctrl := NewBrowserController(deps.ProjectRoot)
 	reg.Register(Spec{
 		Name:        "web_browser",
-		Description: "轻量级真实可交互无头浏览器（按需启动、防 OOM、空闲 120s 自动销毁）。支持打开动态网页、查看带 ref 编号的按钮/链接/输入框、点击元素、输入文字回车提交、上下滚动、后退、截图并直接发到当前聊天。",
+		Description: "轻量级真实可交互无头浏览器（按需启动、防 OOM、空闲 180s 自动销毁）。支持打开动态网页、查看带 ref 编号的按钮/链接/输入框、点击元素、输入文字回车提交、上下滚动、后退、截图并直接发到当前聊天。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
