@@ -709,4 +709,21 @@ func TestWebBrowserRegistrationSSRFAndFormatting(t *testing.T) {
 	if closed := reg.Execute(context.Background(), tc, "web_browser", `{"action":"close"}`); !closed.Success {
 		t.Fatalf("expected close ok, got %+v", closed)
 	}
+
+	// 5. 移动端分享页域名识别与抖音 _ROUTER_DATA / OG 元数据提取
+	if !isMobileShareHost("https://v.douyin.com/KsEjMd-7XOI/") || !isMobileShareHost("https://xhslink.com/abc") || isMobileShareHost("https://github.com/yongwanxing/AstrumYouye") {
+		t.Fatalf("unexpected isMobileShareHost classification")
+	}
+	dyHTML := `<html><head><title>抖音</title></head><body><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{"desc":"本年最后一次油价调整预计下调","author":{"nickname":"安徽视讯"},"statistics":{"digg_count":1234,"comment_count":56}}]}}}};</script></body></html>`
+	summary := ExtractSharePageSummary(dyHTML, "https://www.iesdouyin.com/share/video/123456/")
+	for _, want := range []string{"安徽视讯", "本年最后一次油价调整预计下调", "点赞 1234", "评论 56"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("douyin share summary missing %q:\n%s", want, summary)
+		}
+	}
+	ogHTML := `<html><head><meta property="og:title" content="测试图文标题"><meta property="og:description" content="这是一条小红书分享摘要"></head><body>加载中...</body></html>`
+	ogSum := ExtractSharePageSummary(ogHTML, "https://www.xiaohongshu.com/explore/123")
+	if !strings.Contains(ogSum, "测试图文标题") || !strings.Contains(ogSum, "这是一条小红书分享摘要") {
+		t.Fatalf("unexpected OG share summary:\n%s", ogSum)
+	}
 }

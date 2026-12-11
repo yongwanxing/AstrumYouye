@@ -30,7 +30,10 @@ const (
 	browserMaxShotsKept        = 20
 	browserViewportW           = 1280
 	browserViewportH           = 800
+	browserMobileViewportW     = 390
+	browserMobileViewportH     = 844
 	browserDesktopUA           = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	browserMobileUA            = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 )
 
 var browserBlockedURLPatterns = []string{
@@ -270,6 +273,7 @@ func (b *BrowserController) ensureStartedLocked(ctx context.Context) error {
 		"--mute-audio",
 		"--no-first-run",
 		"--no-default-browser-check",
+		"--disable-blink-features=AutomationControlled",
 		"--hide-scrollbars",
 		fmt.Sprintf("--window-size=%d,%d", browserViewportW, browserViewportH),
 		"--js-flags=--max-old-space-size=320",
@@ -309,18 +313,14 @@ func (b *BrowserController) ensureStartedLocked(ctx context.Context) error {
 	conn.SetReadLimit(16 * 1024 * 1024)
 	b.ws = conn
 
-	// 初始化核心 CDP 域与低内存拦截
+	// 初始化核心 CDP 域与低内存拦截（不开 Runtime.enable 避免页面 console 洪峰阻塞读循环）
 	_, _ = b.callCDPLocked(ctx, "Page.enable", nil)
-	_, _ = b.callCDPLocked(ctx, "Runtime.enable", nil)
+	_, _ = b.callCDPLocked(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+		"source": `Object.defineProperty(navigator, 'webdriver', { get: () => undefined });`,
+	})
 	_, _ = b.callCDPLocked(ctx, "Network.enable", nil)
 	_, _ = b.callCDPLocked(ctx, "Network.setBlockedURLs", map[string]any{"urls": browserBlockedURLPatterns})
-	_, _ = b.callCDPLocked(ctx, "Network.setUserAgentOverride", map[string]any{"userAgent": browserDesktopUA})
-	_, _ = b.callCDPLocked(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
-		"width":             browserViewportW,
-		"height":            browserViewportH,
-		"deviceScaleFactor": 1,
-		"mobile":            false,
-	})
+	b.applyViewportAndUALocked(ctx, false)
 
 	b.touchIdleLocked()
 	log.Printf("[WebBrowser] 已按需启动无头浏览器 (pid=%d port=%d bin=%s)", cmd.Process.Pid, port, filepath.Base(bin))
@@ -357,7 +357,38 @@ func waitCDPPageWSURL(ctx context.Context, port int, timeout time.Duration) (str
 	return "", fmt.Errorf("等待无头浏览器 CDP 就绪超时")
 }
 
+func (b *BrowserController) applyViewportAndUALocked(ctx context.Context, mobile bool) {
+	if mobile {
+		_, _ = b.callCDPWithTimeoutLocked(ctx, "Network.setUserAgentOverride", map[string]any{
+			"userAgent":      browserMobileUA,
+			"acceptLanguage": "zh-CN,zh;q=0.9",
+			"platform":       "iPhone",
+		}, 5*time.Second, false)
+		_, _ = b.callCDPWithTimeoutLocked(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
+			"width":             browserMobileViewportW,
+			"height":            browserMobileViewportH,
+			"deviceScaleFactor": 2,
+			"mobile":            true,
+		}, 5*time.Second, false)
+		return
+	}
+	_, _ = b.callCDPWithTimeoutLocked(ctx, "Network.setUserAgentOverride", map[string]any{
+		"userAgent":      browserDesktopUA,
+		"acceptLanguage": "zh-CN,zh;q=0.9",
+	}, 5*time.Second, false)
+	_, _ = b.callCDPWithTimeoutLocked(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
+		"width":             browserViewportW,
+		"height":            browserViewportH,
+		"deviceScaleFactor": 1,
+		"mobile":            false,
+	}, 5*time.Second, false)
+}
+
 func (b *BrowserController) callCDPLocked(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+	return b.callCDPWithTimeoutLocked(ctx, method, params, 20*time.Second, true)
+}
+
+func (b *BrowserController) callCDPWithTimeoutLocked(ctx context.Context, method string, params map[string]any, timeout time.Duration, closeOnTimeout bool) (json.RawMessage, error) {
 	if b.ws == nil {
 		return nil, fmt.Errorf("浏览器连接未就绪")
 	}
@@ -370,7 +401,7 @@ func (b *BrowserController) callCDPLocked(ctx context.Context, method string, pa
 	if params != nil {
 		payload["params"] = params
 	}
-	dl := time.Now().Add(20 * time.Second)
+	dl := time.Now().Add(timeout)
 	if ctxDl, ok := ctx.Deadline(); ok && ctxDl.Before(dl) {
 		dl = ctxDl
 	}
@@ -383,6 +414,11 @@ func (b *BrowserController) callCDPLocked(ctx context.Context, method string, pa
 	for {
 		_, msgBytes, err := b.ws.ReadMessage()
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && !closeOnTimeout {
+				// 仅超时且允许容错时保留浏览器实例，由上层决定 stopLoading 并抓取当前已渲染内容
+				_ = b.ws.SetReadDeadline(time.Time{})
+				return nil, fmt.Errorf("CDP 等待超时(%s): %w", method, err)
+			}
 			b.closeLocked("cdp_read_err")
 			return nil, fmt.Errorf("CDP 读取失败(%s): %w", method, err)
 		}
@@ -574,8 +610,8 @@ func formatBrowserSnapshot(snap browserSnapshot) string {
 	return strings.TrimSpace(sb.String())
 }
 
-// Open 打开指定公网 URL 并返回页面快照。
-func (b *BrowserController) Open(ctx context.Context, targetURL string) (browserSnapshot, error) {
+// Open 打开指定公网 URL 并返回页面快照；支持 mobile 手机视口/UA（移动端短链默认自动启用），导航超时自动 stopLoading 降级抓快照而非直接杀进程。
+func (b *BrowserController) Open(ctx context.Context, targetURL string, mobile *bool) (browserSnapshot, error) {
 	targetURL = strings.TrimSpace(targetURL)
 	if !strings.HasPrefix(strings.ToLower(targetURL), "http://") && !strings.HasPrefix(strings.ToLower(targetURL), "https://") {
 		targetURL = "https://" + targetURL
@@ -583,19 +619,37 @@ func (b *BrowserController) Open(ctx context.Context, targetURL string) (browser
 	if err := ValidateBrowserURL(targetURL); err != nil {
 		return browserSnapshot{}, err
 	}
+	useMobile := isMobileShareHost(targetURL)
+	if mobile != nil {
+		useMobile = *mobile
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.ensureStartedLocked(ctx); err != nil {
 		return browserSnapshot{}, err
 	}
-	if _, err := b.callCDPLocked(ctx, "Page.navigate", map[string]any{"url": targetURL}); err != nil {
-		return browserSnapshot{}, err
+	b.applyViewportAndUALocked(ctx, useMobile)
+	navTimedOut := false
+	if _, err := b.callCDPWithTimeoutLocked(ctx, "Page.navigate", map[string]any{"url": targetURL}, 15*time.Second, false); err != nil {
+		// 导航阶段若因长连接/重型反爬挂起超时，不直接销毁进程：停止加载后尝试读取已渲染出的内容或提示
+		navTimedOut = true
+		log.Printf("[WebBrowser] Page.navigate 超时，尝试停止加载并抓取当前页面状态: %v", err)
+		_, _ = b.callCDPWithTimeoutLocked(ctx, "Page.stopLoading", nil, 3*time.Second, false)
 	}
-	b.waitPageReadyLocked(ctx, 10*time.Second)
+	if !navTimedOut {
+		b.waitPageReadyLocked(ctx, 8*time.Second)
+	} else {
+		time.Sleep(500 * time.Millisecond)
+	}
 	if err := b.checkMemoryGuardLocked(false); err != nil {
 		return browserSnapshot{}, err
 	}
-	return b.snapshotLocked(ctx, 2600)
+	snap, err := b.snapshotLocked(ctx, 2600)
+	if err != nil && navTimedOut {
+		b.closeLocked("nav_timeout_unrecoverable")
+		return browserSnapshot{}, fmt.Errorf("目标页面加载超时且无响应（可能存在强反爬/登录墙或网络不通）")
+	}
+	return snap, err
 }
 
 // Snapshot 抓取当前页面快照。
@@ -913,6 +967,7 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 					"description": "动作：open(打开网页)、snapshot(刷新页面与元素编号)、click(点击按钮/链接)、type(向输入框填字)、scroll(滚动页面)、back(后退)、screenshot(截网页图)、status(查状态内存)、close(关闭释放内存)",
 				},
 				"url":          map[string]any{"type": "string", "description": "action=open 时必填：目标公网 http/https 网址"},
+				"mobile":       map[string]any{"type": "boolean", "description": "action=open 时可选：是否使用手机端 UA 与视口（抖音/小红书/B站短链默认自动开启）"},
 				"ref":          map[string]any{"type": "integer", "description": "action=click/type 时使用：来自页面快照的元素编号 [1]、[2]..."},
 				"selector":     map[string]any{"type": "string", "description": "可选 CSS 选择器（无 ref 时兜底）"},
 				"text":         map[string]any{"type": "string", "description": "action=type 时必填：要输入的文字"},
@@ -930,6 +985,7 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 			var args struct {
 				Action     string          `json:"action"`
 				URL        string          `json:"url"`
+				Mobile     *bool           `json:"mobile"`
 				Ref        json.RawMessage `json:"ref"`
 				Selector   string          `json:"selector"`
 				Text       string          `json:"text"`
@@ -961,7 +1017,7 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 				if strings.TrimSpace(args.URL) == "" {
 					return ToolResult{Success: false, Error: "missing_url", Content: "缺少要打开的网址 url"}
 				}
-				snap, err := ctrl.Open(ctx, args.URL)
+				snap, err := ctrl.Open(ctx, args.URL, args.Mobile)
 				if err != nil {
 					return ToolResult{Success: false, Error: err.Error(), Content: "打开网页失败：" + err.Error()}
 				}

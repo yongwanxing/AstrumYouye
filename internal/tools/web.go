@@ -120,10 +120,10 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 		},
 	})
 
-	// 2. open_webpage（带 SSRF 内网防护的公开网页正文抓取）
+	// 2. open_webpage（带 SSRF 内网防护的公开网页正文抓取，支持移动端短链元数据/OG 提取）
 	reg.Register(Spec{
 		Name:        "open_webpage",
-		Description: "打开指定公网 HTTP/HTTPS 链接并提取网页标题与纯文本正文。",
+		Description: "打开指定公网 HTTP/HTTPS 链接并提取网页标题与纯文本正文（自动适配抖音/B站/小红书等移动端分享短链的标题、作者与文案摘要）。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -137,31 +137,61 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
 			target := strings.TrimSpace(args.URL)
-			if err := ValidatePublicURL(target); err != nil {
+			if err := ValidateBrowserURL(target); err != nil {
 				return ToolResult{Success: false, Error: err.Error(), Content: "拒绝访问该地址：" + err.Error()}
+			}
+			isMobile := isMobileShareHost(target)
+			client := &http.Client{
+				Timeout: 15 * time.Second,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					if len(via) >= 8 {
+						return fmt.Errorf("重定向次数过多")
+					}
+					if err := ValidateBrowserURL(req.URL.String()); err != nil {
+						return fmt.Errorf("重定向目标受限: %w", err)
+					}
+					if isMobile {
+						req.Header.Set("User-Agent", browserMobileUA)
+					}
+					return nil
+				},
 			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 			if err != nil {
 				return ToolResult{Success: false, Error: err.Error(), Content: "无效链接"}
 			}
-			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
-			resp, err := httpClientWithTimeout(15 * time.Second).Do(req)
+			if isMobile {
+				req.Header.Set("User-Agent", browserMobileUA)
+			} else {
+				req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+			}
+			req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+			req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+			resp, err := client.Do(req)
 			if err != nil {
 				return ToolResult{Success: false, Error: err.Error(), Content: "抓取网页失败：" + err.Error()}
 			}
 			defer resp.Body.Close()
 			if resp.StatusCode >= 400 {
-				return ToolResult{Success: false, Error: fmt.Sprintf("http_%d", resp.StatusCode), Content: fmt.Sprintf("网页返回 HTTP %d", resp.StatusCode)}
+				return ToolResult{Success: false, Error: fmt.Sprintf("http_%d", resp.StatusCode), Content: fmt.Sprintf("网页返回 HTTP %d（可尝试调用 web_browser 打开）", resp.StatusCode)}
 			}
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-			title, text := ExtractReadableText(string(raw), 3500)
+			rawBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+			rawHTML := string(rawBytes)
+			finalURL := target
+			if resp.Request != nil && resp.Request.URL != nil {
+				finalURL = resp.Request.URL.String()
+			}
+			if shareSummary := ExtractSharePageSummary(rawHTML, finalURL); shareSummary != "" {
+				return ToolResult{Success: true, Content: shareSummary}
+			}
+			title, text := ExtractReadableText(rawHTML, 3500)
 			if text == "" {
-				return ToolResult{Success: false, Error: "empty_page", Content: "该网页未能提取出可见正文（可能需要前端渲染）。"}
+				return ToolResult{Success: false, Error: "empty_page", Content: "该网页未能提取出可见正文（可能是纯前端渲染页面，建议改用 web_browser 工具打开查看）。"}
 			}
 			if title != "" {
-				return ToolResult{Success: true, Content: fmt.Sprintf("标题：%s\n链接：%s\n正文：%s", title, target, text)}
+				return ToolResult{Success: true, Content: fmt.Sprintf("标题：%s\n链接：%s\n正文：%s", title, finalURL, text)}
 			}
-			return ToolResult{Success: true, Content: fmt.Sprintf("链接：%s\n正文：%s", target, text)}
+			return ToolResult{Success: true, Content: fmt.Sprintf("链接：%s\n正文：%s", finalURL, text)}
 		},
 	})
 
@@ -561,4 +591,177 @@ func ExtractReadableText(rawHTML string, maxRunes int) (title, body string) {
 		plain = string(runes[:maxRunes]) + "…"
 	}
 	return title, plain
+}
+
+var (
+	metaTagRe    = regexp.MustCompile(`(?is)<meta\s+[^>]+>`)
+	metaAttrRe   = regexp.MustCompile(`(?is)(property|name|content)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	routerDataRe = regexp.MustCompile(`(?is)window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>`)
+)
+
+func isMobileShareHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	for _, pat := range []string{
+		"v.douyin.com", "m.douyin.com", "iesdouyin.com", "www.iesdouyin.com", "douyin.com",
+		"xhslink.com", "xiaohongshu.com", "b23.tv", "m.bilibili.com",
+		"v.kuaishou.com", "m.weibo.cn", "weibo.cn",
+	} {
+		if h == pat || strings.HasSuffix(h, "."+pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractSharePageSummary 从抖音/小红书/B站等移动端分享页 HTML 中提取内嵌元数据（_ROUTER_DATA 或 OpenGraph meta），
+// 当页面正文只是纯客户端加载壳时也能还原视频/图文标题、作者、文案与互动数据。
+func ExtractSharePageSummary(rawHTML, finalURL string) string {
+	if rawHTML == "" {
+		return ""
+	}
+	// 1. 优先解析抖音移动分享页内嵌 window._ROUTER_DATA
+	if m := routerDataRe.FindStringSubmatch(rawHTML); len(m) >= 2 {
+		var root any
+		if json.Unmarshal([]byte(m[1]), &root) == nil {
+			if item := findDouyinItemMap(root); item != nil {
+				desc := strings.TrimSpace(asStringField(item["desc"]))
+				var author string
+				if au, ok := item["author"].(map[string]any); ok {
+					author = strings.TrimSpace(asStringField(au["nickname"]))
+				}
+				var stats []string
+				if st, ok := item["statistics"].(map[string]any); ok {
+					if v := asInt64Field(st["digg_count"]); v > 0 {
+						stats = append(stats, fmt.Sprintf("点赞 %d", v))
+					}
+					if v := asInt64Field(st["comment_count"]); v > 0 {
+						stats = append(stats, fmt.Sprintf("评论 %d", v))
+					}
+					if v := asInt64Field(st["collect_count"]); v > 0 {
+						stats = append(stats, fmt.Sprintf("收藏 %d", v))
+					}
+					if v := asInt64Field(st["share_count"]); v > 0 {
+						stats = append(stats, fmt.Sprintf("转发 %d", v))
+					}
+				}
+				if desc != "" || author != "" {
+					var lines []string
+					lines = append(lines, "【移动端分享页元数据】")
+					if author != "" {
+						lines = append(lines, "作者："+author)
+					}
+					if desc != "" {
+						lines = append(lines, "文案/标题："+desc)
+					}
+					if len(stats) > 0 {
+						lines = append(lines, "互动数据："+strings.Join(stats, " | "))
+					}
+					if finalURL != "" {
+						lines = append(lines, "链接："+finalURL)
+					}
+					return strings.Join(lines, "\n")
+				}
+			}
+		}
+	}
+
+	// 2. 兜底提取标准 OpenGraph / description 元数据（仅当可见正文过短/是空壳且 OG 信息完整时启用）
+	if !isMobileShareHost(finalURL) {
+		return ""
+	}
+	metas := extractMetaMap(rawHTML)
+	ogTitle := strings.TrimSpace(metas["og:title"])
+	ogDesc := strings.TrimSpace(metas["og:description"])
+	if ogDesc == "" {
+		ogDesc = strings.TrimSpace(metas["description"])
+	}
+	if ogTitle == "" && ogDesc == "" {
+		return ""
+	}
+	_, body := ExtractReadableText(rawHTML, 500)
+	if len([]rune(body)) >= 120 {
+		// 已经有完整正文，让常规正文流程返回更全的信息
+		return ""
+	}
+	var lines []string
+	if ogTitle != "" {
+		lines = append(lines, "标题："+ogTitle)
+	}
+	if ogDesc != "" && ogDesc != ogTitle {
+		lines = append(lines, "摘要："+ogDesc)
+	}
+	if finalURL != "" {
+		lines = append(lines, "链接："+finalURL)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func extractMetaMap(rawHTML string) map[string]string {
+	out := map[string]string{}
+	for _, tag := range metaTagRe.FindAllString(rawHTML, 80) {
+		var key, val string
+		for _, mm := range metaAttrRe.FindAllStringSubmatch(tag, -1) {
+			k := strings.ToLower(mm[1])
+			v := mm[2]
+			if v == "" {
+				v = mm[3]
+			}
+			v = html.UnescapeString(strings.TrimSpace(v))
+			if k == "property" || k == "name" {
+				key = strings.ToLower(v)
+			} else if k == "content" {
+				val = v
+			}
+		}
+		if key != "" && val != "" {
+			if _, exists := out[key]; !exists {
+				out[key] = val
+			}
+		}
+	}
+	return out
+}
+
+func findDouyinItemMap(v any) map[string]any {
+	switch cur := v.(type) {
+	case map[string]any:
+		if list, ok := cur["item_list"].([]any); ok && len(list) > 0 {
+			if first, ok := list[0].(map[string]any); ok {
+				return first
+			}
+		}
+		for _, child := range cur {
+			if found := findDouyinItemMap(child); found != nil {
+				return found
+			}
+		}
+	case []any:
+		for _, child := range cur {
+			if found := findDouyinItemMap(child); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+func asStringField(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func asInt64Field(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	}
+	return 0
 }
