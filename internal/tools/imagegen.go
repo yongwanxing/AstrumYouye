@@ -318,6 +318,12 @@ func findMemberPersonaImages(deps ActionDeps, targetUser string) []string {
 		for _, pi := range deps.Memory.FindPersonaImagesByTarget(tu) {
 			addPath(pi.Path)
 		}
+		lowTU := strings.ToLower(tu)
+		if (lowTU == "主人" || lowTU == "master") && deps.Config != nil && deps.Config.Target.QQ > 0 {
+			for _, pi := range deps.Memory.FindPersonaImagesByTarget(fmt.Sprint(deps.Config.Target.QQ)) {
+				addPath(pi.Path)
+			}
+		}
 	}
 	raw, err := os.ReadFile(filepath.Join(deps.ProjectRoot, "data", "user_profiles.json"))
 	if err != nil {

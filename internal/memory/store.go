@@ -35,6 +35,7 @@ type PersonaImage struct {
 	Path    string `json:"path"`
 	Note    string `json:"note"`
 	AddedAt string `json:"added_at"`
+	SHA256  string `json:"sha256,omitempty"`
 }
 
 // UserProfile 表示群友长期档案。
@@ -995,7 +996,8 @@ func (s *Store) FindPersonaImagesByTarget(target string) []PersonaImage {
 		return nil
 	}
 	low := strings.ToLower(tu)
-	seen := map[string]bool{}
+	seenPath := map[string]bool{}
+	seenHash := map[string]bool{}
 	var out []PersonaImage
 	for _, p := range all {
 		if len(p.PersonaImages) == 0 {
@@ -1017,10 +1019,17 @@ func (s *Store) FindPersonaImagesByTarget(target string) []PersonaImage {
 			continue
 		}
 		for _, pi := range p.PersonaImages {
-			if pi.Path != "" && !seen[pi.Path] {
-				seen[pi.Path] = true
-				out = append(out, pi)
+			if pi.Path == "" || seenPath[pi.Path] {
+				continue
 			}
+			if pi.SHA256 != "" && seenHash[pi.SHA256] {
+				continue
+			}
+			seenPath[pi.Path] = true
+			if pi.SHA256 != "" {
+				seenHash[pi.SHA256] = true
+			}
+			out = append(out, pi)
 		}
 	}
 	return out
@@ -1075,6 +1084,43 @@ func (s *Store) FormatProfilesForSpeakers(chatID string, userIDs []string, maxPr
 		}
 		if len(p.Facts) > 0 {
 			bits = append(bits, "印象:"+strings.Join(p.Facts, "；"))
+		}
+		// 汇总当前档案与跨群同 QQ 已存档的自设/人设参考图（按路径与内容指纹去重），让模型无需翻目录即知晓人设图库存
+		mergedPersonas := make([]PersonaImage, 0, len(p.PersonaImages))
+		seenPPath := map[string]bool{}
+		seenPHash := map[string]bool{}
+		addPersona := func(pi PersonaImage) {
+			if strings.TrimSpace(pi.Path) == "" || seenPPath[pi.Path] {
+				return
+			}
+			if pi.SHA256 != "" && seenPHash[pi.SHA256] {
+				return
+			}
+			seenPPath[pi.Path] = true
+			if pi.SHA256 != "" {
+				seenPHash[pi.SHA256] = true
+			}
+			mergedPersonas = append(mergedPersonas, pi)
+		}
+		for _, pi := range p.PersonaImages {
+			addPersona(pi)
+		}
+		for _, pi := range s.FindPersonaImagesByTarget(uid) {
+			addPersona(pi)
+		}
+		if len(mergedPersonas) > 0 {
+			var descs []string
+			for i, pi := range mergedPersonas {
+				if i >= 4 {
+					break
+				}
+				label := strings.TrimSpace(pi.Note)
+				if label == "" {
+					label = filepath.Base(pi.Path)
+				}
+				descs = append(descs, fmt.Sprintf("%s(%s)", label, pi.Path))
+			}
+			bits = append(bits, fmt.Sprintf("已存档自设参考图(%d张): %s", len(mergedPersonas), strings.Join(descs, "、")))
 		}
 		if len(bits) == 0 {
 			continue
@@ -1526,6 +1572,139 @@ func (s *Store) BackfillJargonEvidenceFromLegacy(legacyPath string) int {
 		}
 	}
 	return updated
+}
+
+// BackfillPersonaImagesFromLegacy 一次性无损回填旧版 user_profiles.json 中的群友自设/人设参考图元数据到 SQLite。
+// 完成后在 data/.legacy_personas_migrated 写入哨兵标记，避免用户在 WebUI 手动删除旧图后下次重启死灰复燃。
+func (s *Store) BackfillPersonaImagesFromLegacy(projectRoot, legacyJSONPath string) int {
+	if strings.TrimSpace(projectRoot) == "" {
+		return 0
+	}
+	markerPath := filepath.Join(projectRoot, "data", ".legacy_personas_migrated")
+	if _, err := os.Stat(markerPath); err == nil {
+		return 0
+	}
+	var srcJSON, srcRoot string
+	for _, cand := range []struct {
+		jsonPath string
+		rootDir  string
+	}{
+		{jsonPath: filepath.Join(projectRoot, "data", "user_profiles.json"), rootDir: projectRoot},
+		{jsonPath: strings.TrimSpace(legacyJSONPath), rootDir: filepath.Dir(filepath.Dir(strings.TrimSpace(legacyJSONPath)))},
+	} {
+		if cand.jsonPath == "" {
+			continue
+		}
+		if _, err := os.Stat(cand.jsonPath); err == nil {
+			srcJSON = cand.jsonPath
+			srcRoot = cand.rootDir
+			break
+		}
+	}
+	if srcJSON == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(srcJSON)
+	if err != nil {
+		return 0
+	}
+	var parsed struct {
+		Profiles map[string]struct {
+			UserID        string         `json:"user_id"`
+			Scope         string         `json:"scope"`
+			PrimaryName   string         `json:"primary_name"`
+			PersonaImages []PersonaImage `json:"persona_images"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return 0
+	}
+
+	added := 0
+	for key, lp := range parsed.Profiles {
+		if len(lp.PersonaImages) == 0 {
+			continue
+		}
+		uid := strings.TrimSpace(lp.UserID)
+		sc := strings.TrimSpace(lp.Scope)
+		if uid == "" {
+			continue
+		}
+		if sc == "" {
+			sc = "global"
+		}
+		var prof UserProfile
+		if old, ok := s.FindProfile(sc, uid); ok {
+			prof = *old
+		} else {
+			pk := strings.TrimSpace(key)
+			if pk == "" {
+				pk = sc + ":" + uid
+			}
+			prof = UserProfile{
+				ProfileKey:       pk,
+				UserID:           uid,
+				Scope:            sc,
+				PrimaryName:      strings.TrimSpace(lp.PrimaryName),
+				InteractionCount: 1,
+			}
+		}
+		existing := map[string]bool{}
+		for _, ex := range prof.PersonaImages {
+			if ex.ID != "" {
+				existing["id:"+ex.ID] = true
+			}
+			if ex.Path != "" {
+				existing["path:"+filepath.ToSlash(strings.TrimSpace(ex.Path))] = true
+			}
+		}
+		changed := false
+		for _, img := range lp.PersonaImages {
+			rel := filepath.ToSlash(strings.TrimSpace(img.Path))
+			if rel == "" {
+				continue
+			}
+			if existing["id:"+img.ID] || existing["path:"+rel] {
+				continue
+			}
+			dstFile := filepath.Join(projectRoot, filepath.FromSlash(rel))
+			if _, statErr := os.Stat(dstFile); statErr != nil {
+				copied := false
+				for _, rDir := range []string{srcRoot, filepath.Dir(filepath.Dir(strings.TrimSpace(legacyJSONPath)))} {
+					if rDir == "" {
+						continue
+					}
+					srcFile := filepath.Join(rDir, filepath.FromSlash(rel))
+					if data, rErr := os.ReadFile(srcFile); rErr == nil && len(data) > 0 {
+						_ = os.MkdirAll(filepath.Dir(dstFile), 0o755)
+						if os.WriteFile(dstFile, data, 0o644) == nil {
+							copied = true
+							break
+						}
+					}
+				}
+				if !copied {
+					continue
+				}
+			}
+			if strings.TrimSpace(img.ID) == "" {
+				img.ID = fmt.Sprintf("pi_legacy_%d", time.Now().UnixNano())
+			}
+			img.Path = rel
+			prof.PersonaImages = append(prof.PersonaImages, img)
+			existing["id:"+img.ID] = true
+			existing["path:"+rel] = true
+			changed = true
+			added++
+		}
+		if changed {
+			_ = s.UpsertProfile(prof)
+		}
+	}
+
+	_ = os.MkdirAll(filepath.Dir(markerPath), 0o755)
+	_ = os.WriteFile(markerPath, []byte(fmt.Sprintf("migrated_at=%s added=%d\n", time.Now().Format(time.RFC3339), added)), 0o644)
+	return added
 }
 
 // ListPendingJargon 查出所有达到首阈值但仍处于「积累中」（未判定或无释义）且未人工锁定的候选词条。

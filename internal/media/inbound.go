@@ -69,7 +69,12 @@ func ExtractInboundBundle(
 		maxMediaMB = 18
 	}
 	maxMediaBytes := int64(maxMediaMB) * 1024 * 1024
+	maxVideoFetchBytes := maxMediaBytes * 6
+	if maxVideoFetchBytes < 120*1024*1024 {
+		maxVideoFetchBytes = 120 * 1024 * 1024
+	}
 	client := &http.Client{Timeout: 25 * time.Second}
+	videoClient := &http.Client{Timeout: 60 * time.Second}
 
 	var segs []rawSegment
 	if len(rawSegs) > 0 {
@@ -213,18 +218,26 @@ func ExtractInboundBundle(
 			})
 
 		case "video":
-			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, maxMediaBytes*2)
-			if !ok || len(data) == 0 {
-				notes = append(notes, "[收到视频，但 NapCat 未能拉取到视频文件数据]")
+			vPath, vMime, cleanup, ok := fetchSegmentToFile(ctx, videoClient, fetcher, groupID, seg.Data, maxVideoFetchBytes)
+			if !ok || vPath == "" {
+				notes = append(notes, "[收到视频，但 NapCat 未能拉取到视频文件数据或视频体积超过 120MB]")
 				continue
 			}
-			comp, cMime, err := prepareMediaForLLM(ctx, data, "video", mime, maxMediaBytes)
+			res, err := CompressVideoFileForLLM(ctx, vPath, vMime, maxMediaBytes)
+			cleanup()
 			if err != nil {
 				notes = append(notes, fmt.Sprintf("[收到视频，处理失败：%v]", err))
 				continue
 			}
-			bundle.Media = append(bundle.Media, MediaItem{Kind: "video", Mime: cMime, Data: comp})
-			log.Printf("[Media] 已拉取视频 (%d KB -> %d KB, %s)", len(data)/1024, len(comp)/1024, cMime)
+			bundle.Media = append(bundle.Media, MediaItem{Kind: "video", Mime: res.Mime, Data: res.Data})
+			if res.Compressed {
+				log.Printf("[Media] 已拉取并智能压制群视频 (%s, %.2f MB -> %.2f MB, %s)", res.ProfileLabel, float64(res.OriginalBytes)/(1024*1024), float64(res.FinalBytes)/(1024*1024), res.Mime)
+				if res.LowDetailHint {
+					notes = append(notes, fmt.Sprintf("[提示：该长视频已压缩为 %s 低帧率轻量版供完整观看，画面极小文字可能偏糊请勿猜测]", res.ProfileLabel))
+				}
+			} else {
+				log.Printf("[Media] 已拉取视频 (%d KB, %s)", len(res.Data)/1024, res.Mime)
+			}
 
 		case "record":
 			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, maxMediaBytes)
@@ -243,16 +256,31 @@ func ExtractInboundBundle(
 		case "file":
 			fname := strField(seg.Data, "file", "name")
 			ext := strings.ToLower(filepath.Ext(fname))
+			switch ext {
+			case ".mp4", ".mov", ".webm", ".mkv", ".m4v":
+				vPath, vMime, cleanup, ok := fetchSegmentToFile(ctx, videoClient, fetcher, groupID, seg.Data, maxVideoFetchBytes)
+				if !ok || vPath == "" {
+					notes = append(notes, fmt.Sprintf("[收到视频文件 %s，但未能拉取到文件内容或体积超过 120MB]", fname))
+					continue
+				}
+				res, err := CompressVideoFileForLLM(ctx, vPath, vMime, maxMediaBytes)
+				cleanup()
+				if err != nil {
+					notes = append(notes, fmt.Sprintf("[收到视频文件 %s，处理失败：%v]", fname, err))
+					continue
+				}
+				bundle.Media = append(bundle.Media, MediaItem{Kind: "video", Mime: res.Mime, Data: res.Data})
+				if res.Compressed && res.LowDetailHint {
+					notes = append(notes, fmt.Sprintf("[提示：视频文件 %s 已压缩为 %s 轻量版，画面极小文字请勿猜测]", fname, res.ProfileLabel))
+				}
+				continue
+			}
 			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, maxMediaBytes*2)
 			if !ok || len(data) == 0 {
 				notes = append(notes, fmt.Sprintf("[收到文件 %s，但未能拉取到文件内容]", fname))
 				continue
 			}
 			switch ext {
-			case ".mp4", ".mov", ".webm", ".mkv", ".m4v":
-				if comp, cMime, err := prepareMediaForLLM(ctx, data, "video", mime, maxMediaBytes); err == nil {
-					bundle.Media = append(bundle.Media, MediaItem{Kind: "video", Mime: cMime, Data: comp})
-				}
 			case ".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".amr":
 				if comp, cMime, err := prepareMediaForLLM(ctx, data, "audio", mime, maxMediaBytes); err == nil {
 					bundle.Media = append(bundle.Media, MediaItem{Kind: "audio", Mime: cMime, Data: comp})
@@ -517,6 +545,113 @@ func fetchSegmentBytes(
 	return nil, "", false
 }
 
+// fetchSegmentToFile 将大体积视频优先零拷贝复用本地文件或流式落盘到临时文件，避免把百兆视频整块读进内存。
+func fetchSegmentToFile(
+	ctx context.Context,
+	client *http.Client,
+	fetcher OneBotFetcher,
+	groupID int64,
+	data map[string]any,
+	maxBytes int64,
+) (filePath, mime string, cleanup func(), ok bool) {
+	noop := func() {}
+	// 1. 本地文件可读（零拷贝）
+	if lp := strField(data, "path", "file"); lp != "" && !strings.HasPrefix(lp, "http") {
+		if info, err := os.Stat(lp); err == nil && !info.IsDir() && info.Size() > 0 && info.Size() <= maxBytes {
+			return lp, "", noop, true
+		}
+	}
+	// 2. 直接 HTTP URL 流式落盘
+	if u := strField(data, "url"); strings.HasPrefix(u, "http") {
+		if p, m, err := downloadToTempFile(ctx, client, u, maxBytes); err == nil {
+			return p, m, func() { _ = os.Remove(p) }, true
+		}
+	}
+	if fetcher == nil {
+		return "", "", noop, false
+	}
+	// 3. 调用 NapCat get_file
+	fileID := strField(data, "file_id", "file")
+	if fileID != "" {
+		if res, err := fetcher.GetFile(ctx, fileID); err == nil && res != nil {
+			if lp := strField(res, "file"); lp != "" {
+				if info, err := os.Stat(lp); err == nil && !info.IsDir() && info.Size() > 0 && info.Size() <= maxBytes {
+					return lp, "", noop, true
+				}
+			}
+			if u := strField(res, "url"); strings.HasPrefix(u, "http") {
+				if p, m, err := downloadToTempFile(ctx, client, u, maxBytes); err == nil {
+					return p, m, func() { _ = os.Remove(p) }, true
+				}
+			}
+			if b64 := strField(res, "base64"); b64 != "" {
+				if raw, err := base64.StdEncoding.DecodeString(b64); err == nil && len(raw) > 0 && int64(len(raw)) <= maxBytes {
+					if tmp, err := os.CreateTemp("", "youye_seg_vid_*.mp4"); err == nil {
+						p := tmp.Name()
+						_, wErr := tmp.Write(raw)
+						_ = tmp.Close()
+						if wErr == nil {
+							return p, http.DetectContentType(raw), func() { _ = os.Remove(p) }, true
+						}
+						_ = os.Remove(p)
+					}
+				}
+			}
+		}
+	}
+	// 4. 群文件专用直链流式落盘兜底
+	if groupID > 0 && fileID != "" {
+		var busid int64
+		if bv := strField(data, "busid"); bv != "" {
+			busid, _ = strconv.ParseInt(strings.TrimSuffix(bv, ".0"), 10, 64)
+		}
+		if u, err := fetcher.GetGroupFileURL(ctx, groupID, fileID, busid); err == nil && strings.HasPrefix(u, "http") {
+			if p, m, err := downloadToTempFile(ctx, client, u, maxBytes); err == nil {
+				return p, m, func() { _ = os.Remove(p) }, true
+			}
+		}
+	}
+	return "", "", noop, false
+}
+
+func downloadToTempFile(ctx context.Context, client *http.Client, targetURL string, maxBytes int64) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return "", "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return "", "", fmt.Errorf("文件体积超限")
+	}
+	tmp, err := os.CreateTemp("", "youye_dl_vid_*.mp4")
+	if err != nil {
+		return "", "", err
+	}
+	p := tmp.Name()
+	n, err := io.Copy(tmp, io.LimitReader(resp.Body, maxBytes+1))
+	_ = tmp.Close()
+	if err != nil || n <= 0 || n > maxBytes {
+		_ = os.Remove(p)
+		if err != nil {
+			return "", "", err
+		}
+		return "", "", fmt.Errorf("下载体积异常或超限")
+	}
+	mime := resp.Header.Get("Content-Type")
+	if idx := strings.IndexByte(mime, ';'); idx > 0 {
+		mime = mime[:idx]
+	}
+	return p, strings.TrimSpace(mime), nil
+}
+
 func downloadBytes(ctx context.Context, client *http.Client, targetURL string, maxBytes int64) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -556,35 +691,19 @@ func prepareMediaForLLM(ctx context.Context, raw []byte, kind, mime string, maxB
 		if int64(len(raw)) <= maxBytes && (strings.Contains(mime, "mp4") || strings.Contains(mime, "webm") || strings.Contains(mime, "quicktime")) {
 			return raw, "video/mp4", nil
 		}
-		ffmpeg, err := exec.LookPath("ffmpeg")
-		if err != nil {
-			if int64(len(raw)) <= maxBytes {
-				return raw, "video/mp4", nil
-			}
-			return nil, "", fmt.Errorf("视频超过上限且缺少 ffmpeg")
-		}
 		tmpIn, err := os.CreateTemp("", "youye_vid_in_*")
 		if err != nil {
 			return nil, "", err
 		}
 		inPath := tmpIn.Name()
 		_, _ = tmpIn.Write(raw)
-		tmpIn.Close()
+		_ = tmpIn.Close()
 		defer os.Remove(inPath)
-		outPath := inPath + ".mp4"
-		defer os.Remove(outPath)
-
-		tctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(tctx, ffmpeg, "-y", "-v", "error", "-i", inPath,
-			"-vf", "scale='min(640,iw)':-2", "-r", "2",
-			"-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
-			"-c:a", "aac", "-b:a", "64k", "-ac", "1", "-movflags", "+faststart", outPath)
-		if err := cmd.Run(); err != nil {
+		res, err := CompressVideoFileForLLM(ctx, inPath, mime, maxBytes)
+		if err != nil {
 			return nil, "", err
 		}
-		out, err := os.ReadFile(outPath)
-		return out, "video/mp4", err
+		return res.Data, res.Mime, nil
 	}
 
 	// audio

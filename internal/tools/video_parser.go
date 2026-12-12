@@ -25,13 +25,15 @@ import (
 	"github.com/wujunwei928/parse-video/parser"
 
 	"AstrumYouye/internal/llm"
+	"AstrumYouye/internal/media"
 )
 
 const (
-	parsedMediaKeepFiles    = 12
-	parsedImageMaxBytes     = 6 * 1024 * 1024
-	parsedMaxGalleryAnalyze = 4
-	parsedMaxGallerySend    = 3
+	parsedMediaKeepFiles     = 12
+	parsedImageMaxBytes      = 6 * 1024 * 1024
+	parsedVideoDownloadMaxMB = 150
+	parsedMaxGalleryAnalyze  = 4
+	parsedMaxGallerySend     = 3
 )
 
 var shareURLFindRe = regexp.MustCompile(`https?://[^\s"'<>\]】）)]+`)
@@ -41,7 +43,7 @@ var shareURLFindRe = regexp.MustCompile(`https?://[^\s"'<>\]】）)]+`)
 func RegisterVideoParserTools(reg *Registry, deps ActionDeps, browser *BrowserController) {
 	reg.Register(Spec{
 		Name:        "parse_video_link",
-		Description: "解析抖音、小红书、B站、快手、微博、西瓜、皮皮虾、X(Twitter) 等 20+ 平台的短视频/图文分享口令或链接，提取作者、完整文案、图集与无水印视频直链；默认自动下载图文或短视频（≤18MB）做多模态画面/声音解读，可选直接把无水印视频或图集发到当前聊天。",
+		Description: "解析抖音、小红书、B站、快手、微博、西瓜、皮皮虾、X(Twitter) 等 20+ 平台的短视频/中长视频/图文分享口令或链接，提取作者、完整文案、图集与无水印视频直链；默认自动下载图文或视频（≤18MB 原片直喂，18~150MB 自动按时长智能降帧压制）做完整画面与声音多模态解读，可选直接把高清原版无水印视频或图集发到当前聊天。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -128,6 +130,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 			info, err = parseOnce()
 		}
 	}
+	var fallbackErr error
 	if err != nil {
 		if ctx.Err() != nil {
 			return ToolResult{Success: false, Error: "canceled", Content: "解析任务已取消"}
@@ -165,6 +168,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 					log.Printf("[VideoParser] [%s] 真实 Chrome 兜底成功 video_id=%s has_video=%v imgs=%d", tc.ChatID, domRes.VideoID, converted.VideoUrl != "", len(converted.Images))
 				}
 			} else {
+				fallbackErr = bErr
 				log.Printf("[VideoParser] [%s] 真实 Chrome 兜底失败: %v", tc.ChatID, bErr)
 			}
 		}
@@ -190,6 +194,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 				err = nil
 				log.Printf("[VideoParser] [%s] B站真实 Chrome 兜底成功 bvid=%s has_video=%v", tc.ChatID, bRes.BVID, converted.VideoUrl != "")
 			} else if bErr != nil {
+				fallbackErr = bErr
 				log.Printf("[VideoParser] [%s] B站真实 Chrome 兜底失败: %v", tc.ChatID, bErr)
 			}
 		}
@@ -199,10 +204,15 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 			return ToolResult{Success: false, Error: "parse_timeout", Content: "解析短视频链接超时（20s）"}
 		}
 		log.Printf("[VideoParser] [%s] 解析失败: %v", tc.ChatID, err)
+		detail := fmt.Sprintf("短视频/图文链接解析失败：%v", err)
+		if fallbackErr != nil {
+			detail += fmt.Sprintf("；无头浏览器兜底也失败：%v", fallbackErr)
+		}
+		detail += "（可能是平台临时风控或链接已失效）"
 		return ToolResult{
 			Success: false,
 			Error:   err.Error(),
-			Content: fmt.Sprintf("短视频/图文链接解析失败：%v（可能是平台临时风控或链接已失效）", err),
+			Content: detail,
 		}
 	}
 
@@ -284,7 +294,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 			lines = append(lines, "已保存图片索引："+strings.Join(imgTags, " "))
 		}
 		if doAnalyze && len(imgBlocks) > 0 && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeVisionEnabled) {
-			if summary, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "图集", info.Title, imgBlocks); err == nil && summary != "" {
+			if summary, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "图集", info.Title, imgBlocks, false, ""); err == nil && summary != "" {
 				lines = append(lines, "【画面与图文内容解读】\n"+summary)
 			}
 		}
@@ -302,42 +312,56 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 		return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
 	}
 
-	// 场景 B：短视频（下载 ≤ NativeMediaMaxMB 做原生多模态视频/声音解读，超限回退封面解读）
+	// 场景 B：视频（支持流式落盘最高 150MB：≤ NativeMediaMaxMB 原画直喂，超限自动按时长智能压制为 ≤ NativeMediaMaxMB 模型版，同时保留高清原片供发送）
 	videoURL := strings.TrimSpace(info.VideoUrl)
 	coverURL := strings.TrimSpace(info.CoverUrl)
 	var savedVideoPath string
 	var videoSummary string
 
 	if videoURL != "" && ValidateBrowserURL(videoURL) == nil && (doAnalyze || args.SendMedia) {
-		vData, vMime, vErr := downloadPublicMedia(ctx, videoURL, int64(maxVideoMB)*1024*1024)
-		if vErr == nil && len(vData) > 0 {
-			if vMime == "" || !strings.HasPrefix(vMime, "video/") {
-				vMime = "video/mp4"
-			}
-			if os.MkdirAll(outDir, 0o755) == nil {
-				fn := fmt.Sprintf("video_%s.mp4", time.Now().Format("20060102_150405"))
-				p := filepath.Join(outDir, fn)
-				if os.WriteFile(p, vData, 0o644) == nil {
-					savedVideoPath = p
-					pruneOldBrowserShots(outDir, parsedMediaKeepFiles)
+		if mkErr := os.MkdirAll(outDir, 0o755); mkErr == nil {
+			fn := fmt.Sprintf("video_%s.mp4", time.Now().Format("20060102_150405"))
+			destPath := filepath.Join(outDir, fn)
+			origSize, vMime, vErr := downloadPublicMediaToFile(ctx, videoURL, destPath, int64(parsedVideoDownloadMaxMB)*1024*1024)
+			if vErr == nil && origSize > 0 {
+				savedVideoPath = destPath
+				pruneOldBrowserShots(outDir, parsedMediaKeepFiles)
+				lines = append(lines, fmt.Sprintf("无水印视频体积：%.2f MB", float64(origSize)/(1024*1024)))
+				if doAnalyze && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeMediaEnabled) {
+					compRes, cErr := media.CompressVideoFileForLLM(ctx, savedVideoPath, vMime, int64(maxVideoMB)*1024*1024)
+					if cErr == nil && len(compRes.Data) > 0 {
+						if compRes.Compressed {
+							lines = append(lines, fmt.Sprintf("长视频已智能瘦身喂给视觉模型（%s，%.2f MB -> %.2f MB，本地原片保持高清）",
+								compRes.ProfileLabel, float64(compRes.OriginalBytes)/(1024*1024), float64(compRes.FinalBytes)/(1024*1024)))
+						}
+						vBlock := []map[string]any{{
+							"type": "image_url",
+							"image_url": map[string]any{
+								"url": fmt.Sprintf("data:%s;base64,%s", compRes.Mime, base64.StdEncoding.EncodeToString(compRes.Data)),
+							},
+						}}
+						extraHint := ""
+						kindLabel := "短视频"
+						isLong := compRes.Compressed || compRes.DurationSec >= 180
+						if isLong {
+							kindLabel = "中长视频"
+						}
+						if compRes.LowDetailHint {
+							extraHint = "（注意：该超长视频已压缩为低帧率轻量版，请以完整音轨口播与主要画面为准，极小文字若看不清请勿编造）"
+						}
+						if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, kindLabel, info.Title, vBlock, isLong, extraHint); err == nil && s != "" {
+							videoSummary = s
+						} else if err != nil {
+							log.Printf("[VideoParser] [%s] 原生视频多模态解读失败: %v", tc.ChatID, err)
+						}
+					} else if cErr != nil {
+						log.Printf("[VideoParser] [%s] 长视频压制未通过，回退封面解读: %v", tc.ChatID, cErr)
+						lines = append(lines, fmt.Sprintf("提示：视频未能压制至模型上限做完整逐帧分析（%v），已回退元数据/封面解读。", cErr))
+					}
 				}
+			} else if vErr != nil {
+				lines = append(lines, fmt.Sprintf("提示：视频未能直接下载做逐帧分析（%v），已回退元数据/封面解读。", vErr))
 			}
-			lines = append(lines, fmt.Sprintf("无水印视频体积：%.2f MB", float64(len(vData))/(1024*1024)))
-			if doAnalyze && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeMediaEnabled) {
-				vBlock := []map[string]any{{
-					"type": "image_url",
-					"image_url": map[string]any{
-						"url": fmt.Sprintf("data:%s;base64,%s", vMime, base64.StdEncoding.EncodeToString(vData)),
-					},
-				}}
-				if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "短视频", info.Title, vBlock); err == nil && s != "" {
-					videoSummary = s
-				} else if err != nil {
-					log.Printf("[VideoParser] [%s] 原生视频多模态解读失败: %v", tc.ChatID, err)
-				}
-			}
-		} else if vErr != nil {
-			lines = append(lines, fmt.Sprintf("提示：视频未能直接下载做逐帧分析（%v），已回退元数据/封面解读。", vErr))
 		}
 	}
 
@@ -357,7 +381,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 					"url": fmt.Sprintf("data:%s;base64,%s", sMime, base64.StdEncoding.EncodeToString(sData)),
 				},
 			}}
-			if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "视频封面", info.Title, cBlock); err == nil && s != "" {
+			if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "视频封面", info.Title, cBlock, false, ""); err == nil && s != "" {
 				lines = append(lines, "【封面画面解读】\n"+s)
 			}
 		}
@@ -376,23 +400,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 	return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
 }
 
-func downloadPublicMedia(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
-	if err := ValidateBrowserURL(rawURL); err != nil {
-		return nil, "", err
-	}
-	client := &http.Client{
-		Timeout: 25 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 6 {
-				return fmt.Errorf("重定向过多")
-			}
-			return ValidateBrowserURL(req.URL.String())
-		},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, "", err
-	}
+func applyMediaDownloadHeaders(req *http.Request, rawURL string) {
 	lowURL := strings.ToLower(rawURL)
 	switch {
 	case strings.Contains(lowURL, "douyin") || strings.Contains(lowURL, "byteimg") || strings.Contains(lowURL, "zjcdn"):
@@ -405,7 +413,79 @@ func downloadPublicMedia(ctx context.Context, rawURL string, maxBytes int64) ([]
 		req.Header.Set("User-Agent", browserMobileUA)
 	}
 	req.Header.Set("Accept", "*/*")
-	resp, err := client.Do(req)
+}
+
+func newPublicMediaHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 6 {
+				return fmt.Errorf("重定向过多")
+			}
+			return ValidateBrowserURL(req.URL.String())
+		},
+	}
+}
+
+// downloadPublicMediaToFile 将公网视频流式写入本地文件，几乎不占用内存（支持高达 150MB 的中长视频）。
+func downloadPublicMediaToFile(ctx context.Context, rawURL, destPath string, maxBytes int64) (int64, string, error) {
+	if err := ValidateBrowserURL(rawURL); err != nil {
+		return 0, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	applyMediaDownloadHeaders(req, rawURL)
+	resp, err := newPublicMediaHTTPClient(65 * time.Second).Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return 0, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return 0, "", fmt.Errorf("体积 %.1f MB 超过下载上限 %.0f MB", float64(resp.ContentLength)/(1024*1024), float64(maxBytes)/(1024*1024))
+	}
+	f, err := os.Create(destPath)
+	if err != nil {
+		return 0, "", err
+	}
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxBytes+1))
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(destPath)
+		if copyErr != nil {
+			return 0, "", copyErr
+		}
+		return 0, "", closeErr
+	}
+	if n <= 0 {
+		_ = os.Remove(destPath)
+		return 0, "", fmt.Errorf("视频响应内容为空")
+	}
+	if n > maxBytes {
+		_ = os.Remove(destPath)
+		return 0, "", fmt.Errorf("超过下载上限 %.0f MB", float64(maxBytes)/(1024*1024))
+	}
+	mime := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	if mime == "" || mime == "application/octet-stream" || !strings.HasPrefix(mime, "video/") {
+		mime = "video/mp4"
+	}
+	return n, mime, nil
+}
+
+func downloadPublicMedia(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
+	if err := ValidateBrowserURL(rawURL); err != nil {
+		return nil, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	applyMediaDownloadHeaders(req, rawURL)
+	resp, err := newPublicMediaHTTPClient(25 * time.Second).Do(req)
 	if err != nil {
 		return nil, "", err
 	}
@@ -477,21 +557,29 @@ func shrinkImageForToolVision(data []byte, mime string) ([]byte, string) {
 	return out.Bytes(), "image/jpeg"
 }
 
-func summarizeParsedMediaWithLLM(ctx context.Context, client *llm.Client, kind, title string, mediaBlocks []map[string]any) (string, error) {
+func summarizeParsedMediaWithLLM(ctx context.Context, client *llm.Client, kind, title string, mediaBlocks []map[string]any, isLong bool, extraHint string) (string, error) {
+	wordLimit := 180
+	maxTok := 450
+	timeout := 45 * time.Second
+	if isLong {
+		wordLimit = 280
+		maxTok = 650
+		timeout = 90 * time.Second
+	}
 	prompt := fmt.Sprintf(
-		"请客观、简明地解读这条%s内容（原分享文案：%s）。用中文在 180 字以内直接说明：1）画面/图片里展示了什么；2）字幕、文字或语音口播的核心信息；3）这条内容的主要看点或笑点。不要编造没看到的内容。",
-		kind, strings.TrimSpace(title),
+		"请客观、简明地解读这条%s内容（原分享文案：%s）。用中文在 %d 字以内直接说明：1）画面/图片里展示了什么；2）字幕、文字或语音口播的核心脉络与信息；3）这条内容的主要看点或笑点。不要编造没看到的内容。%s",
+		kind, strings.TrimSpace(title), wordLimit, extraHint,
 	)
 	content := make([]map[string]any, 0, 1+len(mediaBlocks))
 	content = append(content, map[string]any{"type": "text", "text": prompt})
 	content = append(content, mediaBlocks...)
 
-	subCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	subCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	temp := 0.2
 	res, err := client.Chat(subCtx, []llm.ChatMessage{{Role: "user", Content: content}}, llm.ChatOptions{
 		Temperature: &temp,
-		MaxTokens:   450,
+		MaxTokens:   maxTok,
 		Stream:      false,
 	})
 	if err != nil {

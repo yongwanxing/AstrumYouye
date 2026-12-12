@@ -24,6 +24,7 @@ func main() {
 	convertModel := flag.String("convert-model", "", "可选：把 HuggingFace model.safetensors 目录量化导出为纯 Go INT8 权重（如 ../models/bge-small-zh-v1.5 或 ../models/text2vec-base-chinese）")
 	embedBin := flag.String("embed-bin", "../models/youye_embed_int8.bin", "本地 INT8 Embedding 权重路径（若存在则自动用于生成语义向量）")
 	importHistory := flag.Bool("import-history", true, "是否迁移 data/chat_history.json")
+	personasOnly := flag.Bool("personas-only", false, "仅将旧版 user_profiles.json 中的人设参考图元数据安全合并补录到现有 youye.db（不覆盖已有画像与其他数据）")
 	flag.Parse()
 
 	absRoot, _ := filepath.Abs(*rootDir)
@@ -63,8 +64,15 @@ func main() {
 	}
 	defer store.Close()
 
+	if *personasOnly {
+		added, skipped := backfillLegacyPersonaImages(absRoot, filepath.Dir(filepath.Dir(absOutDB)), store)
+		fmt.Printf("\n[Migrate] 旧版群友自设/人设参考图补录完成 -> %s\n  - 新增补录：%d 张\n  - 已存在跳过：%d 张\n", absOutDB, added, skipped)
+		return
+	}
+
 	diariesN, stickersN := migrateChroma(filepath.Join(absRoot, "yuki_memory", "chroma.sqlite3"), store)
 	profilesN := migrateUserProfiles(filepath.Join(absRoot, "data", "user_profiles.json"), store)
+	personaAdded, _ := backfillLegacyPersonaImages(absRoot, filepath.Dir(filepath.Dir(absOutDB)), store)
 	jargonN := migrateJargon(filepath.Join(absRoot, "data", "jargon.db"), store)
 	histChats, histMsgs := 0, 0
 	if *importHistory {
@@ -76,13 +84,13 @@ func main() {
 		"\n[Migrate] 无损迁移完成 -> %s\n"+
 			"  - 日记导入：%d 条（库内总计 %d）\n"+
 			"  - 表情包导入：%d 张（库内总计 %d）\n"+
-			"  - 群友画像导入：%d 份（库内总计 %d）\n"+
+			"  - 群友画像导入：%d 份（库内总计 %d，人设图补录 %d 张）\n"+
 			"  - 群黑话导入：%d 条（已验证总计 %d）\n"+
 			"  - 历史会话导入：%d 个会话 / %d 条消息（库内总计 %d）\n",
 		absOutDB,
 		diariesN, st.Diaries,
 		stickersN, st.Stickers,
-		profilesN, st.Profiles,
+		profilesN, st.Profiles, personaAdded,
 		jargonN, st.Jargon,
 		histChats, histMsgs, st.Messages,
 	)
@@ -265,9 +273,10 @@ func migrateUserProfiles(jsonPath string, store *memory.Store) int {
 			Habits           []string `json:"habits"`
 			Traits           []string `json:"traits"`
 			Facts            []string `json:"facts"`
-			Notes            []string `json:"notes"`
-			InteractionCount int      `json:"interaction_count"`
-			LastSeen         string   `json:"last_seen"`
+			Notes            []string              `json:"notes"`
+			PersonaImages    []memory.PersonaImage `json:"persona_images"`
+			InteractionCount int                   `json:"interaction_count"`
+			LastSeen         string                `json:"last_seen"`
 		} `json:"profiles"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -289,6 +298,7 @@ func migrateUserProfiles(jsonPath string, store *memory.Store) int {
 			Traits:           p.Traits,
 			Facts:            p.Facts,
 			Notes:            p.Notes,
+			PersonaImages:    p.PersonaImages,
 			InteractionCount: p.InteractionCount,
 			LastSeen:         p.LastSeen,
 		}); err == nil {
@@ -296,6 +306,76 @@ func migrateUserProfiles(jsonPath string, store *memory.Store) int {
 		}
 	}
 	return n
+}
+
+// backfillLegacyPersonaImages 只读解析旧版 data/user_profiles.json 中的 persona_images，
+// 自动补拷缺失的图片文件到目标项目根目录，并以幂等去重方式合并写入 SQLite（绝不覆盖现有画像或新增人设图）。
+func backfillLegacyPersonaImages(srcRoot, dstRoot string, store *memory.Store) (added, skipped int) {
+	jsonPath := filepath.Join(srcRoot, "data", "user_profiles.json")
+	raw, err := os.ReadFile(jsonPath)
+	if err != nil {
+		log.Printf("[Migrate] 跳过旧版人设图补录（读取失败）: %v", err)
+		return 0, 0
+	}
+	var parsed struct {
+		Profiles map[string]struct {
+			UserID        string                `json:"user_id"`
+			Scope         string                `json:"scope"`
+			PrimaryName   string                `json:"primary_name"`
+			PersonaImages []memory.PersonaImage `json:"persona_images"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		log.Printf("[Migrate] 解析旧版 user_profiles.json 失败: %v", err)
+		return 0, 0
+	}
+	for _, p := range parsed.Profiles {
+		if len(p.PersonaImages) == 0 {
+			continue
+		}
+		existing := map[string]bool{}
+		if cur, ok := store.FindProfile(p.Scope, p.UserID); ok {
+			for _, ex := range cur.PersonaImages {
+				if ex.ID != "" {
+					existing["id:"+ex.ID] = true
+				}
+				if ex.Path != "" {
+					existing["path:"+filepath.ToSlash(strings.TrimSpace(ex.Path))] = true
+				}
+			}
+		}
+		for _, img := range p.PersonaImages {
+			rel := filepath.ToSlash(strings.TrimSpace(img.Path))
+			if rel == "" {
+				continue
+			}
+			if existing["id:"+img.ID] || existing["path:"+rel] {
+				skipped++
+				continue
+			}
+			// 若目标目录缺少对应文件，从旧版只读目录补拷贝一份
+			dstFile := filepath.Join(dstRoot, filepath.FromSlash(rel))
+			if _, statErr := os.Stat(dstFile); statErr != nil {
+				srcFile := filepath.Join(srcRoot, filepath.FromSlash(rel))
+				if data, rErr := os.ReadFile(srcFile); rErr == nil && len(data) > 0 {
+					_ = os.MkdirAll(filepath.Dir(dstFile), 0o755)
+					_ = os.WriteFile(dstFile, data, 0o644)
+				} else {
+					log.Printf("[Migrate] 警告：跳过缺失图片文件 %s (%v)", srcFile, rErr)
+					continue
+				}
+			}
+			img.Path = rel
+			if _, err := store.AddPersonaImage(p.Scope, p.UserID, p.PrimaryName, img); err == nil {
+				added++
+				existing["id:"+img.ID] = true
+				existing["path:"+rel] = true
+			} else {
+				log.Printf("[Migrate] 补录人设图失败 scope=%s uid=%s path=%s: %v", p.Scope, p.UserID, rel, err)
+			}
+		}
+	}
+	return added, skipped
 }
 
 func migrateJargon(jargonPath string, store *memory.Store) int {

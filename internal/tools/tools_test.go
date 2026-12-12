@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"AstrumYouye/internal/config"
 	chatctx "AstrumYouye/internal/context"
 	"AstrumYouye/internal/embed"
@@ -874,5 +876,75 @@ func TestRememberUserProfileSavesPersonaImageAndLinksImageGen(t *testing.T) {
 	prof2, _ := st.FindProfile("group:G_PERSONA", "555001")
 	if len(prof2.PersonaImages) != 1 {
 		t.Fatalf("expected 1 persona image left after delete, got %d", len(prof2.PersonaImages))
+	}
+}
+
+func TestCDPConnAsyncReadAndTimeoutPreservesConnection(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// 模拟空闲期间浏览器持续推送异步事件
+		for i := 0; i < 5; i++ {
+			_ = conn.WriteJSON(map[string]any{"method": "Network.requestWillBeSent", "params": map[string]any{"n": i}})
+		}
+		for {
+			var req struct {
+				ID     int64  `json:"id"`
+				Method string `json:"method"`
+			}
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			switch req.Method {
+			case "Page.navigate":
+				// 故意不回复，触发 closeOnTimeout=false 超时
+			case "Page.stopLoading":
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{"stopped": true}})
+			case "Browser.getVersion":
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{"product": "Chrome/test"}})
+			case "Test.drop":
+				_ = conn.Close()
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial mock cdp failed: %v", err)
+	}
+	ctrl := NewBrowserController(t.TempDir())
+	ctrl.cdp = newCDPConn(ws)
+	defer ctrl.Close()
+
+	ctx := context.Background()
+	// 1. 允许超时的 Page.navigate 超时后，底层 WebSocket 必须保持完好，不能像旧实现一样把连接搞废
+	if _, err := ctrl.callCDPWithTimeoutLocked(ctx, "Page.navigate", nil, 120*time.Millisecond, false); err == nil {
+		t.Fatalf("expected Page.navigate timeout error")
+	}
+	if !ctrl.cdp.IsAlive() {
+		t.Fatalf("expected cdp connection to remain alive after non-fatal timeout")
+	}
+	// 2. 紧接着在同一条连接上调用 Page.stopLoading 与 Browser.getVersion 必须正常成功
+	raw, err := ctrl.callCDPWithTimeoutLocked(ctx, "Page.stopLoading", nil, 2*time.Second, true)
+	if err != nil || !strings.Contains(string(raw), `"stopped":true`) {
+		t.Fatalf("expected Page.stopLoading to succeed after non-fatal timeout, raw=%s err=%v", string(raw), err)
+	}
+	ver, err := ctrl.callCDPWithTimeoutLocked(ctx, "Browser.getVersion", nil, 2*time.Second, true)
+	if err != nil || !strings.Contains(string(ver), "Chrome/test") {
+		t.Fatalf("expected Browser.getVersion to succeed, raw=%s err=%v", string(ver), err)
+	}
+	// 3. 服务端断开后 readLoop 立即感知并把连接置为不可用
+	if _, err := ctrl.callCDPWithTimeoutLocked(ctx, "Test.drop", nil, 2*time.Second, true); err == nil {
+		t.Fatalf("expected error after server drops websocket")
+	}
+	if ctrl.cdp != nil && ctrl.cdp.IsAlive() {
+		t.Fatalf("expected cdp connection closed/dead after server disconnect")
 	}
 }

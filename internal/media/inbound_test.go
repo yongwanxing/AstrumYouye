@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -74,5 +76,28 @@ func TestExtractInboundBundleAutoExpandForward(t *testing.T) {
 		!strings.Contains(bundle.ExtraNote, "群友甲：合并转发第一条内容") ||
 		!strings.Contains(bundle.ExtraNote, "群友乙：合并转发第二条内容") {
 		t.Fatalf("expected auto-expanded forward content, got %q", bundle.ExtraNote)
+	}
+}
+
+func TestVideoCompressTierDurationAndPassthrough(t *testing.T) {
+	if got := ParseFFmpegDuration("754.32\n"); got < 754.0 || got > 755.0 {
+		t.Fatalf("expected ~754.32s from ffprobe output, got %v", got)
+	}
+	if got := ParseFFmpegDuration("  Duration: 00:12:34.50, start: 0.000000"); got < 754.0 || got > 755.0 {
+		t.Fatalf("expected ~754.5s from ffmpeg stderr, got %v", got)
+	}
+	if SelectVideoCompressTier(120) != 0 || SelectVideoCompressTier(600) != 1 || SelectVideoCompressTier(1200) != 2 || SelectVideoCompressTier(2000) != 3 {
+		t.Fatalf("unexpected video compress tier selection")
+	}
+
+	// ≤ maxBytes 的合规 MP4 必须原片直出（0 转码、100% 原画质）
+	p := filepath.Join(t.TempDir(), "short.mp4")
+	raw := []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'm', 'p', '4', '2', 0, 0, 0, 0}
+	if err := os.WriteFile(p, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := CompressVideoFileForLLM(context.Background(), p, "video/mp4", 1024*1024)
+	if err != nil || res.Compressed || len(res.Data) != len(raw) || res.Mime != "video/mp4" {
+		t.Fatalf("expected untouched passthrough for small mp4, res=%+v err=%v", res, err)
 	}
 }

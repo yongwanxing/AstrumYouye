@@ -49,11 +49,108 @@ var fakeIPNet = func() *net.IPNet {
 	return n
 }()
 
+type cdpResponse struct {
+	Result json.RawMessage
+	Err    error
+}
+
+type cdpConn struct {
+	ws       *websocket.Conn
+	mu       sync.Mutex
+	pending  map[int64]chan cdpResponse
+	done     chan struct{}
+	closed   bool
+	closeErr error
+}
+
+func newCDPConn(ws *websocket.Conn) *cdpConn {
+	c := &cdpConn{
+		ws:      ws,
+		pending: make(map[int64]chan cdpResponse),
+		done:    make(chan struct{}),
+	}
+	go c.readLoop()
+	return c
+}
+
+func (c *cdpConn) readLoop() {
+	defer close(c.done)
+	for {
+		_, msgBytes, err := c.ws.ReadMessage()
+		if err != nil {
+			c.mu.Lock()
+			c.closed = true
+			c.closeErr = err
+			for id, ch := range c.pending {
+				delete(c.pending, id)
+				select {
+				case ch <- cdpResponse{Err: err}:
+				default:
+				}
+			}
+			c.mu.Unlock()
+			return
+		}
+		var env struct {
+			ID     int64           `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(msgBytes, &env) != nil || env.ID == 0 {
+			continue // 持续消费并丢弃异步 CDP 事件，防止空闲期间塞满管道卡死 Chrome
+		}
+		c.mu.Lock()
+		ch, ok := c.pending[env.ID]
+		if ok {
+			delete(c.pending, env.ID)
+		}
+		c.mu.Unlock()
+		if !ok {
+			continue
+		}
+		var resp cdpResponse
+		if env.Error != nil {
+			resp.Err = fmt.Errorf("CDP 错误: %s", env.Error.Message)
+		} else {
+			resp.Result = env.Result
+		}
+		select {
+		case ch <- resp:
+		default:
+		}
+	}
+}
+
+func (c *cdpConn) IsAlive() bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (c *cdpConn) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	_ = c.ws.Close()
+}
+
 // BrowserController 维护单实例、按需启动、防 OOM、空闲自动销毁的纯 Go CDP 无头浏览器。
 type BrowserController struct {
 	mu          sync.Mutex
 	cmd         *exec.Cmd
-	ws          *websocket.Conn
+	cdp         *cdpConn
 	userDataDir string
 	debugPort   int
 	nextID      int64
@@ -179,9 +276,9 @@ func (b *BrowserController) closeLocked(reason string) {
 		b.idleTimer.Stop()
 		b.idleTimer = nil
 	}
-	if b.ws != nil {
-		_ = b.ws.Close()
-		b.ws = nil
+	if b.cdp != nil {
+		b.cdp.Close()
+		b.cdp = nil
 	}
 	if b.cmd != nil {
 		killBrowserProcessTree(b.cmd)
@@ -233,16 +330,23 @@ func (b *BrowserController) checkMemoryGuardLocked(starting bool) error {
 }
 
 func (b *BrowserController) isRunningLocked() bool {
-	return b.cmd != nil && b.cmd.Process != nil && b.ws != nil
+	return b.cmd != nil && b.cmd.Process != nil && b.cdp != nil && b.cdp.IsAlive()
 }
 
 func (b *BrowserController) ensureStartedLocked(ctx context.Context) error {
 	if b.isRunningLocked() {
 		if err := b.checkMemoryGuardLocked(false); err != nil {
-			return err
+			// 内存守卫已销毁旧实例；若是物理内存超限则尝试按启动门槛重新拉起干净实例，避免本次直接失败
+			if memErr := b.checkMemoryGuardLocked(true); memErr != nil {
+				return err
+			}
+		} else if _, pingErr := b.callCDPWithTimeoutLocked(ctx, "Browser.getVersion", nil, 2*time.Second, true); pingErr == nil {
+			b.touchIdleLocked()
+			return nil
+		} else {
+			log.Printf("[WebBrowser] 复用前健康探活失败(%v)，自动销毁并重建全新实例", pingErr)
+			b.closeLocked("health_check_failed")
 		}
-		b.touchIdleLocked()
-		return nil
 	}
 	b.closeLocked("stale_cleanup")
 	if err := b.checkMemoryGuardLocked(true); err != nil {
@@ -330,7 +434,7 @@ func (b *BrowserController) ensureStartedLocked(ctx context.Context) error {
 		return fmt.Errorf("连接 CDP WebSocket 失败: %w", err)
 	}
 	conn.SetReadLimit(16 * 1024 * 1024)
-	b.ws = conn
+	b.cdp = newCDPConn(conn)
 
 	// 初始化核心 CDP 域与低内存拦截（不开 Runtime.enable 避免页面 console 洪峰阻塞读循环）
 	_, _ = b.callCDPLocked(ctx, "Page.enable", nil)
@@ -408,7 +512,11 @@ func (b *BrowserController) callCDPLocked(ctx context.Context, method string, pa
 }
 
 func (b *BrowserController) callCDPWithTimeoutLocked(ctx context.Context, method string, params map[string]any, timeout time.Duration, closeOnTimeout bool) (json.RawMessage, error) {
-	if b.ws == nil {
+	c := b.cdp
+	if c == nil || !c.IsAlive() {
+		if b.cmd != nil {
+			b.closeLocked("cdp_conn_closed")
+		}
 		return nil, fmt.Errorf("浏览器连接未就绪")
 	}
 	b.nextID++
@@ -420,45 +528,58 @@ func (b *BrowserController) callCDPWithTimeoutLocked(ctx context.Context, method
 	if params != nil {
 		payload["params"] = params
 	}
-	dl := time.Now().Add(timeout)
-	if ctxDl, ok := ctx.Deadline(); ok && ctxDl.Before(dl) {
-		dl = ctxDl
+	ch := make(chan cdpResponse, 1)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		b.closeLocked("cdp_conn_closed")
+		return nil, fmt.Errorf("浏览器连接已关闭")
 	}
-	_ = b.ws.SetWriteDeadline(dl)
-	if err := b.ws.WriteJSON(payload); err != nil {
+	c.pending[reqID] = ch
+	c.mu.Unlock()
+
+	writeDl := time.Now().Add(5 * time.Second)
+	if ctxDl, ok := ctx.Deadline(); ok && ctxDl.Before(writeDl) {
+		writeDl = ctxDl
+	}
+	_ = c.ws.SetWriteDeadline(writeDl)
+	if err := c.ws.WriteJSON(payload); err != nil {
+		c.mu.Lock()
+		delete(c.pending, reqID)
+		c.mu.Unlock()
 		b.closeLocked("cdp_write_err")
 		return nil, fmt.Errorf("CDP 发送失败(%s): %w", method, err)
 	}
-	_ = b.ws.SetReadDeadline(dl)
-	for {
-		_, msgBytes, err := b.ws.ReadMessage()
-		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() && !closeOnTimeout {
-				// 仅超时且允许容错时保留浏览器实例，由上层决定 stopLoading 并抓取当前已渲染内容
-				_ = b.ws.SetReadDeadline(time.Time{})
-				return nil, fmt.Errorf("CDP 等待超时(%s): %w", method, err)
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case resp := <-ch:
+		if resp.Err != nil {
+			if !c.IsAlive() {
+				b.closeLocked("cdp_read_err")
+				return nil, fmt.Errorf("CDP 读取失败(%s): %w", method, resp.Err)
 			}
-			b.closeLocked("cdp_read_err")
-			return nil, fmt.Errorf("CDP 读取失败(%s): %w", method, err)
+			return nil, fmt.Errorf("%s: %w", method, resp.Err)
 		}
-		var env struct {
-			ID     int64           `json:"id"`
-			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
+		return resp.Result, nil
+	case <-timer.C:
+		c.mu.Lock()
+		delete(c.pending, reqID)
+		c.mu.Unlock()
+		if closeOnTimeout {
+			b.closeLocked("cdp_timeout")
 		}
-		if json.Unmarshal(msgBytes, &env) != nil || env.ID == 0 {
-			continue // 忽略 CDP 异步事件推送
+		// closeOnTimeout=false 时不触碰底层 WS 读状态，连接保持完好，上层可安全调用 Page.stopLoading
+		return nil, fmt.Errorf("CDP 等待超时(%s)", method)
+	case <-ctx.Done():
+		c.mu.Lock()
+		delete(c.pending, reqID)
+		c.mu.Unlock()
+		if closeOnTimeout {
+			b.closeLocked("cdp_ctx_canceled")
 		}
-		if env.ID != reqID {
-			continue
-		}
-		if env.Error != nil {
-			return nil, fmt.Errorf("CDP 错误(%s): %s", method, env.Error.Message)
-		}
-		return env.Result, nil
+		return nil, ctx.Err()
 	}
 }
 
@@ -1064,7 +1185,7 @@ func parseCookieHeaderPairs(cookieStr string) [][2]string {
 
 // ExtractDouyinPage 使用本机真实无头 Chrome（国内直连 + 用户自有 Cookie，零第三方服务）打开抖音作品页，
 // 优先捕获浏览器自身请求回来的 /aweme/v1/web/aweme/detail/ 响应 JSON 及首屏 SSR 嵌入数据提取无水印 MP4/图集直链，
-// 完成后立即切回 about:blank 卸载抖音重型页面释放内存，防止后台推荐流撑爆 PSS。
+// 每次使用全新干净的 Chrome 实例，完成后无论成败立即销毁无头浏览器进程组释放全部内存。
 // 若页面触发人机验证码/登录墙，如实返回 BlockedReason，绝不绕过验证码。
 func (b *BrowserController) ExtractDouyinPage(ctx context.Context, shareURL, cookieStr string) (DouyinDOMResult, error) {
 	videoID, isNote, err := resolveDouyinVideoID(ctx, shareURL)
@@ -1078,6 +1199,9 @@ func (b *BrowserController) ExtractDouyinPage(ctx context.Context, shareURL, coo
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.cmd != nil || b.cdp != nil {
+		b.closeLocked("fresh_for_video_extract")
+	}
 	if err := b.ensureStartedLocked(ctx); err != nil {
 		return DouyinDOMResult{}, err
 	}
@@ -1138,16 +1262,14 @@ func (b *BrowserController) ExtractDouyinPage(ctx context.Context, shareURL, coo
 			hookID = hResp.Identifier
 		}
 	}
-	// 无论成败，退出前卸载钩子并立刻切回 about:blank，掐断抖音后台推荐流预加载，防止内存暴涨
+	// 无论成败，一次性视频提取结束后立刻销毁无头浏览器进程组并释放全部内存，
+	// 避免旧进程/旧会话残留污染下一次解析（冷启动仅 ~0.3s）
 	defer func() {
-		if b.isRunningLocked() {
-			if hookID != "" {
-				_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.removeScriptToEvaluateOnNewDocument", map[string]any{"identifier": hookID}, 2*time.Second, false)
+		if b.cmd != nil || b.cdp != nil {
+			if hookID != "" && b.isRunningLocked() {
+				_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.removeScriptToEvaluateOnNewDocument", map[string]any{"identifier": hookID}, 1*time.Second, false)
 			}
-			_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.stopLoading", nil, 2*time.Second, false)
-			_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.navigate", map[string]any{"url": "about:blank"}, 3*time.Second, false)
-			b.currentURL = "about:blank"
-			b.currentTit = ""
+			b.closeLocked("video_extract_done")
 		}
 	}()
 
@@ -1173,11 +1295,11 @@ func (b *BrowserController) ExtractDouyinPage(ctx context.Context, shareURL, coo
 	// 等待 XHR 捕获到 aweme_detail、或页面内嵌出 play_addr / 拦截提示（最多等 9s）
 	deadline := time.Now().Add(9 * time.Second)
 	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !b.isRunningLocked() {
 			break
 		}
 		var ready bool
-		_ = b.evalJSONLocked(ctx, `(() => {
+		evalErr := b.evalJSONLocked(ctx, `(() => {
   if (window.__YOUYE_DY_DETAIL) return true;
   const txt = (document.body && document.body.innerText) || '';
   if (txt.includes('验证码') || txt.includes('验证以继续') || txt.includes('滑块') || txt.includes('请尝试在抖音')) return true;
@@ -1191,6 +1313,9 @@ func (b *BrowserController) ExtractDouyinPage(ctx context.Context, shareURL, coo
   }
   return false;
 })()`, &ready)
+		if evalErr != nil && !b.isRunningLocked() {
+			break
+		}
 		if ready {
 			time.Sleep(450 * time.Millisecond)
 			break
@@ -1377,7 +1502,6 @@ func (b *BrowserController) ExtractDouyinPage(ctx context.Context, shareURL, coo
 		return DouyinDOMResult{}, err
 	}
 	res.VideoID = videoID
-	b.touchIdleLocked()
 	return res, nil
 }
 
@@ -1394,7 +1518,7 @@ type BilibiliDOMResult struct {
 
 // ExtractBilibiliPage 使用真实无头 Chrome（国内直连）先打开极轻量的 bilibili.com 同源页（0.2s、零重型 JS 卡顿），
 // 在真浏览器 TLS 与同源上下文里领 buvid3 并调用 view + html5 playurl（qn=32/64 音画合一 MP4），
-// 既绕开纯 Go 412 风控又彻底避免桌面版 B 站重型脚本卡死主线程；用完立刻切回 about:blank。
+// 每次使用全新干净的 Chrome 实例，完成后无论成败立即销毁无头浏览器进程组释放全部内存。
 func (b *BrowserController) ExtractBilibiliPage(ctx context.Context, rawURL string) (BilibiliDOMResult, error) {
 	bv := biliBVRe.FindString(rawURL)
 	if bv == "" {
@@ -1403,17 +1527,18 @@ func (b *BrowserController) ExtractBilibiliPage(ctx context.Context, rawURL stri
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.cmd != nil || b.cdp != nil {
+		b.closeLocked("fresh_for_video_extract")
+	}
 	if err := b.ensureStartedLocked(ctx); err != nil {
 		return BilibiliDOMResult{}, err
 	}
 	b.applyViewportAndUALocked(ctx, false)
 
+	// 无论成败，一次性 B 站视频提取结束后立刻销毁无头浏览器进程组并释放全部内存
 	defer func() {
-		if b.isRunningLocked() {
-			_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.stopLoading", nil, 2*time.Second, false)
-			_, _ = b.callCDPWithTimeoutLocked(context.Background(), "Page.navigate", map[string]any{"url": "about:blank"}, 3*time.Second, false)
-			b.currentURL = "about:blank"
-			b.currentTit = ""
+		if b.cmd != nil || b.cdp != nil {
+			b.closeLocked("video_extract_done")
 		}
 	}()
 
@@ -1494,7 +1619,6 @@ func (b *BrowserController) ExtractBilibiliPage(ctx context.Context, rawURL stri
 	if res.Title == "" && res.VideoURL == "" {
 		return res, fmt.Errorf("B站接口返回为空(%s)", res.Stats)
 	}
-	b.touchIdleLocked()
 	return res, nil
 }
 

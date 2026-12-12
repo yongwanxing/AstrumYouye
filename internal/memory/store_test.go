@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -152,5 +153,76 @@ func TestHistoryAttachmentsUnarchivedDiaryTouchSpeakerAndRecallCache(t *testing.
 	}
 	if related <= unrelated {
 		t.Fatalf("related topic interest (%.3f) should exceed unrelated (%.3f)", related, unrelated)
+	}
+}
+
+func TestBackfillPersonaImagesFromLegacy(t *testing.T) {
+	root := t.TempDir()
+	imgRel := "data/user_personas/group_100000001/10001_p_legacy.jpg"
+	imgAbs := filepath.Join(root, filepath.FromSlash(imgRel))
+	if err := os.MkdirAll(filepath.Dir(imgAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(imgAbs, []byte("fake-jpg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyJSON := `{
+  "version": 1,
+  "profiles": {
+    "group:100000001:10001": {
+      "user_id": "10001",
+      "scope": "group:100000001",
+      "primary_name": "测试群友",
+      "persona_images": [
+        {"id": "p_legacy_1", "path": "data/user_personas/group_100000001/10001_p_legacy.jpg", "note": "常服立绘", "added_at": "2026-12-05 11:32:14"}
+      ]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(root, "data", "user_profiles.json"), []byte(legacyJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(filepath.Join(root, "data", "youye.db"), embed.NewHashedNgramEmbedder(64), "幽夜")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 先存入一张现有新图，验证回填不会覆盖它，且保留原有 LastSeen
+	if err := st.UpsertProfile(UserProfile{
+		ProfileKey:    "group:100000001:10001",
+		UserID:        "10001",
+		Scope:         "group:100000001",
+		PrimaryName:   "测试群友",
+		LastSeen:      "2026-12-10 10:00:00",
+		PersonaImages: []PersonaImage{{ID: "p_new_1", Path: "data/user_personas/new.jpg", Note: "新图"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if added := st.BackfillPersonaImagesFromLegacy(root, ""); added != 1 {
+		t.Fatalf("expected 1 legacy persona image backfilled, got %d", added)
+	}
+	prof, ok := st.FindProfile("group:100000001", "10001")
+	if !ok || len(prof.PersonaImages) != 2 || prof.LastSeen != "2026-12-10 10:00:00" {
+		t.Fatalf("expected merged 2 persona images and preserved LastSeen, got %+v", prof)
+	}
+	formatted := st.FormatProfilesForSpeakers("100000001", []string{"10001"}, 5)
+	if !strings.Contains(formatted, "已存档自设参考图(2张)") || !strings.Contains(formatted, "常服立绘") {
+		t.Fatalf("expected persona images surfaced in speaker profile prompt, got %q", formatted)
+	}
+
+	// 用户手动删除旧图后，再次调用回填不得复活（由哨兵标记保护）
+	if _, err := st.DeletePersonaImage("group:100000001", "10001", "p_legacy_1"); err != nil {
+		t.Fatal(err)
+	}
+	if added2 := st.BackfillPersonaImagesFromLegacy(root, ""); added2 != 0 {
+		t.Fatalf("expected 0 on second run due to sentinel marker, got %d", added2)
+	}
+	prof2, _ := st.FindProfile("group:100000001", "10001")
+	if len(prof2.PersonaImages) != 1 || prof2.PersonaImages[0].ID != "p_new_1" {
+		t.Fatalf("expected deleted legacy image to stay deleted, got %+v", prof2.PersonaImages)
 	}
 }

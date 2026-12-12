@@ -131,6 +131,11 @@ func main() {
 	if filled := memStore.BackfillJargonEvidenceFromLegacy(legacyJargonDB); filled > 0 {
 		log.Printf("[Memory] 已从旧版 jargon.db 无损回填 %d 条黑话真实对话上下文证据", filled)
 	}
+	// 启动时一次性无损回填旧版 user_profiles.json 中的群友自设/人设参考图元数据（落盘哨兵标记防误删复活）
+	legacyProfilesJSON := filepath.Join(filepath.Dir(projectRoot), "Yuki-Chan-Bot", "data", "user_profiles.json")
+	if filled := memStore.BackfillPersonaImagesFromLegacy(projectRoot, legacyProfilesJSON); filled > 0 {
+		log.Printf("[Memory] 已从旧版 user_profiles.json 无损回填 %d 张群友自设/人设参考图", filled)
+	}
 	log.Printf("[Memory] SQLite 已就绪 (%s) | 日记=%d 表情=%d 画像=%d 黑话=%d 历史消息=%d",
 		absDBPath, ms.Diaries, ms.Stickers, ms.Profiles, ms.Jargon, ms.Messages)
 
