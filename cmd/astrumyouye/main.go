@@ -142,6 +142,7 @@ func main() {
 	promptMgr := prompts.NewManager(cfg, configDir, dataDir)
 	stickerMgr := sticker.NewManager(memStore, projectRoot)
 	imageStore := tools.NewImageIndexStore(projectRoot)
+	media.SetReceivedFilesDir(projectRoot)
 	visionAnalyzer := media.NewVisionFallbackAnalyzer(cfg)
 	mediaRouter := media.NewRouter(cfg.Model.NativeVisionMaxImages, cfg.Model.NativeVisionHistoryTurns, visionAnalyzer)
 	llmClient := llm.NewClient(cfg)
@@ -1235,27 +1236,38 @@ func main() {
 		watchOpts.OnlySource = "AstrumYouye"
 	}
 	go maidClient.WatchLoop(ctx, 30*time.Second, watchOpts, func(req maid.TaskRequest, res maid.TaskResult) {
-		log.Printf("[Maid] 任务完成补报 chat=%s task=%s status=%s", req.ChatID, req.TaskID, res.Status)
-		prefix := "小女仆完成任务啦："
+		log.Printf("[Maid] 任务完成，转交幽夜消化汇报 chat=%s task=%s status=%s", req.ChatID, req.TaskID, res.Status)
+		statusDesc := "已完成"
 		if !maid.IsSuccessStatus(res.Status) {
-			prefix = fmt.Sprintf("小女仆任务遇到点状况(%s)：", res.Status)
+			statusDesc = fmt.Sprintf("执行异常(%s)", res.Status)
 		}
-		if maid.ShouldForwardMaidReport(req.Goal, res.Result) {
-			nodes, srcTitle, summary := maid.BuildMaidForwardNodes(cfg.Connection.QQ, cfg.RobotName, req, res)
-			if err := gw.SendForwardMsg(ctx, req.ChatID, req.Mode, nodes, srcTitle, summary); err == nil {
-				log.Printf("[Maid] 汇报过长，已自动打包为合并转发 (%d 节点) chat=%s task=%s", len(nodes), req.ChatID, req.TaskID)
-				return
-			} else {
-				log.Printf("[Maid] 合并转发失败，降级为精简文本 chat=%s err=%v", req.ChatID, err)
-				shortRes := strings.TrimSpace(res.Result)
-				if r := []rune(shortRes); len(r) > 400 {
-					shortRes = string(r[:400]) + "…（完整汇报较长，请在 WebUI 任务面板查看）"
-				}
-				_ = gw.SendText(ctx, req.ChatID, req.Mode, fmt.Sprintf("%s%s\n%s", prefix, req.Goal, shortRes))
-				return
+		brief := strings.TrimSpace(res.Result)
+		if r := []rune(brief); len(r) > 1200 {
+			brief = string(r[:1200]) + "…（完整过程留存后台日志，不必展开复述）"
+		}
+		if brief == "" {
+			brief = "（无额外输出）"
+		}
+		internalText := fmt.Sprintf(
+			"【后台小女仆内部回执·请勿原文转发】\n任务ID：%s\n任务目标：%s\n执行状态：%s\n结果摘要：\n%s\n\n（请幽夜消化进度与结果后，用自己简短自然的口吻直接告诉主人/群友核心结论，绝不要把小女仆的执行过程或长报告原封不动贴到聊天里；如果结果中生成了主人需要的文件且尚未发送，请直接调用 send_qq_file 顺手发出去。）",
+			req.TaskID, strings.TrimSpace(req.Goal), statusDesc, brief,
+		)
+		if queue != nil {
+			msg := &pipeline.IncomingMessage{
+				ChatID:  req.ChatID,
+				Mode:    req.Mode,
+				UserID:  0,
+				Name:    "小女仆回执",
+				RawText: internalText,
+				Content: internalText,
+				IsBot:   false,
+				Called:  true,
 			}
+			queue.Enqueue(ctx, msg, req.ChatID, req.Mode, false, true, false)
+			return
 		}
-		_ = gw.SendText(ctx, req.ChatID, req.Mode, fmt.Sprintf("%s%s\n%s", prefix, req.Goal, res.Result))
+		// 极端兜底：仅发精简一行结论
+		_ = gw.SendText(ctx, req.ChatID, req.Mode, fmt.Sprintf("后台任务「%s」%s啦~", strings.TrimSpace(req.Goal), statusDesc))
 	})
 	go sched.Run(ctx)
 	go qzoneMon.Run(ctx)

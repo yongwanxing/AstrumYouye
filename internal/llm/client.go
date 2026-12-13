@@ -35,6 +35,8 @@ type ChatOptions struct {
 	Tools            []map[string]any
 	ToolChoice       any
 	Stream           bool
+	IdleTimeout      time.Duration // 可选：覆盖默认 sock_read 静默超时（如长视频多模态解读传 120s）
+	DisableBackup    bool          // 可选：禁止自动降级备线与触发主线熔断（如备线不支持原生视频）
 	OnTextDelta      func(string)
 	HasCommitted     func() bool
 	OnStreamReset    func()
@@ -105,7 +107,12 @@ func (c *Client) Chat(ctx context.Context, messages []ChatMessage, opts ChatOpti
 
 	res, err := c.callRoute(ctx, route, messages, opts)
 	if err == nil {
-		if !useBackupFirst {
+		// 调用方显式禁用备线（如发送原生视频而备线不支持视频）：直接返回主线错误，不误触熔断
+	if opts.DisableBackup {
+		return nil, err
+	}
+
+	if !useBackupFirst {
 			c.ResetCircuitBreaker()
 		}
 		res.IsFallback = useBackupFirst
@@ -120,6 +127,11 @@ func (c *Client) Chat(ctx context.Context, messages []ChatMessage, opts ChatOpti
 	// 流式首句已经发出：绝不重试或切备线，避免群里出现双份回复
 	if opts.HasCommitted != nil && opts.HasCommitted() {
 		return nil, fmt.Errorf("primary failed after stream committed: %w", err)
+	}
+
+	// 调用方显式禁用备线（如发送原生视频而备线不支持视频）：直接返回主线错误，不误触熔断
+	if opts.DisableBackup {
+		return nil, err
 	}
 
 	if !useBackupFirst {
@@ -191,7 +203,10 @@ func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, message
 		return nil, fmt.Errorf("marshal llm payload: %w", err)
 	}
 
-	idleTimeout := time.Duration(c.cfg.Timing.RequestTimeout.SockRead * float64(time.Second))
+	idleTimeout := opts.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = time.Duration(c.cfg.Timing.RequestTimeout.SockRead * float64(time.Second))
+	}
 	if idleTimeout <= 0 {
 		idleTimeout = 30 * time.Second
 	}

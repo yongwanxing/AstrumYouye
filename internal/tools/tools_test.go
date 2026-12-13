@@ -948,3 +948,63 @@ func TestCDPConnAsyncReadAndTimeoutPreservesConnection(t *testing.T) {
 		t.Fatalf("expected cdp connection closed/dead after server disconnect")
 	}
 }
+
+func TestInspectQQProfileParsingAndTargetResolve(t *testing.T) {
+	// 1. 验证 NapCat long_nick + 群名片 + 头衔 + 等级解析与展示
+	prof := gateway.ParseQQUserProfileData(10001, map[string]any{
+		"nickname":  "星光测试",
+		"long_nick": "平凡也有回响",
+		"sex":       "male",
+		"age":       float64(21),
+		"qqLevel":   float64(66),
+		"qid":       "star_test",
+	}, map[string]any{
+		"card":  "星光群名片",
+		"role":  "owner",
+		"title": "星主",
+		"level": "LV54",
+	})
+	if prof.Sign != "平凡也有回响" || prof.Card != "星光群名片" || prof.Title != "星主" || prof.Level != 66 || !strings.Contains(prof.AvatarURL, "nk=10001&s=640") {
+		t.Fatalf("unexpected parsed QQUserProfile: %+v", prof)
+	}
+	summary := strings.Join(formatQQProfileSummary(prof), "\n")
+	for _, want := range []string{"QQ：10001", "星光群名片", "个性签名：平凡也有回响", "QQ 等级：66", "群头衔：星主"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("expected %q in profile summary, got:\n%s", want, summary)
+		}
+	}
+
+	// 2. 验证目标解析：我 / 主人 / 幽夜 / 纯 QQ 号 / SQLite 别名
+	root := t.TempDir()
+	st, err := memory.Open(filepath.Join(root, "youye.db"), embed.NewHashedNgramEmbedder(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.UpsertProfile(memory.UserProfile{
+		ProfileKey:  "group:100000001:10088",
+		UserID:      "10088",
+		Scope:       "group:100000001",
+		PrimaryName: "小星",
+		Aliases:     []string{"阿星"},
+	})
+	cfg := config.Default()
+	cfg.RobotName = "幽夜"
+	cfg.Connection.QQ = 10003
+	cfg.Target.QQ = 10001
+	deps := ActionDeps{Config: cfg, Memory: st}
+	tc := ToolContext{ChatID: "100000001", Mode: "group", UserID: 10002}
+
+	if uid, _, _, err := resolveProfileTargetUID(context.Background(), deps, tc, ""); err != nil || uid != 10002 {
+		t.Fatalf("expected empty target -> speaker 10002, got %d err=%v", uid, err)
+	}
+	if uid, _, _, err := resolveProfileTargetUID(context.Background(), deps, tc, "主人"); err != nil || uid != 10001 {
+		t.Fatalf("expected 主人 -> 10001, got %d err=%v", uid, err)
+	}
+	if uid, _, _, err := resolveProfileTargetUID(context.Background(), deps, tc, "幽夜"); err != nil || uid != 10003 {
+		t.Fatalf("expected 幽夜 -> 10003, got %d err=%v", uid, err)
+	}
+	if uid, _, _, err := resolveProfileTargetUID(context.Background(), deps, tc, "阿星"); err != nil || uid != 10088 {
+		t.Fatalf("expected alias 阿星 -> 10088, got %d err=%v", uid, err)
+	}
+}

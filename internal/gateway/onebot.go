@@ -1166,6 +1166,170 @@ func (g *OneBotGateway) GetStrangerInfo(ctx context.Context, userID int64) strin
 	return ""
 }
 
+// QQUserProfile 表示从 OneBot v11 / NapCat 拉取的 QQ 好友/群友完整资料卡（含签名与高清头像直链）。
+type QQUserProfile struct {
+	UserID       int64  `json:"user_id"`
+	Nickname     string `json:"nickname"`
+	Remark       string `json:"remark,omitempty"`
+	Sign         string `json:"sign,omitempty"`
+	Sex          string `json:"sex,omitempty"`
+	Age          int    `json:"age,omitempty"`
+	QID          string `json:"qid,omitempty"`
+	Level        int    `json:"level,omitempty"`
+	LoginDays    int    `json:"login_days,omitempty"`
+	AvatarURL    string `json:"avatar_url"`
+	Card         string `json:"card,omitempty"`
+	Role         string `json:"role,omitempty"`
+	Title        string `json:"title,omitempty"`
+	GroupLevel   string `json:"group_level,omitempty"`
+	JoinTime     int64  `json:"join_time,omitempty"`
+	LastSentTime int64  `json:"last_sent_time,omitempty"`
+}
+
+// QQFriend 表示 OneBot get_friend_list 返回的好友精简信息。
+type QQFriend struct {
+	UserID   int64  `json:"user_id"`
+	Nickname string `json:"nickname"`
+	Remark   string `json:"remark"`
+}
+
+func mapStrVal(m map[string]any, keys ...string) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s != "" && s != "<nil>" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func mapInt64Val(m map[string]any, keys ...string) int64 {
+	if m == nil {
+		return 0
+	}
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch t := v.(type) {
+		case float64:
+			if t > 0 {
+				return int64(t)
+			}
+		case int64:
+			if t > 0 {
+				return t
+			}
+		case int:
+			if t > 0 {
+				return int64(t)
+			}
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(t), ".0"), 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// ParseQQUserProfileData 将 get_stranger_info 与可选的 get_group_member_info 返回字典合并解析为 QQUserProfile。
+func ParseQQUserProfileData(userID int64, strangerData, memberData map[string]any) QQUserProfile {
+	p := QQUserProfile{
+		UserID:    userID,
+		AvatarURL: fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%d&s=640", userID),
+	}
+	if strangerData != nil {
+		p.Nickname = mapStrVal(strangerData, "nickname", "nick")
+		p.Remark = mapStrVal(strangerData, "remark")
+		// NapCat 常用 long_nick / sign，兼容多种 OneBot 实现的签名字段
+		p.Sign = mapStrVal(strangerData, "long_nick", "sign", "signature", "bio", "personal_note", "longNick")
+		if p.Sign == "" {
+			if ext, ok := strangerData["ext"].(map[string]any); ok {
+				p.Sign = mapStrVal(ext, "long_nick", "sign", "signature", "longNick")
+			}
+		}
+		p.Sex = mapStrVal(strangerData, "sex")
+		p.Age = int(mapInt64Val(strangerData, "age"))
+		p.QID = mapStrVal(strangerData, "qid")
+		p.Level = int(mapInt64Val(strangerData, "qqLevel", "level"))
+		p.LoginDays = int(mapInt64Val(strangerData, "login_days"))
+		if av := mapStrVal(strangerData, "avatar", "avatar_url"); strings.HasPrefix(av, "http://") || strings.HasPrefix(av, "https://") {
+			p.AvatarURL = av
+		}
+	}
+	if memberData != nil {
+		if p.Nickname == "" {
+			p.Nickname = mapStrVal(memberData, "nickname")
+		}
+		p.Card = mapStrVal(memberData, "card")
+		p.Role = mapStrVal(memberData, "role")
+		p.Title = mapStrVal(memberData, "title")
+		p.GroupLevel = mapStrVal(memberData, "level")
+		p.JoinTime = mapInt64Val(memberData, "join_time")
+		p.LastSentTime = mapInt64Val(memberData, "last_sent_time")
+		if p.Sex == "" {
+			p.Sex = mapStrVal(memberData, "sex")
+		}
+		if p.Age == 0 {
+			p.Age = int(mapInt64Val(memberData, "age"))
+		}
+	}
+	return p
+}
+
+// GetUserProfile 拉取指定 QQ 用户的最新资料卡（个性签名、昵称、QQ等级、高清头像与可选群名片/头衔）。
+func (g *OneBotGateway) GetUserProfile(ctx context.Context, groupID, userID int64) (QQUserProfile, error) {
+	if userID <= 0 {
+		return QQUserProfile{}, fmt.Errorf("invalid user_id")
+	}
+	var strangerData, memberData map[string]any
+	var lastErr error
+	if resp, err := g.Call(ctx, "get_stranger_info", map[string]any{
+		"user_id":  userID,
+		"no_cache": true,
+	}, 8*time.Second); err == nil && (resp.Status == "ok" || resp.Retcode == 0) && resp.Data != nil {
+		strangerData = resp.Data
+	} else if err != nil {
+		lastErr = err
+	}
+	if groupID > 0 {
+		if resp, err := g.Call(ctx, "get_group_member_info", map[string]any{
+			"group_id": groupID,
+			"user_id":  userID,
+			"no_cache": true,
+		}, 6*time.Second); err == nil && (resp.Status == "ok" || resp.Retcode == 0) && resp.Data != nil {
+			memberData = resp.Data
+		} else if err != nil && lastErr == nil {
+			lastErr = err
+		}
+	}
+	prof := ParseQQUserProfileData(userID, strangerData, memberData)
+	if strangerData == nil && memberData == nil && lastErr != nil {
+		return prof, lastErr
+	}
+	return prof, nil
+}
+
+// GetFriendList 拉取机器人好友列表（用于私聊或跨群按昵称/备注查找好友 QQ 号）。
+func (g *OneBotGateway) GetFriendList(ctx context.Context) ([]QQFriend, error) {
+	raw, err := g.callRawData(ctx, "get_friend_list", map[string]any{}, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var items []QQFriend
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 // ResolveMemberDisplayName 优先从 2 分钟群成员 RAM 缓存零延迟解析群友名片/昵称（供入站 @QQ 翻译成 @昵称），
 // 缓存未命中时轻量拉取一次（单次超时 ≤2.5s，失败则返回空串不阻塞入站）。
 func (g *OneBotGateway) ResolveMemberDisplayName(ctx context.Context, groupID, userID int64) string {

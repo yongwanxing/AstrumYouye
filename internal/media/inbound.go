@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +52,123 @@ type rawSegment struct {
 var (
 	replyCQRe   = regexp.MustCompile(`\[CQ:reply,id=(-?\d+)\]`)
 	forwardCQRe = regexp.MustCompile(`\[CQ:forward,id=([^,\]]+)`)
+
+	receivedRootMu  sync.RWMutex
+	receivedRootDir string
 )
+
+// SetReceivedFilesDir 配置接收文件的项目根目录（自动持久化到 <root>/output/received_files/）。
+func SetReceivedFilesDir(projectRoot string) {
+	receivedRootMu.Lock()
+	receivedRootDir = strings.TrimSpace(projectRoot)
+	receivedRootMu.Unlock()
+}
+
+func getReceivedFilesRoot() string {
+	receivedRootMu.RLock()
+	defer receivedRootMu.RUnlock()
+	return receivedRootDir
+}
+
+func saveReceivedFileToDisk(srcPath, origName string) (relPath string, sizeBytes int64, err error) {
+	st, err := os.Stat(srcPath)
+	if err != nil {
+		return "", 0, err
+	}
+	root := getReceivedFilesRoot()
+	if root == "" {
+		return "", st.Size(), nil
+	}
+	dir := filepath.Join(root, "output", "received_files")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", st.Size(), err
+	}
+	base := filepath.Base(strings.TrimSpace(origName))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = filepath.Base(srcPath)
+	}
+	base = strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_", "\n", "_", "\r", "_").Replace(base)
+	if r := []rune(base); len(r) > 80 {
+		ext := filepath.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		sr := []rune(stem)
+		if len(sr) > 64 {
+			stem = string(sr[:64])
+		}
+		base = stem + ext
+	}
+	destName := fmt.Sprintf("%s_%s", time.Now().Format("20060102_150405"), base)
+	destAbs := filepath.Join(dir, destName)
+	if _, statErr := os.Stat(destAbs); statErr == nil {
+		destName = fmt.Sprintf("%s_%d_%s", time.Now().Format("20060102_150405"), time.Now().UnixNano()%10000, base)
+		destAbs = filepath.Join(dir, destName)
+	}
+	inF, err := os.Open(srcPath)
+	if err != nil {
+		return "", st.Size(), err
+	}
+	defer inF.Close()
+	outF, err := os.Create(destAbs)
+	if err != nil {
+		return "", st.Size(), err
+	}
+	n, cpErr := io.Copy(outF, inF)
+	clErr := outF.Close()
+	if cpErr != nil || clErr != nil {
+		_ = os.Remove(destAbs)
+		if cpErr != nil {
+			return "", st.Size(), cpErr
+		}
+		return "", st.Size(), clErr
+	}
+	pruneReceivedFiles(dir, 100)
+	rel := filepath.ToSlash(filepath.Join("output", "received_files", destName))
+	return rel, n, nil
+}
+
+func pruneReceivedFiles(dir string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= keep {
+		return
+	}
+	type fItem struct {
+		name string
+		mod  time.Time
+	}
+	var list []fItem
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			list = append(list, fItem{name: e.Name(), mod: info.ModTime()})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].mod.After(list[j].mod) })
+	for i := keep; i < len(list); i++ {
+		_ = os.Remove(filepath.Join(dir, list[i].name))
+	}
+}
+
+func formatByteSize(n int64) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.2f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024.0)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func readFileUpTo(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
 
 // ExtractInboundBundle 解析 OneBot v11 消息段（支持 reply 引用展开 + image + video + record 语音 + file 文件）。
 func ExtractInboundBundle(
@@ -144,8 +261,8 @@ func ExtractInboundBundle(
 					}
 				}
 			}
-			if len(fwdIDs) > 2 {
-				fwdIDs = fwdIDs[:2]
+			if len(fwdIDs) > 6 {
+				fwdIDs = fwdIDs[:6]
 			}
 			for _, fid := range fwdIDs {
 				nodes, err := ff.GetForwardMsg(ctx, fid)
@@ -154,10 +271,10 @@ func ExtractInboundBundle(
 					continue
 				}
 				var lines []string
-				fwdImgs := 0
+				fwdImgs, fwdFiles, fwdVideos, fwdAudios := 0, 0, 0, 0
 				for idx, node := range nodes {
-					if idx >= 20 {
-						lines = append(lines, fmt.Sprintf("…（其余 %d 条节点已省略）", len(nodes)-20))
+					if idx >= 80 {
+						lines = append(lines, fmt.Sprintf("…（其余 %d 条节点已省略）", len(nodes)-80))
 						break
 					}
 					nodeData := node
@@ -175,18 +292,36 @@ func ExtractInboundBundle(
 					if nText != "" {
 						lines = append(lines, fmt.Sprintf("- %s：%s", senderName, nText))
 					}
-					// 顺带把转发里的前 2 张图也带进视觉
+					// 宽松拉取合并转发里的文件/图片/视频/语音本体（文件基本不设低上限，满足批量保存需求）
 					for _, ns := range nSegs {
-						if ns.Type == "image" && fwdImgs < 2 {
-							segs = append(segs, ns)
-							fwdImgs++
+						switch ns.Type {
+						case "image":
+							if fwdImgs < maxImages {
+								segs = append(segs, ns)
+								fwdImgs++
+							}
+						case "file":
+							if fwdFiles < 50 {
+								segs = append(segs, ns)
+								fwdFiles++
+							}
+						case "video":
+							if fwdVideos < 6 {
+								segs = append(segs, ns)
+								fwdVideos++
+							}
+						case "record":
+							if fwdAudios < 8 {
+								segs = append(segs, ns)
+								fwdAudios++
+							}
 						}
 					}
 				}
 				if len(lines) > 0 {
 					joined := strings.Join(lines, "\n")
-					if r := []rune(joined); len(r) > 2500 {
-						joined = string(r[:2500]) + "\n…（合并转发过长已截断）"
+					if r := []rune(joined); len(r) > 6000 {
+						joined = string(r[:6000]) + "\n…（合并转发过长已截断）"
 					}
 					notes = append(notes, fmt.Sprintf("【自动展开的合并转发(%d条)】\n%s", len(nodes), joined))
 					log.Printf("[Media] 已自动展开合并转发 id=%s nodes=%d chars=%d", fid, len(nodes), len([]rune(joined)))
@@ -255,52 +390,66 @@ func ExtractInboundBundle(
 			log.Printf("[Media] 已拉取语音 (%d KB -> %d KB, %s)", len(data)/1024, len(comp)/1024, cMime)
 
 		case "file":
-			fname := strField(seg.Data, "file", "name")
+			fname := strField(seg.Data, "name", "file")
+			if fname == "" {
+				fname = "unnamed_file"
+			}
 			ext := strings.ToLower(filepath.Ext(fname))
+			fPath, fMime, cleanup, ok := fetchSegmentToFile(ctx, videoClient, fetcher, groupID, seg.Data, maxVideoFetchBytes)
+			if !ok || fPath == "" {
+				notes = append(notes, fmt.Sprintf("[收到文件 %s，但 QQ 协议端未返回可用下载链接或体积超过 120MB，未能拉取本体]", fname))
+				continue
+			}
+			// 无论文件类型（压缩包/音频/视频/文档/图片），一律自动落盘持久化到 output/received_files/ 供幽夜或小女仆随时读写发送
+			savedRel, savedSize, saveErr := saveReceivedFileToDisk(fPath, fname)
+			if saveErr == nil && savedRel != "" {
+				notes = append(notes, fmt.Sprintf("【已自动保存接收文件】%s (%s) -> 本地路径：%s", fname, formatByteSize(savedSize), savedRel))
+				log.Printf("[Media] 已保存接收文件 %s (%s) -> %s", fname, formatByteSize(savedSize), savedRel)
+			}
 			switch ext {
 			case ".mp4", ".mov", ".webm", ".mkv", ".m4v":
-				vPath, vMime, cleanup, ok := fetchSegmentToFile(ctx, videoClient, fetcher, groupID, seg.Data, maxVideoFetchBytes)
-				if !ok || vPath == "" {
-					notes = append(notes, fmt.Sprintf("[收到视频文件 %s，但未能拉取到文件内容或体积超过 120MB]", fname))
-					continue
-				}
-				res, err := CompressVideoFileForLLM(ctx, vPath, vMime, maxMediaBytes)
+				res, err := CompressVideoFileForLLM(ctx, fPath, fMime, maxMediaBytes)
 				cleanup()
 				if err != nil {
-					notes = append(notes, fmt.Sprintf("[收到视频文件 %s，处理失败：%v]", fname, err))
+					notes = append(notes, fmt.Sprintf("[收到视频文件 %s，画面分析失败：%v]", fname, err))
 					continue
 				}
 				bundle.Media = append(bundle.Media, MediaItem{Kind: "video", Mime: res.Mime, Data: res.Data})
 				if res.Compressed && res.LowDetailHint {
 					notes = append(notes, fmt.Sprintf("[提示：视频文件 %s 已压缩为 %s 轻量版，画面极小文字请勿猜测]", fname, res.ProfileLabel))
 				}
-				continue
-			}
-			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, maxMediaBytes*2)
-			if !ok || len(data) == 0 {
-				notes = append(notes, fmt.Sprintf("[收到文件 %s，但未能拉取到文件内容]", fname))
-				continue
-			}
-			switch ext {
 			case ".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".amr":
-				if comp, cMime, err := prepareMediaForLLM(ctx, data, "audio", mime, maxMediaBytes); err == nil {
-					bundle.Media = append(bundle.Media, MediaItem{Kind: "audio", Mime: cMime, Data: comp})
+				data, rErr := readFileUpTo(fPath, maxMediaBytes*2)
+				cleanup()
+				if rErr == nil && len(data) > 0 {
+					if comp, cMime, err := prepareMediaForLLM(ctx, data, "audio", fMime, maxMediaBytes); err == nil {
+						bundle.Media = append(bundle.Media, MediaItem{Kind: "audio", Mime: cMime, Data: comp})
+					}
 				}
 			case ".png", ".jpg", ".jpeg", ".webp", ".gif":
-				if len(bundle.Images) < maxImages {
+				data, rErr := readFileUpTo(fPath, 10<<20)
+				cleanup()
+				if rErr == nil && len(data) > 0 && len(bundle.Images) < maxImages {
 					sum := sha256.Sum256(data)
 					bundle.Images = append(bundle.Images, ImageItem{
 						Hash: hex.EncodeToString(sum[:8]), Data: data, Mime: detectImageMime(data),
 					})
 				}
 			case ".txt", ".md", ".json", ".yaml", ".yml", ".py", ".go", ".js", ".ts", ".log", ".csv", ".ini", ".toml", ".sh", ".html", ".css", ".xml":
-				preview := string(data)
-				if r := []rune(preview); len(r) > 3000 {
-					preview = string(r[:3000]) + "\n…（文件内容过长已截断）"
+				data, rErr := readFileUpTo(fPath, 256*1024)
+				cleanup()
+				if rErr == nil && len(data) > 0 {
+					preview := string(data)
+					if r := []rune(preview); len(r) > 3000 {
+						preview = string(r[:3000]) + "\n…（文件内容过长已截断）"
+					}
+					notes = append(notes, fmt.Sprintf("【收到文本文件 %s】\n%s", fname, preview))
 				}
-				notes = append(notes, fmt.Sprintf("【收到文本文件 %s】\n%s", fname, preview))
 			default:
-				notes = append(notes, fmt.Sprintf("[收到文件 %s (%.1f KB)]", fname, float64(len(data))/1024.0))
+				cleanup()
+				if savedRel == "" {
+					notes = append(notes, fmt.Sprintf("[收到文件 %s (%s)]", fname, formatByteSize(savedSize)))
+				}
 			}
 		}
 	}

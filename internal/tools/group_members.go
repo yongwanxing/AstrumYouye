@@ -2,14 +2,17 @@ package tools
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"AstrumYouye/internal/gateway"
+	"AstrumYouye/internal/llm"
 	"AstrumYouye/internal/memory"
 )
 
@@ -494,4 +497,301 @@ func registerGroupMemberTools(reg *Registry, deps ActionDeps) {
 			return ToolResult{Success: true, Content: strings.Join(notes, "。")}
 		},
 	})
+
+	// inspect_qq_profile：查看群友/好友/说话人/主人的高清 QQ 头像（自动视觉识图+生成[img:XXX]索引）与最新个性签名、资料卡
+	reg.Register(Spec{
+		Name:        "inspect_qq_profile",
+		Description: "查看指定群友、好友或当前说话人的 QQ 高清头像（自动识图看懂头像画面并保存 [img:XXX] 索引）、最新个性签名与资料卡（昵称、群名片、头衔、QQ等级等）。留空 target 或传\"我\"表示查看当前发消息的人。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"target":         map[string]any{"type": "string", "description": "可选：要查看的对象（QQ号、群名片、QQ昵称、好友备注、外号，或填\"我\"/\"主人\"/\"幽夜\"）；留空默认查看当前说话人"},
+				"analyze_avatar": map[string]any{"type": "boolean", "description": "是否自动拉取高清 QQ 头像并用视觉模型看懂头像画面，默认 true"},
+				"send_avatar":    map[string]any{"type": "boolean", "description": "是否把对方高清头像原图直接发到当前聊天，默认 false（仅对方明确要发原图时传 true）"},
+			},
+		},
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
+			return runInspectQQProfile(ctx, deps, tc, rawArgs)
+		},
+	})
+}
+
+func resolveProfileTargetUID(ctx context.Context, deps ActionDeps, tc ToolContext, rawTarget string) (uid int64, groupID int64, ambigMsg string, err error) {
+	if tc.Mode == "group" {
+		groupID, _ = strconv.ParseInt(tc.ChatID, 10, 64)
+	}
+	q := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawTarget), "@"))
+	low := strings.ToLower(q)
+
+	var masterQQ, selfQQ int64
+	var robotName string
+	if deps.Config != nil {
+		masterQQ = deps.Config.Target.QQ
+		selfQQ = deps.Config.Connection.QQ
+		robotName = strings.TrimSpace(deps.Config.RobotName)
+	}
+
+	// 1. 留空或指代当前说话人
+	if q == "" || low == "我" || low == "我的" || low == "说话人" || low == "me" || low == "self" {
+		if tc.UserID > 0 {
+			return tc.UserID, groupID, "", nil
+		}
+		if tc.IsMaster && masterQQ > 0 {
+			return masterQQ, groupID, "", nil
+		}
+		return 0, groupID, "", fmt.Errorf("未提供目标对象且当前会话缺少发言人 QQ 号")
+	}
+	// 2. 指代主人
+	if low == "主人" || low == "master" {
+		if masterQQ > 0 {
+			return masterQQ, groupID, "", nil
+		}
+	}
+	// 3. 指代机器人自己
+	if low == "你" || low == "你自己" || low == "自己" || (robotName != "" && strings.EqualFold(q, robotName)) {
+		if selfQQ > 0 {
+			return selfQQ, groupID, "", nil
+		}
+	}
+	// 4. 纯数字 QQ 号直达
+	if parsed, pErr := strconv.ParseInt(q, 10, 64); pErr == nil && parsed > 0 {
+		return parsed, groupID, "", nil
+	}
+	// 5. 群聊下优先按群成员列表与群友画像别名匹配
+	if groupID > 0 && deps.Gateway != nil {
+		matched, mErr := resolveMemberInGroup(ctx, deps, groupID, q)
+		if mErr == nil && len(matched) > 0 {
+			if len(matched) > 1 && matched[0].Score < 95 && matched[0].Score == matched[1].Score {
+				var cands []string
+				for i := 0; i < len(matched) && i < 4; i++ {
+					cands = append(cands, fmt.Sprintf("%s(%d)", memberDisplayName(matched[i].Member), matched[i].Member.UserID))
+				}
+				return 0, groupID, fmt.Sprintf("「%s」在群里匹配到多位成员：%s，请补充更精确的昵称或 QQ 号。", q, strings.Join(cands, "、")), nil
+			}
+			return matched[0].Member.UserID, groupID, "", nil
+		}
+	}
+	// 6. 好友列表按备注/昵称模糊匹配（兼容私聊或查不在本群的好友）
+	if deps.Gateway != nil {
+		if friends, fErr := deps.Gateway.GetFriendList(ctx); fErr == nil && len(friends) > 0 {
+			bestScore := 0
+			var bestUID int64
+			for _, fr := range friends {
+				if fr.UserID <= 0 {
+					continue
+				}
+				sc := scoreNameMatch(q, fr.Remark)
+				if s2 := scoreNameMatch(q, fr.Nickname); s2 > sc {
+					sc = s2
+				}
+				if sc > bestScore {
+					bestScore = sc
+					bestUID = fr.UserID
+				}
+			}
+			if bestScore >= 65 && bestUID > 0 {
+				return bestUID, groupID, "", nil
+			}
+		}
+	}
+	// 7. SQLite 长期档案跨群别名兜底
+	if deps.Memory != nil {
+		if allProfs, pErr := deps.Memory.ListProfiles("", 300); pErr == nil {
+			bestScore := 0
+			var bestUID int64
+			for _, pr := range allProfs {
+				pid, pErr := strconv.ParseInt(strings.TrimSpace(pr.UserID), 10, 64)
+				if pErr != nil || pid <= 0 {
+					continue
+				}
+				sc := scoreNameMatch(q, pr.PrimaryName)
+				for _, al := range pr.Aliases {
+					if s2 := scoreNameMatch(q, al); s2 > sc {
+						sc = s2
+					}
+				}
+				if sc > bestScore {
+					bestScore = sc
+					bestUID = pid
+				}
+			}
+			if bestScore >= 78 && bestUID > 0 {
+				return bestUID, groupID, "", nil
+			}
+		}
+	}
+	return 0, groupID, "", fmt.Errorf("未找到名为「%s」的群友或好友（可直接提供对方的 QQ 号）", q)
+}
+
+func formatQQProfileSummary(p gateway.QQUserProfile) []string {
+	var lines []string
+	lines = append(lines, fmt.Sprintf("【QQ 资料卡】QQ：%d", p.UserID))
+	if p.Nickname != "" {
+		lines = append(lines, "QQ 昵称："+p.Nickname)
+	}
+	if p.Card != "" && p.Card != p.Nickname {
+		lines = append(lines, "群名片："+p.Card)
+	}
+	if p.Remark != "" && p.Remark != p.Nickname && p.Remark != p.Card {
+		lines = append(lines, "好友备注："+p.Remark)
+	}
+	if p.Sign != "" {
+		lines = append(lines, "个性签名："+p.Sign)
+	} else {
+		lines = append(lines, "个性签名：（未设置或对方隐私未公开）")
+	}
+	var meta []string
+	switch strings.ToLower(p.Sex) {
+	case "male":
+		meta = append(meta, "性别：男")
+	case "female":
+		meta = append(meta, "性别：女")
+	}
+	if p.Age > 0 {
+		meta = append(meta, fmt.Sprintf("年龄：%d", p.Age))
+	}
+	if p.Level > 0 {
+		meta = append(meta, fmt.Sprintf("QQ 等级：%d", p.Level))
+	}
+	if p.QID != "" {
+		meta = append(meta, "QID："+p.QID)
+	}
+	if badge := memberRoleBadge(p.Role); badge != "" {
+		meta = append(meta, "群身份："+strings.Trim(badge, "[]"))
+	}
+	if p.Title != "" {
+		meta = append(meta, "群头衔："+p.Title)
+	}
+	if p.GroupLevel != "" {
+		meta = append(meta, "群活跃等级："+p.GroupLevel)
+	}
+	if p.JoinTime > 0 {
+		meta = append(meta, "入群日期："+time.Unix(p.JoinTime, 0).Format("2006-01-02"))
+	}
+	if len(meta) > 0 {
+		lines = append(lines, "资料详情："+strings.Join(meta, " | "))
+	}
+	return lines
+}
+
+func summarizeAvatarWithLLM(ctx context.Context, client *llm.Client, displayName string, imgData []byte, mime string) (string, error) {
+	sData, sMime := shrinkImageForToolVision(imgData, mime)
+	prompt := fmt.Sprintf(
+		"请客观、生动且简明地描述「%s」的这张 QQ 头像（120 字以内）：说明画面主体（如二次元角色/真人/萌宠/风景/物品）、画风、发色瞳色与服饰表情、动作细节、画面上是否有文字，以及整体配色和氛围。不要编造画面里没有的内容。",
+		displayName,
+	)
+	content := []map[string]any{
+		{"type": "text", "text": prompt},
+		{
+			"type": "image_url",
+			"image_url": map[string]any{
+				"url": fmt.Sprintf("data:%s;base64,%s", sMime, base64.StdEncoding.EncodeToString(sData)),
+			},
+		},
+	}
+	subCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	temp := 0.2
+	res, err := client.Chat(subCtx, []llm.ChatMessage{{Role: "user", Content: content}}, llm.ChatOptions{
+		Temperature: &temp,
+		MaxTokens:   300,
+		Stream:      false,
+		IdleTimeout: 40 * time.Second,
+	})
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.Content), nil
+}
+
+func runInspectQQProfile(ctx context.Context, deps ActionDeps, tc ToolContext, rawArgs string) ToolResult {
+	var args struct {
+		Target        string `json:"target"`
+		AnalyzeAvatar *bool  `json:"analyze_avatar"`
+		SendAvatar    bool   `json:"send_avatar"`
+	}
+	_ = json.Unmarshal([]byte(rawArgs), &args)
+	doAnalyze := args.AnalyzeAvatar == nil || *args.AnalyzeAvatar
+
+	if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+		return ToolResult{Success: true, Content: "（沙盒模式无真实 QQ 资料卡与头像接口）"}
+	}
+
+	uid, gid, ambigMsg, err := resolveProfileTargetUID(ctx, deps, tc, args.Target)
+	if ambigMsg != "" {
+		return ToolResult{Success: false, Error: "ambiguous_target", Content: ambigMsg}
+	}
+	if err != nil || uid <= 0 {
+		msg := "未找到目标用户"
+		if err != nil {
+			msg = err.Error()
+		}
+		return ToolResult{Success: false, Error: "target_not_found", Content: msg}
+	}
+
+	prof, pErr := deps.Gateway.GetUserProfile(ctx, gid, uid)
+	if pErr != nil && prof.AvatarURL == "" {
+		prof = gateway.QQUserProfile{
+			UserID:    uid,
+			AvatarURL: fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%d&s=640", uid),
+		}
+	}
+	lines := formatQQProfileSummary(prof)
+	if pErr != nil {
+		lines = append(lines, fmt.Sprintf("提示：拉取 QQ 资料接口出现部分异常（%v），已继续尝试读取公开高清头像。", pErr))
+	}
+
+	displayName := prof.Card
+	if displayName == "" {
+		displayName = prof.Nickname
+	}
+	if displayName == "" {
+		displayName = strconv.FormatInt(uid, 10)
+	}
+
+	// 拉取 640px 高清 QQ 头像（自动保存 [img:XXX] 索引并识图解读）
+	if doAnalyze || args.SendAvatar {
+		avatarURLs := []string{fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%d&s=640", uid)}
+		if prof.AvatarURL != "" && prof.AvatarURL != avatarURLs[0] {
+			avatarURLs = append(avatarURLs, prof.AvatarURL)
+		}
+		var imgData []byte
+		var imgMime string
+		var dlErr error
+		for _, u := range avatarURLs {
+			d, m, e := downloadPublicMedia(ctx, u, parsedImageMaxBytes)
+			if e == nil && len(d) > 0 {
+				imgData, imgMime, dlErr = d, m, nil
+				break
+			}
+			dlErr = e
+		}
+		if len(imgData) > 0 {
+			var savedPath string
+			if deps.ImageStore != nil {
+				if tag, absPath := deps.ImageStore.SaveWithSource(tc.ChatID, imgData, imgMime, "QQ头像:"+displayName); tag != "" {
+					savedPath = absPath
+					lines = append(lines, "高清头像图片索引："+tag+"（可供画图、存自设或发图直接引用）")
+				}
+			}
+			if doAnalyze && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeVisionEnabled) {
+				if desc, vErr := summarizeAvatarWithLLM(ctx, deps.LLMClient, displayName, imgData, imgMime); vErr == nil && desc != "" {
+					lines = append(lines, "【头像画面解读】\n"+desc)
+				} else if vErr != nil {
+					lines = append(lines, fmt.Sprintf("提示：头像已拉取但视觉解读暂时失败（%v）。", vErr))
+				}
+			}
+			if args.SendAvatar && savedPath != "" {
+				if err := deps.Gateway.SendLocalImage(ctx, tc.ChatID, tc.Mode, savedPath, 0); err != nil {
+					lines = append(lines, "发送头像原图失败："+err.Error())
+				} else {
+					lines = append(lines, "已将该高清头像原图发送到当前聊天。")
+				}
+			}
+		} else if dlErr != nil {
+			lines = append(lines, fmt.Sprintf("提示：拉取 QQ 高清头像失败（%v）。", dlErr))
+		}
+	}
+
+	return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
 }

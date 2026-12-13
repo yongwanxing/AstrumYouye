@@ -294,7 +294,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 			lines = append(lines, "已保存图片索引："+strings.Join(imgTags, " "))
 		}
 		if doAnalyze && len(imgBlocks) > 0 && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeVisionEnabled) {
-			if summary, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "图集", info.Title, imgBlocks, false, ""); err == nil && summary != "" {
+			if summary, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "图集", info.Title, imgBlocks, false, false, ""); err == nil && summary != "" {
 				lines = append(lines, "【画面与图文内容解读】\n"+summary)
 			}
 		}
@@ -349,7 +349,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 						if compRes.LowDetailHint {
 							extraHint = "（注意：该超长视频已压缩为低帧率轻量版，请以完整音轨口播与主要画面为准，极小文字若看不清请勿编造）"
 						}
-						if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, kindLabel, info.Title, vBlock, isLong, extraHint); err == nil && s != "" {
+						if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, kindLabel, info.Title, vBlock, isLong, true, extraHint); err == nil && s != "" {
 							videoSummary = s
 						} else if err != nil {
 							log.Printf("[VideoParser] [%s] 原生视频多模态解读失败: %v", tc.ChatID, err)
@@ -381,7 +381,7 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 					"url": fmt.Sprintf("data:%s;base64,%s", sMime, base64.StdEncoding.EncodeToString(sData)),
 				},
 			}}
-			if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "视频封面", info.Title, cBlock, false, ""); err == nil && s != "" {
+			if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "视频封面", info.Title, cBlock, false, false, ""); err == nil && s != "" {
 				lines = append(lines, "【封面画面解读】\n"+s)
 			}
 		}
@@ -557,17 +557,25 @@ func shrinkImageForToolVision(data []byte, mime string) ([]byte, string) {
 	return out.Bytes(), "image/jpeg"
 }
 
-func summarizeParsedMediaWithLLM(ctx context.Context, client *llm.Client, kind, title string, mediaBlocks []map[string]any, isLong bool, extraHint string) (string, error) {
+func summarizeParsedMediaWithLLM(ctx context.Context, client *llm.Client, kind, title string, mediaBlocks []map[string]any, isLong, isVideo bool, extraHint string) (string, error) {
 	wordLimit := 180
 	maxTok := 450
-	timeout := 45 * time.Second
+	timeout := 55 * time.Second
+	idleTO := 55 * time.Second
+	if isVideo {
+		wordLimit = 260
+		maxTok = 600
+		timeout = 120 * time.Second
+		idleTO = 120 * time.Second
+	}
 	if isLong {
-		wordLimit = 280
-		maxTok = 650
-		timeout = 90 * time.Second
+		wordLimit = 300
+		maxTok = 700
+		timeout = 150 * time.Second
+		idleTO = 150 * time.Second
 	}
 	prompt := fmt.Sprintf(
-		"请客观、简明地解读这条%s内容（原分享文案：%s）。用中文在 %d 字以内直接说明：1）画面/图片里展示了什么；2）字幕、文字或语音口播的核心脉络与信息；3）这条内容的主要看点或笑点。不要编造没看到的内容。%s",
+		"请客观、简明地解读这条%s内容（原分享文案：%s）。用中文在 %d 字以内直接说明：1）画面/图片里展示了什么；2）若是视频或MV，请务必同时结合完整音轨说明人声口播、歌声/歌词、旋律编曲风格与情绪听感，以及字幕核心信息；3）这条内容的主要看点、亮点或笑点。不要编造没看到或没听到的内容。%s",
 		kind, strings.TrimSpace(title), wordLimit, extraHint,
 	)
 	content := make([]map[string]any, 0, 1+len(mediaBlocks))
@@ -578,9 +586,11 @@ func summarizeParsedMediaWithLLM(ctx context.Context, client *llm.Client, kind, 
 	defer cancel()
 	temp := 0.2
 	res, err := client.Chat(subCtx, []llm.ChatMessage{{Role: "user", Content: content}}, llm.ChatOptions{
-		Temperature: &temp,
-		MaxTokens:   maxTok,
-		Stream:      false,
+		Temperature:   &temp,
+		MaxTokens:     maxTok,
+		Stream:        false,
+		IdleTimeout:   idleTO,
+		DisableBackup: isVideo,
 	})
 	if err != nil {
 		return "", err

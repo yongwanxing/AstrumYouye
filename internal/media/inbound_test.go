@@ -30,6 +30,9 @@ func (m *mockOneBotFetcher) GetFile(_ context.Context, fileID string) (map[strin
 		fakeMP4 := []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'm', 'p', '4', '2', 0, 0, 0, 0}
 		return map[string]any{"base64": base64.StdEncoding.EncodeToString(fakeMP4)}, nil
 	}
+	if fileID == "fwd_zip_001" {
+		return map[string]any{"base64": base64.StdEncoding.EncodeToString([]byte("PK\x03\x04fake-zip-archive"))}, nil
+	}
 	return nil, nil
 }
 
@@ -38,6 +41,16 @@ func (m *mockOneBotFetcher) GetGroupFileURL(_ context.Context, _ int64, _ string
 }
 
 func (m *mockOneBotFetcher) GetForwardMsg(_ context.Context, forwardID string) ([]map[string]any, error) {
+	if forwardID == "fwd_files_999" {
+		return []map[string]any{
+			{
+				"sender": map[string]any{"card": "群友丙"},
+				"message": []map[string]any{
+					{"type": "file", "data": map[string]any{"name": "demo_pack.zip", "file_id": "fwd_zip_001"}},
+				},
+			},
+		}, nil
+	}
 	if forwardID != "fwd_888" {
 		return nil, nil
 	}
@@ -99,5 +112,23 @@ func TestVideoCompressTierDurationAndPassthrough(t *testing.T) {
 	res, err := CompressVideoFileForLLM(context.Background(), p, "video/mp4", 1024*1024)
 	if err != nil || res.Compressed || len(res.Data) != len(raw) || res.Mime != "video/mp4" {
 		t.Fatalf("expected untouched passthrough for small mp4, res=%+v err=%v", res, err)
+	}
+}
+
+func TestExtractInboundBundleSavesForwardArchiveFile(t *testing.T) {
+	root := t.TempDir()
+	SetReceivedFilesDir(root)
+	defer SetReceivedFilesDir("")
+
+	segs, _ := json.Marshal([]map[string]any{
+		{"type": "forward", "data": map[string]any{"id": "fwd_files_999"}},
+	})
+	bundle := ExtractInboundBundle(context.Background(), &mockOneBotFetcher{}, 100001, "[CQ:forward,id=fwd_files_999]", segs, 4, 18)
+	if !strings.Contains(bundle.ExtraNote, "【已自动保存接收文件】demo_pack.zip") || !strings.Contains(bundle.ExtraNote, "output/received_files/") {
+		t.Fatalf("expected forward archive file auto-saved to output/received_files/, got %q", bundle.ExtraNote)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "output", "received_files"))
+	if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), "_demo_pack.zip") {
+		t.Fatalf("expected saved zip file on disk, entries=%v err=%v", entries, err)
 	}
 }
