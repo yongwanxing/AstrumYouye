@@ -139,7 +139,7 @@ paths:
 
 timing:
   debounce_time: 32
-  force_reply_debounce_seconds: 1.8
+  force_reply_debounce_seconds: 4.5
   tool_call_delay_seconds: 1.2
   tool_call_max_rounds: 8
   sentence_split_enabled: true

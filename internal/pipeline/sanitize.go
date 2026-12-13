@@ -17,6 +17,7 @@ var (
 	cqRecordRe  = regexp.MustCompile(`\[CQ:record,[^\]]*\]`)
 	cqFileRe    = regexp.MustCompile(`\[CQ:file,[^\]]*\]`)
 	cqFaceRe    = regexp.MustCompile(`\[CQ:face,[^\]]*\]`)
+	cqMFaceRe   = regexp.MustCompile(`\[CQ:mface,[^\]]*\]`)
 	cqForwardRe = regexp.MustCompile(`\[CQ:forward,[^\]]*\]`)
 	cqJsonRe    = regexp.MustCompile(`\[CQ:json,[^\]]*\]`)
 	injectTagRe = regexp.MustCompile(`(?i)<\s*/?\s*(?:message|background_reference|current_message|layout|system|anchor|skip)\b[^>]*>`)
@@ -43,6 +44,14 @@ func SanitizeUserText(raw string) string {
 // SanitizeUserTextWithResolver 清洗 CQ 码并支持将 [CQ:at,qq=xxx] 翻译为真实群昵称（如 @Yuki / @幽夜），
 // 同时避免给模型喂冷冰冰的数字 QQ 号。
 func SanitizeUserTextWithResolver(raw string, resolveAt func(qq int64) string) string {
+	return SanitizeUserTextWithSegments(raw, nil, resolveAt)
+}
+
+// SanitizeUserTextWithSegments 清洗 CQ 码并结合 OneBot v11 原始消息段数组（ev.Message）
+// 精准还原 NapCat 自带的 QQ 系统表情名（raw.faceText）与商城大表情名（mface.summary），
+// 缺失时回退内置 QQ 表情字典。
+func SanitizeUserTextWithSegments(raw string, rawSegments json.RawMessage, resolveAt func(qq int64) string) string {
+	hints := extractFaceHintsFromSegments(rawSegments)
 	s := raw
 	s = cqReplyRe.ReplaceAllString(s, "")
 	s = cqAtRe.ReplaceAllStringFunc(s, func(match string) string {
@@ -67,9 +76,50 @@ func SanitizeUserTextWithResolver(raw string, resolveAt func(qq int64) string) s
 	s = cqVideoRe.ReplaceAllString(s, "[视频]")
 	s = cqRecordRe.ReplaceAllString(s, "[语音]")
 	s = cqFileRe.ReplaceAllString(s, "[文件]")
-	s = cqFaceRe.ReplaceAllString(s, "[QQ表情]")
+	faceIdx := 0
+	s = cqFaceRe.ReplaceAllStringFunc(s, func(match string) string {
+		var label string
+		if faceIdx < len(hints.faceOrdered) && hints.faceOrdered[faceIdx] != "" {
+			label = hints.faceOrdered[faceIdx]
+		}
+		faceIdx++
+		if label != "" && label != "[QQ表情]" {
+			return label
+		}
+		inner := strings.TrimSuffix(strings.TrimPrefix(match, "[CQ:face,"), "]")
+		if m := cqParamSummaryRe.FindStringSubmatch(inner); len(m) >= 2 {
+			if nm := cleanFaceLabel(m[1]); nm != "" {
+				return "[QQ表情:" + nm + "]"
+			}
+		}
+		if m := cqParamIDRe.FindStringSubmatch(inner); len(m) >= 2 {
+			return ResolveQQFaceLabel(m[1], hints.byID)
+		}
+		return "[QQ表情]"
+	})
+	mfaceIdx := 0
+	s = cqMFaceRe.ReplaceAllStringFunc(s, func(match string) string {
+		var label string
+		if mfaceIdx < len(hints.mfaceOrdered) && hints.mfaceOrdered[mfaceIdx] != "" {
+			label = hints.mfaceOrdered[mfaceIdx]
+		}
+		mfaceIdx++
+		if label != "" {
+			return label
+		}
+		inner := strings.TrimSuffix(strings.TrimPrefix(match, "[CQ:mface,"), "]")
+		if m := cqParamSummaryRe.FindStringSubmatch(inner); len(m) >= 2 {
+			if nm := cleanFaceLabel(m[1]); nm != "" {
+				return "[QQ商城表情:" + nm + "]"
+			}
+		}
+		return "[QQ商城表情]"
+	})
 	s = cqForwardRe.ReplaceAllString(s, "[合并转发]")
 	s = replaceCQJsonCards(s)
+
+	// 解码 OneBot CQ 码转义的安全符号（绝不解码 &lt;/&gt; 防止绕过下方 XML 防注入）
+	s = strings.NewReplacer("&#91;", "[", "&#93;", "]", "&#44;", ",", "&amp;", "&").Replace(s)
 
 	// 防注入：中和伪造的 <message ... master="1"> / <background_reference> / <system> 标签
 	s = injectTagRe.ReplaceAllStringFunc(s, func(m string) string {

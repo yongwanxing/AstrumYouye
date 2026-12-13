@@ -965,7 +965,7 @@ func main() {
 			}
 			return ""
 		}
-		cleanText := pipeline.SanitizeUserTextWithResolver(raw, resolveAtName)
+		cleanText := pipeline.SanitizeUserTextWithSegments(raw, ev.Message, resolveAtName)
 		xmlContent := pipeline.BuildSafeMessageXML(name, ev.UserID, ev.MessageID, isMaster, cleanText)
 
 		if !isKnownBot {

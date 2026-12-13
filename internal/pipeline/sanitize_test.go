@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -44,5 +45,26 @@ func TestSummarizeCQJsonBilibiliMiniappCard(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected sanitized card to contain %q, got %q", want, got)
 		}
+	}
+}
+
+func TestSanitizeQQFacesAndMFace(t *testing.T) {
+	// 1. 仅裸 CQ 码走离线全量字典（还原昨晚 5 连发测试：捂脸、太阳、汪汪、呲牙、可爱 + 吃瓜）
+	raw := `[CQ:face,id=271] 看看这五个：[CQ:face,id=264][CQ:face,id=74][CQ:face,id=277][CQ:face,id=13][CQ:face,id=21] &#91;吃瓜&#93;`
+	got := SanitizeUserText(raw)
+	for _, want := range []string{"[QQ表情:吃瓜]", "[QQ表情:捂脸]", "[QQ表情:太阳]", "[QQ表情:汪汪]", "[QQ表情:呲牙]", "[QQ表情:可爱]", "[吃瓜]"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in sanitized text, got %q", want, got)
+		}
+	}
+
+	// 2. 结合 NapCat 原始 ev.Message 段，优先取 raw.faceText（哪怕字典未收录的未来新表情 ID=9999）与 mface summary
+	segs := json.RawMessage(`[
+		{"type":"face","data":{"id":"9999","raw":{"faceIndex":9999,"faceText":"/超级贴贴"}}},
+		{"type":"mface","data":{"summary":"[卖萌打滚]"}}
+	]`)
+	gotSeg := SanitizeUserTextWithSegments(`[CQ:face,id=9999][CQ:mface,emoji_id=abc]`, segs, nil)
+	if gotSeg != "[QQ表情:超级贴贴][QQ商城表情:卖萌打滚]" {
+		t.Fatalf("expected NapCat native faceText + mface summary, got %q", gotSeg)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"AstrumYouye/internal/config"
+	"AstrumYouye/internal/pipeline"
 )
 
 // OneBotFetcher 抽象 NapCat 媒体/引用查询，便于单测 mock。
@@ -397,6 +398,8 @@ func summarizeQuotedText(segs []rawSegment, fallbackRaw string) string {
 			}
 		case "image":
 			parts = append(parts, "[图片]")
+		case "face", "mface":
+			parts = append(parts, pipeline.FormatSegmentFace(s.Type, s.Data))
 		case "video":
 			parts = append(parts, "[视频]")
 		case "record":
@@ -413,7 +416,7 @@ func summarizeQuotedText(segs []rawSegment, fallbackRaw string) string {
 	}
 	out := strings.TrimSpace(strings.Join(parts, " "))
 	if out == "" && fallbackRaw != "" && fallbackRaw != "<nil>" {
-		out = fallbackRaw
+		out = pipeline.SanitizeUserText(fallbackRaw)
 	}
 	if r := []rune(out); len(r) > 360 {
 		out = string(r[:360]) + "…"

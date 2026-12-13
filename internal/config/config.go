@@ -361,7 +361,7 @@ func Default() *Config {
 		},
 		Timing: TimingConfig{
 			DebounceTime:              32,
-			ForceReplyDebounceSeconds: 1.8,
+			ForceReplyDebounceSeconds: 4.5,
 			ToolCallDelaySeconds:      1.2,
 			ToolCallMaxRounds:         8,
 			SentenceSplitEnabled:      true,
