@@ -307,6 +307,7 @@ func main() {
 			var rawTexts []string
 			var speakerIDs []string
 			isMaster := false
+			batchHasNonMaster := false
 			var primaryUserID int64
 			for _, m := range batch {
 				rawTexts = append(rawTexts, m.RawText)
@@ -316,6 +317,8 @@ func main() {
 				}
 				if m.IsMaster {
 					isMaster = true
+				} else {
+					batchHasNonMaster = true
 				}
 				if m.Called {
 					forceReply = true
@@ -637,7 +640,7 @@ func main() {
 			var toolThoughts []string
 			chatRes, _, err := tools.RunLoopWithHooks(
 				runCtx, llmClient, reg,
-				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, UserID: primaryUserID},
+				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, BatchHasNonMaster: batchHasNonMaster, UserID: primaryUserID},
 				msgs, cfg.Timing.ToolCallMaxRounds, streamer,
 				tools.LoopHooks{
 					ForceReply: forceReply,
@@ -1385,6 +1388,12 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 			"required": []string{"goal"},
 		},
 		Handler: func(_ context.Context, tc tools.ToolContext, rawArgs string) tools.ToolResult {
+			if !tc.IsMaster {
+				return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能指派小女仆去执行后台任务哦！"}
+			}
+			if tc.BatchHasNonMaster {
+				return tools.ToolResult{Success: false, Error: "mixed_batch_forbidden", Content: "当前窗口里混有其他群友同时发言，为了防误触发，请主人单独再发一句或私聊派单喵~"}
+			}
 			if noNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
 				return tools.ToolResult{Success: false, Error: "sandbox_blocked", Content: "当前处于纯沙盒模式，禁止触发真实宿主小女仆任务。"}
 			}

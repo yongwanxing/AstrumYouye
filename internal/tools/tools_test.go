@@ -84,6 +84,24 @@ func TestSafeFilePathMasterBashAndProfileTool(t *testing.T) {
 	if res.Success || res.Error != "forbidden" {
 		t.Fatalf("expected forbidden for non-master run_bash, got %+v", res)
 	}
+	// 混批防抖里有非主人消息时，run_bash 被拒绝防搭顺风车
+	resMix := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group", IsMaster: true, BatchHasNonMaster: true}, "run_bash", `{"command":"echo hi"}`)
+	if resMix.Success || resMix.Error != "mixed_batch_forbidden" {
+		t.Fatalf("expected mixed_batch_forbidden for mixed batch run_bash, got %+v", resMix)
+	}
+
+	// remember_user_profile 拒绝跨出项目白名单读取 configs/config.yaml
+	_ = os.MkdirAll(filepath.Join(root, "configs"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "configs", "config.yaml"), []byte("secret: abc"), 0o600)
+	resLeak := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group", IsMaster: true}, "remember_user_profile", `{"user_id":"12345","persona_image":"configs/config.yaml"}`)
+	if !resLeak.Success || !strings.Contains(resLeak.Content, "安全拦截") {
+		t.Fatalf("expected persona_image path traversal blocked, got %+v", resLeak)
+	}
+	profsAfter := st.FormatProfilesForSpeakers("1057020972", []string{"12345"}, 5)
+	if strings.Contains(profsAfter, "data/user_personas") {
+		t.Fatalf("config.yaml must not be copied into user_personas")
+	}
+
 	// 纯沙盒模式即使主人也被拦截
 	res2 := reg.Execute(context.Background(), ToolContext{ChatID: "webui_sandbox", Mode: "master_private", IsMaster: true}, "run_bash", `{"command":"echo hi"}`)
 	if res2.Success || res2.Error != "sandbox_blocked" {
@@ -1034,5 +1052,75 @@ func TestInspectAudioTimeParseAndCandidateMatching(t *testing.T) {
 	matched, err := findLocalAudioCandidate(root, "鹿乃")
 	if err != nil || matched != newer {
 		t.Fatalf("expected fuzzy match for 鹿乃, got %q err=%v", matched, err)
+	}
+}
+
+func TestSearchWebProviderPriorityAndHotSwitch(t *testing.T) {
+	oldDS := deepSeekSearchEndpoint
+	oldTV := tavilySearchEndpoint
+	defer func() {
+		deepSeekSearchEndpoint = oldDS
+		tavilySearchEndpoint = oldTV
+	}()
+
+	var tavilyFail bool
+	var tavilyHits, deepSeekHits int
+	tvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tavilyHits++
+		if tavilyFail {
+			http.Error(w, "tavily down", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{"title": "Tavily结果", "url": "https://tavily.example", "content": "来自Tavily的搜索结果"},
+			},
+		})
+	}))
+	defer tvSrv.Close()
+
+	dsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deepSeekHits++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{"title": "DeepSeek结果", "url": "https://deepseek.example", "snippet": "来自DeepSeek的搜索结果"},
+			},
+		})
+	}))
+	defer dsSrv.Close()
+
+	tavilySearchEndpoint = tvSrv.URL
+	deepSeekSearchEndpoint = dsSrv.URL
+
+	cfg := config.Default()
+	cfg.Search.TavilyAPIKey = "tvly-test"
+	cfg.Search.DeepSeekAPIKey = "sk-ds-test"
+	reg := NewRegistry()
+	RegisterWebTools(reg, cfg)
+
+	// 1. 默认应优先走 Tavily（即便两把 Key 都配置）
+	kw := fmt.Sprintf("search_switch_probe_%d", time.Now().UnixNano())
+	args := fmt.Sprintf(`{"keyword":%q}`, kw)
+	res1 := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group"}, "search_web", args)
+	if !res1.Success || !strings.Contains(res1.Content, "Tavily结果") || tavilyHits != 1 || deepSeekHits != 0 {
+		t.Fatalf("expected default tavily first, got res=%+v tv=%d ds=%d", res1, tavilyHits, deepSeekHits)
+	}
+
+	// 2. 热切换到 deepseek 后，搜同关键词应立即走 DeepSeek 而非命中 Tavily 缓存
+	sc := cfg.GetSearchConfig()
+	sc.Provider = "deepseek"
+	cfg.SetSearchConfig(sc)
+	res2 := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group"}, "search_web", args)
+	if !res2.Success || !strings.Contains(res2.Content, "DeepSeek结果") || deepSeekHits != 1 {
+		t.Fatalf("expected hot-switched deepseek first, got res=%+v ds=%d", res2, deepSeekHits)
+	}
+
+	// 3. tavily_only 在 Tavily 失败时绝不回退 DeepSeek
+	tavilyFail = true
+	sc.Provider = "tavily_only"
+	cfg.SetSearchConfig(sc)
+	res3 := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group"}, "search_web", fmt.Sprintf(`{"keyword":%q}`, kw+"_only"))
+	if res3.Success || deepSeekHits != 1 {
+		t.Fatalf("expected tavily_only failure without deepseek fallback, got res=%+v ds=%d", res3, deepSeekHits)
 	}
 }

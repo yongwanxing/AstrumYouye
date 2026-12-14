@@ -67,6 +67,7 @@ diary:
   shared_scope: false
 
 search:
+  provider: tavily # tavily（默认优先Tavily） | deepseek | tavily_only | deepseek_only
   amap_api_key: ''
   tavily_api_key: ''
   deepseek_api_key: ''

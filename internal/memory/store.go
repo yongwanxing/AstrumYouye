@@ -343,35 +343,59 @@ func (s *Store) UnarchivedDialogueCount(chatID string) int {
 	return n
 }
 
-// GetUnarchivedDialogue 读取某会话待归档的真实对话消息及最大行 ID，供自动写日记使用。
-func (s *Store) GetUnarchivedDialogue(chatID string, limit int) ([]chatctx.HistoryEntry, int64, error) {
+// GetUnarchivedDialogueBatch 按时间顺序读取最早一批待归档对话及其数据库 ID 列表，防止积压超窗时跳号丢失旧消息。
+func (s *Store) GetUnarchivedDialogueBatch(chatID string, limit int) ([]chatctx.HistoryEntry, []int64, error) {
 	if limit <= 0 {
 		limit = 60
 	}
 	rows, err := s.db.Query(`
-		SELECT id, role, content, msg_time FROM (
-			SELECT id, role, content, msg_time FROM chat_history
-			WHERE chat_id = ? AND archived = 0 AND role IN ('user', 'assistant')
-			ORDER BY id DESC LIMIT ?
-		) ORDER BY id ASC
+		SELECT id, role, content, msg_time FROM chat_history
+		WHERE chat_id = ? AND archived = 0 AND role IN ('user', 'assistant')
+		ORDER BY id ASC LIMIT ?
 	`, chatID, limit)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	var out []chatctx.HistoryEntry
-	var maxID int64
+	var ids []int64
 	for rows.Next() {
 		var id int64
 		var e chatctx.HistoryEntry
 		if rows.Scan(&id, &e.Role, &e.Content, &e.Time) == nil {
 			out = append(out, e)
-			if id > maxID {
-				maxID = id
-			}
+			ids = append(ids, id)
 		}
 	}
-	return out, maxID, nil
+	return out, ids, nil
+}
+
+// MarkHistoryArchivedIDs 仅将已汇总成日记的那批消息 ID 标记为已归档。
+func (s *Store) MarkHistoryArchivedIDs(ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	q := fmt.Sprintf(`UPDATE chat_history SET archived = 1 WHERE id IN (%s)`, strings.Join(placeholders, ","))
+	_, err := s.db.Exec(q, args...)
+	return err
+}
+
+// GetUnarchivedDialogue 保留兼容旧调用方（返回待归档列表及最大 ID）。
+func (s *Store) GetUnarchivedDialogue(chatID string, limit int) ([]chatctx.HistoryEntry, int64, error) {
+	out, ids, err := s.GetUnarchivedDialogueBatch(chatID, limit)
+	var maxID int64
+	for _, id := range ids {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	return out, maxID, err
 }
 
 // MarkHistoryArchived 将指定会话 upToID（含）之前的消息标记为已归档，杜绝重复写日记。
@@ -610,6 +634,13 @@ func (s *Store) SearchDiaries(allowedScopes []string, query string, topK int, al
 	now := time.Now()
 	datePrefixes, wantRecent := resolveTemporalDates(query, now)
 
+	// 先完成词法分词与查询向量编码，再打开 SQLite 游标，避免耗时推理占用单连接池
+	terms := s.extractTerms(query)
+	var qVec []float32
+	if s.embedder != nil {
+		qVec, _ = s.embedder.Embed(query)
+	}
+
 	var rows *sql.Rows
 	var err error
 	if allowAll {
@@ -635,12 +666,6 @@ func (s *Store) SearchDiaries(allowedScopes []string, query string, topK int, al
 	// 1. 若命中明确日期（如“昨天”-> 2026-12-06），优先直达该日记忆，不再因无主题词漏检
 	var dateHits []DiaryRecord
 	var recentPool []DiaryRecord
-
-	terms := s.extractTerms(query)
-	var qVec []float32
-	if s.embedder != nil {
-		qVec, _ = s.embedder.Embed(query)
-	}
 
 	var scored []DiaryRecord
 	for rows.Next() {
@@ -1313,6 +1338,8 @@ func (s *Store) MatchJargonHint(chatID, text string, maxPerTurn int, cooldownSec
 			}
 		}
 	}
+	// 必须在执行后续 UPDATE 前显式关闭游标，避免 break 提前退出时在 MaxOpenConns(1) 下发生死锁
+	_ = rows.Close()
 	for _, id := range usedIDs {
 		_, _ = s.db.Exec(`UPDATE jargon SET last_used_at = ? WHERE id = ?`, now, id)
 	}
@@ -1921,14 +1948,21 @@ func (s *Store) DeleteProfile(scope, userID string) error {
 	return err
 }
 
+func escapeSQLLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
 func (s *Store) DeleteDiariesMatching(keywords []string) (int64, error) {
 	var total int64
 	for _, kw := range keywords {
 		kw = strings.TrimSpace(kw)
-		if len([]rune(kw)) < 2 {
+		// 去掉通配符后有效字符不足 2 个直接跳过，防止 ___ / %%% 等昵称误删全库日记
+		stripped := strings.TrimSpace(strings.NewReplacer("%", "", "_", "", `\`, "").Replace(kw))
+		if len([]rune(stripped)) < 2 {
 			continue
 		}
-		res, err := s.db.Exec(`DELETE FROM diaries WHERE content LIKE ?`, "%"+kw+"%")
+		pattern := "%" + escapeSQLLike(kw) + "%"
+		res, err := s.db.Exec(`DELETE FROM diaries WHERE content LIKE ? ESCAPE '\'`, pattern)
 		if err != nil {
 			return total, err
 		}

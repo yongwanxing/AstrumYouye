@@ -188,7 +188,7 @@ func (e *Engine) tickAutoDiary(ctx context.Context, now time.Time) {
 		if fetchLimit > 80 {
 			fetchLimit = 80
 		}
-		hist, maxID, err := e.memory.GetUnarchivedDialogue(j.chatID, fetchLimit)
+		hist, histIDs, err := e.memory.GetUnarchivedDialogueBatch(j.chatID, fetchLimit)
 		if err != nil || len(hist) < 4 {
 			continue
 		}
@@ -219,7 +219,7 @@ func (e *Engine) tickAutoDiary(ctx context.Context, now time.Time) {
 			SummaryTime: now.Format("2006-01-02 15:04"),
 			CreatedAt:   now.Unix(),
 		}); err == nil {
-			_ = e.memory.MarkHistoryArchived(j.chatID, maxID)
+			_ = e.memory.MarkHistoryArchivedIDs(histIDs)
 			log.Printf("[AutoDiary] [%s] 自动归档日记成功 (scope=%s, %d 条 -> %d 字)", j.chatID, scope, len(hist), len([]rune(res.Content)))
 		}
 	}

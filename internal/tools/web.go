@@ -45,7 +45,7 @@ func httpClientWithTimeout(d time.Duration) *http.Client {
 
 // RegisterWebTools 注册联网搜索、网页阅读、GitHub 检索、实时天气、高德地图与主人电脑状态查询工具。
 func RegisterWebTools(reg *Registry, cfg *config.Config) {
-	// 1. search_web（优先 DeepSeek 官方搜索接口，失败或未配时自动回退 Tavily）
+	// 1. search_web（支持配置默认平台：默认 Tavily 优先，失败可自动回退或指定单一平台）
 	reg.Register(Spec{
 		Name:        "search_web",
 		Description: "搜索公开互联网实时信息（新闻、版本、价格、资料、人物近况等），返回标题、摘要与链接。",
@@ -78,7 +78,9 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 				args.Limit = 10
 			}
 
-			cacheKey := fmt.Sprintf("%s::%d", strings.ToLower(kw), args.Limit)
+			searchCfg := cfg.GetSearchConfig()
+			provider := searchCfg.Provider
+			cacheKey := fmt.Sprintf("%s::%s::%d", provider, strings.ToLower(kw), args.Limit)
 			searchCacheMu.Lock()
 			if c, ok := searchCache[cacheKey]; ok && time.Since(c.at) < 3*time.Minute {
 				searchCacheMu.Unlock()
@@ -86,22 +88,59 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 			}
 			searchCacheMu.Unlock()
 
-			var content string
-			var lastErr error
-			if dsKey := strings.TrimSpace(cfg.Search.DeepSeekAPIKey); dsKey != "" {
-				if out, err := callDeepSeekSearch(ctx, dsKey, kw, args.Limit); err == nil && out != "" {
-					content = out
-				} else {
-					lastErr = err
+			runTavily := func() (string, error) {
+				tvKey := strings.TrimSpace(searchCfg.TavilyAPIKey)
+				if tvKey == "" {
+					return "", fmt.Errorf("未配置 Tavily Search Key")
+				}
+				return callTavilySearch(ctx, tvKey, kw, args.Limit)
+			}
+			runDeepSeek := func() (string, error) {
+				dsKey := strings.TrimSpace(searchCfg.DeepSeekAPIKey)
+				if dsKey == "" {
+					return "", fmt.Errorf("未配置 DeepSeek Search Key")
+				}
+				return callDeepSeekSearch(ctx, dsKey, kw, args.Limit)
+			}
+
+			type searchStep struct {
+				name string
+				fn   func() (string, error)
+				key  string
+			}
+			var steps []searchStep
+			switch provider {
+			case "deepseek":
+				steps = []searchStep{
+					{name: "deepseek", fn: runDeepSeek, key: strings.TrimSpace(searchCfg.DeepSeekAPIKey)},
+					{name: "tavily", fn: runTavily, key: strings.TrimSpace(searchCfg.TavilyAPIKey)},
+				}
+			case "tavily_only":
+				steps = []searchStep{
+					{name: "tavily", fn: runTavily, key: strings.TrimSpace(searchCfg.TavilyAPIKey)},
+				}
+			case "deepseek_only":
+				steps = []searchStep{
+					{name: "deepseek", fn: runDeepSeek, key: strings.TrimSpace(searchCfg.DeepSeekAPIKey)},
+				}
+			default: // "tavily"
+				steps = []searchStep{
+					{name: "tavily", fn: runTavily, key: strings.TrimSpace(searchCfg.TavilyAPIKey)},
+					{name: "deepseek", fn: runDeepSeek, key: strings.TrimSpace(searchCfg.DeepSeekAPIKey)},
 				}
 			}
-			if content == "" {
-				if tvKey := strings.TrimSpace(cfg.Search.TavilyAPIKey); tvKey != "" {
-					if out, err := callTavilySearch(ctx, tvKey, kw, args.Limit); err == nil && out != "" {
-						content = out
-					} else {
-						lastErr = err
-					}
+
+			var content string
+			var lastErr error
+			for _, st := range steps {
+				if st.key == "" && len(steps) > 1 {
+					continue
+				}
+				if out, err := st.fn(); err == nil && out != "" {
+					content = out
+					break
+				} else if err != nil {
+					lastErr = err
 				}
 			}
 			if content == "" {
@@ -406,12 +445,17 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 	}
 }
 
+var (
+	deepSeekSearchEndpoint = "https://api.deepseek.com/v1/tools/search"
+	tavilySearchEndpoint   = "https://api.tavily.com/search"
+)
+
 func callDeepSeekSearch(ctx context.Context, apiKey, query string, limit int) (string, error) {
 	body, _ := json.Marshal(map[string]any{
 		"query": query,
 		"count": limit,
 	})
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.deepseek.com/v1/tools/search", bytes.NewReader(body))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, deepSeekSearchEndpoint, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	resp, err := httpClientWithTimeout(15 * time.Second).Do(req)
@@ -444,7 +488,7 @@ func callTavilySearch(ctx context.Context, apiKey, query string, limit int) (str
 		"query":       query,
 		"max_results": limit,
 	})
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.tavily.com/search", bytes.NewReader(body))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, tavilySearchEndpoint, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := httpClientWithTimeout(15 * time.Second).Do(req)
 	if err != nil {
@@ -452,7 +496,8 @@ func callTavilySearch(ctx context.Context, apiKey, query string, limit int) (str
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("tavily HTTP %d", resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("tavily HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var parsed map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&parsed); err != nil {

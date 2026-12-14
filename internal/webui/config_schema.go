@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -8,22 +9,31 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
+var configSaveMu sync.Mutex
+
+type ConfigOptionSchema struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
 type ConfigFieldSchema struct {
-	Path    string  `json:"path"`
-	Label   string  `json:"label"`
-	Hint    string  `json:"hint,omitempty"`
-	Type    string  `json:"type"` // "str" | "int" | "float" | "bool" | "list_int" | "list_str" | "json"
-	Default any     `json:"default"`
-	Secret  bool    `json:"secret,omitempty"`
-	Unit    string  `json:"unit,omitempty"`
-	Min     *float64 `json:"min,omitempty"`
-	Max     *float64 `json:"max,omitempty"`
-	Step    *float64 `json:"step,omitempty"`
+	Path    string               `json:"path"`
+	Label   string               `json:"label"`
+	Hint    string               `json:"hint,omitempty"`
+	Type    string               `json:"type"` // "str" | "int" | "float" | "bool" | "list_int" | "list_str" | "json"
+	Default any                  `json:"default"`
+	Options []ConfigOptionSchema `json:"options,omitempty"`
+	Secret  bool                 `json:"secret,omitempty"`
+	Unit    string               `json:"unit,omitempty"`
+	Min     *float64             `json:"min,omitempty"`
+	Max     *float64             `json:"max,omitempty"`
+	Step    *float64             `json:"step,omitempty"`
 }
 
 type ConfigSectionSchema struct {
@@ -162,11 +172,23 @@ func buildConfigSections() []ConfigSectionSchema {
 			},
 		},
 		{
-			ID: "search", Title: "外部搜索与状态感知", Subtitle: "配置高德地图、Tavily 联网搜索密钥，以及主人桌面状态按需拉取。", Icon: "🌐",
+			ID: "search", Title: "外部搜索与状态感知", Subtitle: "指定默认联网搜索引擎（Tavily / DeepSeek），配置高德地图、搜索密钥与主人桌面状态按需拉取。", Icon: "🌐",
 			Fields: []ConfigFieldSchema{
-				{Path: "search.amap_api_key", Label: "高德地图 Key", Type: "str", Default: "", Secret: true},
+				{
+					Path: "search.provider", Label: "默认联网搜索平台",
+					Hint:    "切换后无需重启立即生效；支持自动回退或严格指定单一搜索平台",
+					Type:    "str",
+					Default: "tavily",
+					Options: []ConfigOptionSchema{
+						{Value: "tavily", Label: "Tavily 优先（默认，失败回退 DeepSeek）"},
+						{Value: "deepseek", Label: "DeepSeek 优先（失败回退 Tavily）"},
+						{Value: "tavily_only", Label: "仅指定 Tavily（不回退）"},
+						{Value: "deepseek_only", Label: "仅指定 DeepSeek（不回退）"},
+					},
+				},
 				{Path: "search.tavily_api_key", Label: "Tavily 搜索 Key", Type: "str", Default: "", Secret: true},
 				{Path: "search.deepseek_api_key", Label: "DeepSeek Search Key", Type: "str", Default: "", Secret: true},
+				{Path: "search.amap_api_key", Label: "高德地图 Key", Type: "str", Default: "", Secret: true},
 			},
 		},
 	}
@@ -301,6 +323,113 @@ func coerceSchemaValue(f ConfigFieldSchema, raw any) (any, error) {
 	}
 }
 
+// restoreRedactedYAMLFields 当源码编辑器回传了 ***REDACTED*** 或部分脱敏占位值时，
+// 从磁盘已有配置文件中自动保留原明文密钥，防止保存普通配置时覆盖毁坏密钥。
+func restoreRedactedYAMLFields(cfgPath, newContent string) (string, error) {
+	if strings.TrimSpace(cfgPath) == "" {
+		return newContent, nil
+	}
+	oldBytes, err := os.ReadFile(cfgPath)
+	if err != nil || len(bytes.TrimSpace(oldBytes)) == 0 {
+		return newContent, nil
+	}
+	var oldDoc, newDoc yaml.Node
+	if err := yaml.Unmarshal(oldBytes, &oldDoc); err != nil {
+		return newContent, nil
+	}
+	if err := yaml.Unmarshal([]byte(newContent), &newDoc); err != nil {
+		return newContent, err
+	}
+	oldScalars := map[string]*yaml.Node{}
+	collectScalarNodes(&oldDoc, "", oldScalars)
+	if restoreYAMLNode(&newDoc, "", oldScalars) {
+		var buf bytes.Buffer
+		enc := yaml.NewEncoder(&buf)
+		enc.SetIndent(2)
+		if err := enc.Encode(&newDoc); err == nil {
+			_ = enc.Close()
+			return buf.String(), nil
+		}
+	}
+	return newContent, nil
+}
+
+func collectScalarNodes(n *yaml.Node, prefix string, out map[string]*yaml.Node) {
+	if n == nil {
+		return
+	}
+	switch n.Kind {
+	case yaml.DocumentNode:
+		for _, ch := range n.Content {
+			collectScalarNodes(ch, prefix, out)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			path := k.Value
+			if prefix != "" {
+				path = prefix + "." + k.Value
+			}
+			collectScalarNodes(v, path, out)
+		}
+	case yaml.SequenceNode:
+		for i, ch := range n.Content {
+			collectScalarNodes(ch, fmt.Sprintf("%s[%d]", prefix, i), out)
+		}
+	case yaml.ScalarNode:
+		if prefix != "" {
+			out[prefix] = n
+		}
+	}
+}
+
+func isRedactedPlaceholder(val string) bool {
+	v := strings.TrimSpace(val)
+	return v == "***REDACTED***" || strings.Contains(v, "…***…")
+}
+
+func restoreYAMLNode(n *yaml.Node, prefix string, oldScalars map[string]*yaml.Node) bool {
+	if n == nil {
+		return false
+	}
+	changed := false
+	switch n.Kind {
+	case yaml.DocumentNode:
+		for _, ch := range n.Content {
+			if restoreYAMLNode(ch, prefix, oldScalars) {
+				changed = true
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			path := k.Value
+			if prefix != "" {
+				path = prefix + "." + k.Value
+			}
+			if restoreYAMLNode(v, path, oldScalars) {
+				changed = true
+			}
+		}
+	case yaml.SequenceNode:
+		for i, ch := range n.Content {
+			if restoreYAMLNode(ch, fmt.Sprintf("%s[%d]", prefix, i), oldScalars) {
+				changed = true
+			}
+		}
+	case yaml.ScalarNode:
+		if prefix != "" && isRedactedPlaceholder(n.Value) {
+			if orig, ok := oldScalars[prefix]; ok && orig != nil && strings.TrimSpace(orig.Value) != "" {
+				n.Value = orig.Value
+				n.Tag = orig.Tag
+				n.Style = orig.Style
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 func saveConfigYAMLWithBackup(projectRoot, cfgPath, content string) (string, error) {
 	if strings.TrimSpace(content) == "" {
 		return "", fmt.Errorf("配置内容为空")
@@ -317,17 +446,36 @@ func saveConfigYAMLWithBackup(projectRoot, cfgPath, content string) (string, err
 			return "", fmt.Errorf("缺少必要配置项：%s", req)
 		}
 	}
+	configSaveMu.Lock()
+	defer configSaveMu.Unlock()
+
 	backupDir := filepath.Join(projectRoot, "backups")
 	_ = os.MkdirAll(backupDir, 0o755)
 	backupName := fmt.Sprintf("config_%s.yaml", time.Now().Format("20060102_150405"))
 	if old, err := os.ReadFile(cfgPath); err == nil {
 		_ = os.WriteFile(filepath.Join(backupDir, backupName), old, 0o600)
 	}
-	tmp := cfgPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(cfgPath), "config.*.tmp")
+	if err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmp, cfgPath); err != nil {
+	tmpName := tmpFile.Name()
+	if _, err := tmpFile.WriteString(content); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := os.Rename(tmpName, cfgPath); err != nil {
+		_ = os.Remove(tmpName)
 		return "", err
 	}
 	return backupName, nil

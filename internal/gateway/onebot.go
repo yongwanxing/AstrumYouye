@@ -531,16 +531,21 @@ func (g *OneBotGateway) SendText(_ context.Context, chatID, mode, text string) e
 	}
 	isPrivate := mode == "private" || mode == "master_private"
 	action := "send_group_msg"
-	var msgPayload any = text
+	var msgPayload any
 	if !isPrivate {
 		if segs := parseGroupMessageSegments(text); len(segs) > 0 {
 			msgPayload = segs
+		} else {
+			msgPayload = []map[string]any{{"type": "text", "data": map[string]any{"text": text}}}
 		}
 	}
 	params := map[string]any{"message": msgPayload, "group_id": id}
 	if isPrivate {
 		action = "send_private_msg"
-		params = map[string]any{"message": text, "user_id": id}
+		params = map[string]any{
+			"message": []map[string]any{{"type": "text", "data": map[string]any{"text": text}}},
+			"user_id": id,
+		}
 	}
 	echo := fmt.Sprintf("send_text_%d", g.echoSeq.Add(1))
 	g.registerAsyncSentTrack(echo, chatID, mode, "text", text)

@@ -95,9 +95,26 @@ type DiaryConfig struct {
 }
 
 type SearchConfig struct {
+	Provider       string `yaml:"provider"` // "tavily"（默认） | "deepseek" | "tavily_only" | "deepseek_only"
 	AmapAPIKey     string `yaml:"amap_api_key"`
 	TavilyAPIKey   string `yaml:"tavily_api_key"`
 	DeepSeekAPIKey string `yaml:"deepseek_api_key"`
+}
+
+// NormalizeSearchProvider 规范化联网搜索平台选项，空值或未知值默认使用 Tavily 优先。
+func NormalizeSearchProvider(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "deepseek", "deepseek_first":
+		return "deepseek"
+	case "tavily_only", "only_tavily":
+		return "tavily_only"
+	case "deepseek_only", "only_deepseek":
+		return "deepseek_only"
+	case "tavily", "tavily_first", "":
+		return "tavily"
+	default:
+		return "tavily"
+	}
 }
 
 type DailyJobsConfig struct {
@@ -345,6 +362,9 @@ func Default() *Config {
 			MaxTextBubbles:   2,
 			MultiBubbleMemes: 1,
 		},
+		Search: SearchConfig{
+			Provider: "tavily",
+		},
 		Energy: EnergyConfig{
 			Initial:        100,
 			Max:            100,
@@ -393,6 +413,7 @@ func Load(path string) (*Config, error) {
 	if strings.TrimSpace(cfg.RobotName) == "" {
 		cfg.RobotName = "幽夜"
 	}
+	cfg.Search.Provider = NormalizeSearchProvider(cfg.Search.Provider)
 	cfg.activeProfile = "main"
 	return cfg, nil
 }
@@ -417,6 +438,21 @@ func (c *Config) SetActiveProfile(profile string) {
 }
 
 // GetQZoneConfig 线程安全读取 QQ 空间自主动态与社交互动开关（支持 WebUI 运行时热切换）。
+func (c *Config) SetSearchConfig(next SearchConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	next.Provider = NormalizeSearchProvider(next.Provider)
+	c.Search = next
+}
+
+func (c *Config) GetSearchConfig() SearchConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	s := c.Search
+	s.Provider = NormalizeSearchProvider(s.Provider)
+	return s
+}
+
 func (c *Config) GetQZoneConfig() QZoneMonitorConfig {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -424,8 +460,8 @@ func (c *Config) GetQZoneConfig() QZoneMonitorConfig {
 	if q.PollInterval <= 0 {
 		q.PollInterval = 240
 	}
-	if q.MaxDailyPosts <= 0 {
-		q.MaxDailyPosts = 2
+	if q.MaxDailyPosts < 0 {
+		q.MaxDailyPosts = 0
 	}
 	if q.MinPostIntervalHrs <= 0 {
 		q.MinPostIntervalHrs = 4

@@ -720,8 +720,10 @@ func fetchSegmentBytes(
 	if fileID != "" {
 		if res, err := fetcher.GetFile(ctx, fileID); err == nil && res != nil {
 			if b64 := strField(res, "base64"); b64 != "" {
-				if raw, err := base64.StdEncoding.DecodeString(b64); err == nil && len(raw) > 0 {
-					return raw, http.DetectContentType(raw), true
+				if maxBytes <= 0 || int64(base64.StdEncoding.DecodedLen(len(b64))) <= maxBytes {
+					if raw, err := base64.StdEncoding.DecodeString(b64); err == nil && len(raw) > 0 && (maxBytes <= 0 || int64(len(raw)) <= maxBytes) {
+						return raw, http.DetectContentType(raw), true
+					}
 				}
 			}
 			if u := strField(res, "url"); strings.HasPrefix(u, "http") {
@@ -793,15 +795,17 @@ func fetchSegmentToFile(
 				}
 			}
 			if b64 := strField(res, "base64"); b64 != "" {
-				if raw, err := base64.StdEncoding.DecodeString(b64); err == nil && len(raw) > 0 && int64(len(raw)) <= maxBytes {
-					if tmp, err := os.CreateTemp("", "youye_seg_vid_*.mp4"); err == nil {
-						p := tmp.Name()
-						_, wErr := tmp.Write(raw)
-						_ = tmp.Close()
-						if wErr == nil {
-							return p, http.DetectContentType(raw), func() { _ = os.Remove(p) }, true
+				if maxBytes <= 0 || int64(base64.StdEncoding.DecodedLen(len(b64))) <= maxBytes {
+					if raw, err := base64.StdEncoding.DecodeString(b64); err == nil && len(raw) > 0 && (maxBytes <= 0 || int64(len(raw)) <= maxBytes) {
+						if tmp, err := os.CreateTemp("", "youye_seg_vid_*.mp4"); err == nil {
+							p := tmp.Name()
+							_, wErr := tmp.Write(raw)
+							_ = tmp.Close()
+							if wErr == nil {
+								return p, http.DetectContentType(raw), func() { _ = os.Remove(p) }, true
+							}
+							_ = os.Remove(p)
 						}
-						_ = os.Remove(p)
 					}
 				}
 			}
@@ -874,9 +878,19 @@ func downloadBytes(ctx context.Context, client *http.Client, targetURL string, m
 	if resp.StatusCode >= 400 {
 		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if maxBytes > 0 && resp.ContentLength > maxBytes {
+		return nil, "", fmt.Errorf("文件体积超限")
+	}
+	var reader io.Reader = resp.Body
+	if maxBytes > 0 {
+		reader = io.LimitReader(resp.Body, maxBytes+1)
+	}
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, "", err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, "", fmt.Errorf("文件体积超限")
 	}
 	mime := resp.Header.Get("Content-Type")
 	if idx := strings.IndexByte(mime, ';'); idx > 0 {

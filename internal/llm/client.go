@@ -107,12 +107,7 @@ func (c *Client) Chat(ctx context.Context, messages []ChatMessage, opts ChatOpti
 
 	res, err := c.callRoute(ctx, route, messages, opts)
 	if err == nil {
-		// 调用方显式禁用备线（如发送原生视频而备线不支持视频）：直接返回主线错误，不误触熔断
-	if opts.DisableBackup {
-		return nil, err
-	}
-
-	if !useBackupFirst {
+		if !useBackupFirst {
 			c.ResetCircuitBreaker()
 		}
 		res.IsFallback = useBackupFirst

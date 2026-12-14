@@ -884,7 +884,7 @@ func (s *Server) handleSandboxSend(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Message) == "" && strings.TrimSpace(req.Text) != "" {
 		req.Message = req.Text
 	}
-	if strings.TrimSpace(req.ChatID) == "" {
+	if !strings.HasPrefix(strings.TrimSpace(req.ChatID), "webui_sandbox") {
 		req.ChatID = "webui_sandbox"
 	}
 	if strings.TrimSpace(req.Mode) == "" {
@@ -2135,10 +2135,20 @@ func (s *Server) handleConfigRaw(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
 			return
 		}
-		bak, err := saveConfigYAMLWithBackup(s.deps.ProjectRoot, s.deps.ConfigPath, req.Content)
+		mergedContent, err := restoreRedactedYAMLFields(s.deps.ConfigPath, req.Content)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "YAML 语法错误: " + err.Error()})
+			return
+		}
+		bak, err := saveConfigYAMLWithBackup(s.deps.ProjectRoot, s.deps.ConfigPath, mergedContent)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
+		}
+		var parsedRaw map[string]any
+		if yaml.Unmarshal([]byte(mergedContent), &parsedRaw) == nil && parsedRaw != nil {
+			s.syncLiveQZoneFromMap(parsedRaw)
+			s.syncLiveSearchFromMap(parsedRaw)
 		}
 		s.configDirty = true
 		log.Printf("[WebUI] 配置已保存（备份 backups/%s），重启后生效", bak)
@@ -2237,11 +2247,12 @@ func (s *Server) handleConfigStructured(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	// 若包含 qzone_monitor 开关改动，立刻同步热生效到内存
+	// 若包含 qzone_monitor 或 search 改动，立刻同步热生效到内存
 	s.syncLiveQZoneFromMap(merged)
+	s.syncLiveSearchFromMap(merged)
 	s.configDirty = true
-	log.Printf("[WebUI] 结构化配置已保存（备份 backups/%s），重启后生效", bak)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存（空间自主开关已立即生效，其余项重启后生效；备份 backups/" + bak + "）"})
+	log.Printf("[WebUI] 结构化配置已保存（备份 backups/%s），部分项已热生效", bak)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存（空间自主开关与搜索平台已立即生效，其余项重启后生效；备份 backups/" + bak + "）"})
 }
 
 func (s *Server) qzonePayload() map[string]any {
@@ -2294,6 +2305,28 @@ func (s *Server) syncLiveQZoneFromMap(merged map[string]any) {
 			cur.PollInterval = v
 		}
 		s.deps.Config.SetQZoneConfig(cur)
+	}
+}
+
+func (s *Server) syncLiveSearchFromMap(merged map[string]any) {
+	if s.deps.Config == nil {
+		return
+	}
+	cur := s.deps.Config.GetSearchConfig()
+	if sm, ok := merged["search"].(map[string]any); ok {
+		if v, ok := sm["provider"].(string); ok {
+			cur.Provider = v
+		}
+		if v, ok := sm["amap_api_key"].(string); ok {
+			cur.AmapAPIKey = strings.TrimSpace(v)
+		}
+		if v, ok := sm["tavily_api_key"].(string); ok {
+			cur.TavilyAPIKey = strings.TrimSpace(v)
+		}
+		if v, ok := sm["deepseek_api_key"].(string); ok {
+			cur.DeepSeekAPIKey = strings.TrimSpace(v)
+		}
+		s.deps.Config.SetSearchConfig(cur)
 	}
 }
 
@@ -2369,22 +2402,36 @@ func (s *Server) handleQZoneSettings(w http.ResponseWriter, r *http.Request) {
 
 	// 持久化写回 configs/config.yaml，确保重启后保持最新开关状态
 	if s.deps.ConfigPath != "" {
-		if raw, err := os.ReadFile(s.deps.ConfigPath); err == nil {
-			var merged map[string]any
-			if yaml.Unmarshal(raw, &merged) == nil && merged != nil {
-				setNestedMap(merged, "qzone_monitor.enabled", live.Enabled)
-				setNestedMap(merged, "qzone_monitor.poll_interval", live.PollInterval)
-				setNestedMap(merged, "qzone_monitor.auto_publish_mood", live.AutoPublishMood)
-				setNestedMap(merged, "qzone_monitor.auto_browse_feeds", live.AutoBrowseFeeds)
-				setNestedMap(merged, "qzone_monitor.auto_reply_comments", live.AutoReplyComments)
-				setNestedMap(merged, "qzone_monitor.auto_like_friends", live.AutoLikeFriends)
-				setNestedMap(merged, "qzone_monitor.auto_comment_friends", live.AutoCommentFriends)
-				setNestedMap(merged, "qzone_monitor.max_daily_posts", live.MaxDailyPosts)
-				setNestedMap(merged, "qzone_monitor.min_post_interval_hours", live.MinPostIntervalHrs)
-				if outBytes, merr := yaml.Marshal(merged); merr == nil {
-					_, _ = saveConfigYAMLWithBackup(s.deps.ProjectRoot, s.deps.ConfigPath, string(outBytes))
-				}
-			}
+		raw, err := os.ReadFile(s.deps.ConfigPath)
+		if err != nil {
+			log.Printf("[WebUI] 读取配置持久化 QQ 空间开关失败: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "读取配置文件失败: " + err.Error()})
+			return
+		}
+		var merged map[string]any
+		if uErr := yaml.Unmarshal(raw, &merged); uErr != nil || merged == nil {
+			log.Printf("[WebUI] 解析配置持久化 QQ 空间开关失败: %v", uErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "解析配置文件失败"})
+			return
+		}
+		setNestedMap(merged, "qzone_monitor.enabled", live.Enabled)
+		setNestedMap(merged, "qzone_monitor.poll_interval", live.PollInterval)
+		setNestedMap(merged, "qzone_monitor.auto_publish_mood", live.AutoPublishMood)
+		setNestedMap(merged, "qzone_monitor.auto_browse_feeds", live.AutoBrowseFeeds)
+		setNestedMap(merged, "qzone_monitor.auto_reply_comments", live.AutoReplyComments)
+		setNestedMap(merged, "qzone_monitor.auto_like_friends", live.AutoLikeFriends)
+		setNestedMap(merged, "qzone_monitor.auto_comment_friends", live.AutoCommentFriends)
+		setNestedMap(merged, "qzone_monitor.max_daily_posts", live.MaxDailyPosts)
+		setNestedMap(merged, "qzone_monitor.min_post_interval_hours", live.MinPostIntervalHrs)
+		outBytes, merr := yaml.Marshal(merged)
+		if merr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": merr.Error()})
+			return
+		}
+		if _, wErr := saveConfigYAMLWithBackup(s.deps.ProjectRoot, s.deps.ConfigPath, string(outBytes)); wErr != nil {
+			log.Printf("[WebUI] 写入配置持久化 QQ 空间开关失败: %v", wErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存配置失败: " + wErr.Error()})
+			return
 		}
 	}
 	log.Printf("[WebUI] QQ 空间自主开关已热更新: enabled=%v publish=%v browse=%v like=%v comment=%v reply=%v",

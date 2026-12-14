@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,8 +20,6 @@ import (
 	"AstrumYouye/internal/maid"
 	"AstrumYouye/internal/memory"
 	"AstrumYouye/internal/pipeline"
-	"io"
-	"mime/multipart"
 )
 
 func newTestServer(t *testing.T) (*Server, *config.Config, string) {
@@ -28,7 +29,7 @@ func newTestServer(t *testing.T) (*Server, *config.Config, string) {
 	_ = os.MkdirAll(cfgDir, 0o755)
 	_ = os.WriteFile(filepath.Join(cfgDir, "webui.json"), []byte(`{"username":"astrbot","password":"secret123","session_ttl":3600}`), 0o600)
 	cfgPath := filepath.Join(cfgDir, "config.yaml")
-	_ = os.WriteFile(cfgPath, []byte("robot_name: 幽夜\napi:\n  llm_api_key: sk-supersecret12345678\n"), 0o600)
+	_ = os.WriteFile(cfgPath, []byte("robot_name: 幽夜\napi:\n  llm_api_key: sk-supersecret12345678\nmodel:\n  llm: gemini-4-hydrogen-xhigh\nconnection:\n  ws_url: ws://127.0.0.1:3100\ntarget:\n  qq: 100000001\n"), 0o600)
 
 	cfg := config.Default()
 	cfg.Model.LLM = "gemini-4-hydrogen-xhigh"
@@ -57,12 +58,16 @@ func newTestServer(t *testing.T) (*Server, *config.Config, string) {
 		Config:            cfg,
 		ConfigPath:        cfgPath,
 		ConfigDir:         cfgDir,
+		ProjectRoot:       tmp,
 		Decision:          pipeline.NewDecisionEngine(cfg),
 		Maid:              maid.NewHarnessClient(filepath.Join(tmp, "tasks", "dsh")),
 		Logs:              logs,
 		Snapshots:         snaps,
 		IsNapCatConnected: func() bool { return true },
 		RunSandbox: func(_ context.Context, req SandboxRequest) (SandboxResponse, error) {
+			if req.ChatID != "webui_sandbox" {
+				return SandboxResponse{}, fmt.Errorf("unexpected sandbox chat_id: %s", req.ChatID)
+			}
 			return SandboxResponse{Reply: "收到：" + req.Message, Model: cfg.Model.LLM, CacheHitPct: 88.5}, nil
 		},
 	})
@@ -121,7 +126,7 @@ func TestWebUIAuthAndEmbeddedIndex(t *testing.T) {
 }
 
 func TestWebUIModelSwitchRedactionAndSandbox(t *testing.T) {
-	srv, cfg, _ := newTestServer(t)
+	srv, cfg, tmp := newTestServer(t)
 	cookie := loginCookie(t, srv)
 
 	// 1. 一键热切模型
@@ -150,13 +155,26 @@ func TestWebUIModelSwitchRedactionAndSandbox(t *testing.T) {
 		t.Fatalf("logs leaked secret: %s", recLog.Body.String())
 	}
 
-	// 3. 对话沙盒接口
-	reqSB := httptest.NewRequest(http.MethodPost, "/api/sandbox/send", bytes.NewBufferString(`{"message":"晚安幽夜"}`))
+	// 3. 对话沙盒接口 + 越权 chat_id 强制锁回 webui_sandbox
+	reqSB := httptest.NewRequest(http.MethodPost, "/api/sandbox/send", bytes.NewBufferString(`{"chat_id":"1057020972","message":"晚安幽夜"}`))
 	reqSB.AddCookie(cookie)
 	recSB := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recSB, reqSB)
 	if recSB.Code != http.StatusOK || !strings.Contains(recSB.Body.String(), "收到：晚安幽夜") {
 		t.Fatalf("sandbox failed: %d %s", recSB.Code, recSB.Body.String())
+	}
+
+	// 3b. YAML 源码保存含 ***REDACTED*** 时保留磁盘真实密钥不损坏
+	reqSaveRaw := httptest.NewRequest(http.MethodPost, "/api/config/raw", bytes.NewBufferString(`{"content":"robot_name: 新幽夜\napi:\n  llm_api_key: \"***REDACTED***\"\nmodel:\n  llm: gemini-4-hydrogen-xhigh\nconnection:\n  ws_url: ws://127.0.0.1:3100\ntarget:\n  qq: 100000001\n"}`))
+	reqSaveRaw.AddCookie(cookie)
+	recSaveRaw := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSaveRaw, reqSaveRaw)
+	if recSaveRaw.Code != http.StatusOK {
+		t.Fatalf("save raw config failed: %d %s", recSaveRaw.Code, recSaveRaw.Body.String())
+	}
+	reqCfgAfter, _ := os.ReadFile(filepath.Join(tmp, "configs", "config.yaml"))
+	if !strings.Contains(string(reqCfgAfter), "sk-supersecret12345678") || !strings.Contains(string(reqCfgAfter), "新幽夜") {
+		t.Fatalf("expected redacted key preserved and robot_name updated, got:\n%s", string(reqCfgAfter))
 	}
 
 	// 4. QQ 空间自主开关接口（默认全部开启，POST 热切换立即生效并落盘）
@@ -168,12 +186,28 @@ func TestWebUIModelSwitchRedactionAndSandbox(t *testing.T) {
 		t.Fatalf("qzone default settings should be enabled, got %d %s", recQZGet.Code, recQZGet.Body.String())
 	}
 
-	reqQZSet := httptest.NewRequest(http.MethodPost, "/api/qzone/settings", bytes.NewBufferString(`{"auto_publish_mood":false,"auto_comment_friends":false}`))
+	reqQZSet := httptest.NewRequest(http.MethodPost, "/api/qzone/settings", bytes.NewBufferString(`{"auto_publish_mood":false,"auto_comment_friends":false,"max_daily_posts":0}`))
 	reqQZSet.AddCookie(cookie)
 	recQZSet := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recQZSet, reqQZSet)
-	if recQZSet.Code != http.StatusOK || cfg.GetQZoneConfig().AutoPublishMood || cfg.GetQZoneConfig().AutoCommentFriends || !cfg.GetQZoneConfig().Enabled {
+	if recQZSet.Code != http.StatusOK || cfg.GetQZoneConfig().AutoPublishMood || cfg.GetQZoneConfig().AutoCommentFriends || !cfg.GetQZoneConfig().Enabled || cfg.GetQZoneConfig().MaxDailyPosts != 0 {
 		t.Fatalf("qzone live toggle failed: %d %s cfg=%+v", recQZSet.Code, recQZSet.Body.String(), cfg.GetQZoneConfig())
+	}
+
+	// 4b. 配置 schema 默认 search.provider 为 tavily，结构化保存后可热切到 tavily_only 并落盘
+	reqSch := httptest.NewRequest(http.MethodGet, "/api/config/schema", nil)
+	reqSch.AddCookie(cookie)
+	recSch := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSch, reqSch)
+	if recSch.Code != http.StatusOK || !strings.Contains(recSch.Body.String(), `"search.provider":"tavily"`) || !strings.Contains(recSch.Body.String(), `"value":"tavily_only"`) {
+		t.Fatalf("expected search.provider schema options & default tavily, got %d %s", recSch.Code, recSch.Body.String())
+	}
+	reqSaveSearch := httptest.NewRequest(http.MethodPost, "/api/config/structured", bytes.NewBufferString(`{"values":{"search.provider":"tavily_only"}}`))
+	reqSaveSearch.AddCookie(cookie)
+	recSaveSearch := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSaveSearch, reqSaveSearch)
+	if recSaveSearch.Code != http.StatusOK || cfg.GetSearchConfig().Provider != "tavily_only" {
+		t.Fatalf("expected search.provider live update to tavily_only, got code=%d body=%s cur=%s", recSaveSearch.Code, recSaveSearch.Body.String(), cfg.GetSearchConfig().Provider)
 	}
 
 	// 5. 手机端 PWA manifest 与 SVG 图标端点

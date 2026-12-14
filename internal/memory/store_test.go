@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,6 +84,24 @@ func TestSQLiteMemoryDiariesProfilesJargonAndHistory(t *testing.T) {
 	if jh2 := st.MatchJargonHint("1057020972", "再来个散味喵", 3, 600); jh2 != "" {
 		t.Fatalf("expected cooldown block, got %q", jh2)
 	}
+
+	// 5. 同批命中 >= maxPerTurn 提前 break 时绝不能死锁单连接池
+	for i := 1; i <= 5; i++ {
+		_ = st.UpsertJargon(JargonRecord{
+			ChatID: "G_LOCK", Content: fmt.Sprintf("黑话%d", i), Meaning: fmt.Sprintf("释义%d", i),
+			Count: 20 - i, IsJargon: &yes, Enabled: true,
+		})
+	}
+	if hit := st.MatchJargonHint("G_LOCK", "黑话1 黑话2 黑话3 黑话4 黑话5", 3, 600); hit == "" {
+		t.Fatalf("expected MatchJargonHint hits without deadlock")
+	}
+
+	// 6. LIKE 通配符转义：含 ___ 的关键词绝不能误删无关日记
+	_ = st.UpsertDiary(DiaryRecord{Scope: "group:G_DEL", Content: "普通的一天毫无波澜", SummaryTime: "2026-12-14 20:00", CreatedAt: 100})
+	deleted, err := st.DeleteDiariesMatching([]string{"___", "%%%"})
+	if err != nil || deleted != 0 {
+		t.Fatalf("wildcard-only keyword must delete 0 rows, got deleted=%d err=%v", deleted, err)
+	}
 }
 
 func TestHistoryAttachmentsUnarchivedDiaryTouchSpeakerAndRecallCache(t *testing.T) {
@@ -93,37 +112,48 @@ func TestHistoryAttachmentsUnarchivedDiaryTouchSpeakerAndRecallCache(t *testing.
 	}
 	defer st.Close()
 
-	// 1. 历史图片附件往返 + 未归档对话计数与标记
+	// 1. 历史图片附件往返 + 未归档对话计数与分批按序归档（不跳过旧消息）
 	err = st.AppendHistory("G_IMG",
 		chatctx.HistoryEntry{
 			Role:    "user",
-			Content: "看这张图 [img:001]",
+			Content: "第1条最老消息 [img:001]",
 			Time:    "2026年12月10日19:00",
 			ImageAttachments: []chatctx.ImageAttachment{
 				{Index: "001", Path: "/tmp/a.jpg", Hash: "abc123", IsMeme: false},
 			},
 		},
-		chatctx.HistoryEntry{Role: "assistant", Content: "好好看呀", Time: "2026年12月10日19:00"},
+		chatctx.HistoryEntry{Role: "assistant", Content: "第2条回复", Time: "2026年12月10日19:00"},
+		chatctx.HistoryEntry{Role: "user", Content: "第3条最新消息", Time: "2026年12月10日19:01"},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hist, err := st.GetHistory("G_IMG", 10)
-	if err != nil || len(hist) != 2 || len(hist[0].ImageAttachments) != 1 || hist[0].ImageAttachments[0].Path != "/tmp/a.jpg" {
+	if err != nil || len(hist) != 3 || len(hist[0].ImageAttachments) != 1 || hist[0].ImageAttachments[0].Path != "/tmp/a.jpg" {
 		t.Fatalf("expected persisted ImageAttachments round-trip, got %+v err=%v", hist, err)
 	}
-	if n := st.UnarchivedDialogueCount("G_IMG"); n != 2 {
-		t.Fatalf("expected 2 unarchived dialogue entries, got %d", n)
+	if n := st.UnarchivedDialogueCount("G_IMG"); n != 3 {
+		t.Fatalf("expected 3 unarchived dialogue entries, got %d", n)
 	}
-	unarch, maxID, err := st.GetUnarchivedDialogue("G_IMG", 20)
-	if err != nil || len(unarch) != 2 || maxID <= 0 {
-		t.Fatalf("unexpected GetUnarchivedDialogue: len=%d maxID=%d err=%v", len(unarch), maxID, err)
+	batch1, ids1, err := st.GetUnarchivedDialogueBatch("G_IMG", 2)
+	if err != nil || len(batch1) != 2 || len(ids1) != 2 || !strings.Contains(batch1[0].Content, "第1条最老消息") {
+		t.Fatalf("unexpected GetUnarchivedDialogueBatch: batch=%+v ids=%v err=%v", batch1, ids1, err)
 	}
-	if err := st.MarkHistoryArchived("G_IMG", maxID); err != nil {
+	if err := st.MarkHistoryArchivedIDs(ids1); err != nil {
+		t.Fatal(err)
+	}
+	if n := st.UnarchivedDialogueCount("G_IMG"); n != 1 {
+		t.Fatalf("expected 1 unarchived left after partial batch archive, got %d", n)
+	}
+	batch2, ids2, err := st.GetUnarchivedDialogueBatch("G_IMG", 2)
+	if err != nil || len(batch2) != 1 || !strings.Contains(batch2[0].Content, "第3条最新消息") {
+		t.Fatalf("unexpected second batch: %+v err=%v", batch2, err)
+	}
+	if err := st.MarkHistoryArchivedIDs(ids2); err != nil {
 		t.Fatal(err)
 	}
 	if n := st.UnarchivedDialogueCount("G_IMG"); n != 0 {
-		t.Fatalf("expected 0 unarchived after MarkHistoryArchived, got %d", n)
+		t.Fatalf("expected 0 unarchived after MarkHistoryArchivedIDs, got %d", n)
 	}
 
 	// 2. TouchSpeaker 被动登记昵称与改名别名留痕

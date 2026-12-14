@@ -255,4 +255,37 @@ func TestClientFailoverAndNoRetryAfterCommit(t *testing.T) {
 	if backupHits.Load() != before {
 		t.Fatalf("backup must NOT be called after stream already committed")
 	}
+
+	// DisableBackup=true 且主线成功时，必须正常返回结果而非 (nil, nil)
+	okPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"视频解析结果正常"}}]}`))
+	}))
+	defer okPrimary.Close()
+	cfgOK := config.Default()
+	cfgOK.API.LLMBaseURL = okPrimary.URL
+	cfgOK.API.BackupBaseURL = backupSrv.URL
+	cfgOK.Model.LLM = "gemini-4-hydrogen-xhigh"
+	cfgOK.Model.Backup = "deepseek-flash"
+	clientOK := NewClient(cfgOK)
+	okRes, okErr := clientOK.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "看视频"}}, ChatOptions{
+		Stream:        false,
+		DisableBackup: true,
+	})
+	if okErr != nil || okRes == nil || okRes.Content != "视频解析结果正常" {
+		t.Fatalf("expected non-nil result when DisableBackup=true succeeds, got res=%+v err=%v", okRes, okErr)
+	}
+
+	// DisableBackup=true 且主线失败时，绝不切到备线
+	before2 := backupHits.Load()
+	_, failErr := client.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "看视频"}}, ChatOptions{
+		Stream:        false,
+		DisableBackup: true,
+	})
+	if failErr == nil {
+		t.Fatalf("expected error when DisableBackup=true fails on primary")
+	}
+	if backupHits.Load() != before2 {
+		t.Fatalf("backup must NOT be called when DisableBackup=true")
+	}
 }

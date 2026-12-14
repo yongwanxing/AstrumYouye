@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -461,44 +462,60 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 			}
 			personaSavedNote := ""
 			if imgRef != "" {
-				srcPath := imgRef
+				srcPath := ""
 				if deps.ImageStore != nil {
-					if resolved := deps.ImageStore.Resolve(tc.ChatID, imgRef); resolved != "" {
-						srcPath = resolved
+					srcPath = deps.ImageStore.Resolve(tc.ChatID, imgRef)
+				}
+				if srcPath == "" {
+					if safePath, sErr := resolveSafeProjectFile(deps.ProjectRoot, imgRef); sErr == nil {
+						srcPath = safePath
+					} else {
+						personaSavedNote = "（安全拦截：自设图只允许使用近期图片索引 [img:XXX] 或项目图库目录内的图片文件）"
 					}
 				}
-				if data, rErr := os.ReadFile(srcPath); rErr == nil && len(data) > 0 {
-					ext := strings.ToLower(filepath.Ext(srcPath))
-					switch ext {
-					case ".jpg", ".jpeg", ".png", ".webp", ".gif":
-					default:
-						ext = ".png"
-					}
-					safeUID := strings.NewReplacer(":", "_", "/", "_", "\\", "_", " ", "_").Replace(uid)
-					relPath := filepath.ToSlash(filepath.Join("data", "user_personas", fmt.Sprintf("%s_%d%s", safeUID, time.Now().UnixNano(), ext)))
-					absPath := filepath.Join(deps.ProjectRoot, filepath.FromSlash(relPath))
-					if deps.ProjectRoot == "" {
-						absPath = filepath.FromSlash(relPath)
-					}
-					_ = os.MkdirAll(filepath.Dir(absPath), 0o755)
-					if wErr := os.WriteFile(absPath, data, 0o644); wErr == nil {
-						note := strings.TrimSpace(args.PersonaNote)
-						if note == "" {
-							note = strings.TrimSpace(args.Fact)
-							if len([]rune(note)) > 36 {
-								note = string([]rune(note)[:36]) + "…"
+				if srcPath != "" {
+					if data, rErr := os.ReadFile(srcPath); rErr == nil && len(data) > 0 {
+						var ext string
+						switch http.DetectContentType(data) {
+						case "image/png":
+							ext = ".png"
+						case "image/jpeg":
+							ext = ".jpg"
+						case "image/gif":
+							ext = ".gif"
+						case "image/webp":
+							ext = ".webp"
+						}
+						if ext == "" {
+							personaSavedNote = "（安全拦截：该文件不是有效图片，无法存为自设参考图）"
+						} else {
+							safeUID := strings.NewReplacer(":", "_", "/", "_", "\\", "_", " ", "_").Replace(uid)
+							relPath := filepath.ToSlash(filepath.Join("data", "user_personas", fmt.Sprintf("%s_%d%s", safeUID, time.Now().UnixNano(), ext)))
+							absPath := filepath.Join(deps.ProjectRoot, filepath.FromSlash(relPath))
+							if deps.ProjectRoot == "" {
+								absPath = filepath.FromSlash(relPath)
+							}
+							_ = os.MkdirAll(filepath.Dir(absPath), 0o755)
+							if wErr := os.WriteFile(absPath, data, 0o644); wErr == nil {
+								note := strings.TrimSpace(args.PersonaNote)
+								if note == "" {
+									note = strings.TrimSpace(args.Fact)
+									if len([]rune(note)) > 36 {
+										note = string([]rune(note)[:36]) + "…"
+									}
+								}
+								if note == "" {
+									note = "群聊归档自设图"
+								}
+								p.PersonaImages = append(p.PersonaImages, memory.PersonaImage{
+									ID:      fmt.Sprintf("pi_%d", time.Now().UnixNano()),
+									Path:    relPath,
+									Note:    note,
+									AddedAt: time.Now().Format("2006-01-02 15:04"),
+								})
+								personaSavedNote = fmt.Sprintf("（自设参考图已永久入库至 %s，共 %d 张，画图时自动图生图联动）", relPath, len(p.PersonaImages))
 							}
 						}
-						if note == "" {
-							note = "群聊归档自设图"
-						}
-						p.PersonaImages = append(p.PersonaImages, memory.PersonaImage{
-							ID:      fmt.Sprintf("pi_%d", time.Now().UnixNano()),
-							Path:    relPath,
-							Note:    note,
-							AddedAt: time.Now().Format("2006-01-02 15:04"),
-						})
-						personaSavedNote = fmt.Sprintf("（自设参考图已永久入库至 %s，共 %d 张，画图时自动图生图联动）", relPath, len(p.PersonaImages))
 					}
 				}
 			}
@@ -597,6 +614,9 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
 			if !tc.IsMaster {
 				return ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能让我执行系统命令哦！"}
+			}
+			if tc.BatchHasNonMaster {
+				return ToolResult{Success: false, Error: "mixed_batch_forbidden", Content: "当前防抖窗口混有其他群友的消息，为防误触命令，请主人单独发一条或私聊我执行~"}
 			}
 			if deps.NoNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
 				return ToolResult{Success: false, Error: "sandbox_blocked", Content: "纯沙盒模式已禁用宿主机 Shell 命令执行。"}

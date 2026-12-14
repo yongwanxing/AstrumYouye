@@ -358,10 +358,19 @@ func (c *Client) sendStdioLocked(ctx context.Context, req rpcRequest) (json.RawM
 		ok   bool
 		err  error
 	}
+	scanner := c.stdout
+	if scanner == nil {
+		return nil, fmt.Errorf("stdio pipe closed")
+	}
 	ch := make(chan scanResult, 1)
 	go func() {
-		for c.stdout.Scan() {
-			txt := strings.TrimSpace(c.stdout.Text())
+		defer func() {
+			if rec := recover(); rec != nil {
+				ch <- scanResult{ok: false, err: fmt.Errorf("stdio scan panic: %v", rec)}
+			}
+		}()
+		for scanner.Scan() {
+			txt := strings.TrimSpace(scanner.Text())
 			if txt == "" || !strings.HasPrefix(txt, "{") {
 				continue
 			}
@@ -373,7 +382,7 @@ func (c *Client) sendStdioLocked(ctx context.Context, req rpcRequest) (json.RawM
 			ch <- scanResult{line: txt, ok: true}
 			return
 		}
-		ch <- scanResult{ok: false, err: c.stdout.Err()}
+		ch <- scanResult{ok: false, err: scanner.Err()}
 	}()
 
 	select {
@@ -551,6 +560,7 @@ func (m *Manager) RegisterAll(ctx context.Context, reg *tools.Registry) int {
 		cancel()
 		if err != nil {
 			log.Printf("[MCP] 连接服务 %q (%s) 失败，已跳过: %v", cl.cfg.Name, cl.transport(), err)
+			cl.Close()
 			continue
 		}
 		// stdio 服务启动期发现完工具后即刻释放子进程，保持云端零常驻内存，待真正调用时再懒拉起
