@@ -1008,3 +1008,31 @@ func TestInspectQQProfileParsingAndTargetResolve(t *testing.T) {
 		t.Fatalf("expected alias 阿星 -> 10088, got %d err=%v", uid, err)
 	}
 }
+
+func TestInspectAudioTimeParseAndCandidateMatching(t *testing.T) {
+	if s, ok := parseAudioTimeExpr("02:35"); !ok || s != 155 {
+		t.Fatalf("expected 02:35 == 155s, got %v ok=%v", s, ok)
+	}
+	if s, ok := parseAudioTimeExpr("82.5"); !ok || s != 82.5 {
+		t.Fatalf("expected 82.5s, got %v ok=%v", s, ok)
+	}
+	root := t.TempDir()
+	recDir := filepath.Join(root, "output", "received_files")
+	if err := os.MkdirAll(recDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	older := filepath.Join(recDir, "20261214_120000_old.mp3")
+	newer := filepath.Join(recDir, "20261214_125707_鹿乃测试.flac")
+	_ = os.WriteFile(older, []byte("mp3"), 0o644)
+	time.Sleep(15 * time.Millisecond)
+	_ = os.WriteFile(newer, []byte("flac"), 0o644)
+
+	latest, err := findLocalAudioCandidate(root, "")
+	if err != nil || filepath.Base(latest) != "20261214_125707_鹿乃测试.flac" {
+		t.Fatalf("expected latest audio selected, got %q err=%v", latest, err)
+	}
+	matched, err := findLocalAudioCandidate(root, "鹿乃")
+	if err != nil || matched != newer {
+		t.Fatalf("expected fuzzy match for 鹿乃, got %q err=%v", matched, err)
+	}
+}

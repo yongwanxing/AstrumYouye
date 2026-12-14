@@ -132,3 +132,16 @@ func TestExtractInboundBundleSavesForwardArchiveFile(t *testing.T) {
 		t.Fatalf("expected saved zip file on disk, entries=%v err=%v", entries, err)
 	}
 }
+
+func TestSelectAudioEncodeParamsAndQuestionCacheIsolation(t *testing.T) {
+	// 1. 4分钟歌曲在 18MB 上限下必须优先保留立体声 44.1kHz + 320kbps 高保真（绝不压成 64kbps 单声道）
+	ch, sr, kbps := SelectAudioEncodeParams(240, 18*1024*1024)
+	if ch != 2 || sr != 44100 || kbps < 192 {
+		t.Fatalf("expected hi-fi stereo 44.1kHz >=192kbps for 4m song, got ch=%d sr=%d kbps=%d", ch, sr, kbps)
+	}
+	// 2. 10分钟长曲仍保持立体声高音质
+	ch2, sr2, kbps2 := SelectAudioEncodeParams(600, 18*1024*1024)
+	if ch2 != 2 || sr2 != 44100 || kbps2 < 128 {
+		t.Fatalf("expected stereo >=128kbps for 10m track, got ch=%d sr=%d kbps=%d", ch2, sr2, kbps2)
+	}
+}

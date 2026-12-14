@@ -2,13 +2,16 @@ package webui
 
 import (
 	"context"
+	"crypto/md5"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
 	"log"
 	"math"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,6 +29,7 @@ import (
 	"AstrumYouye/internal/llm"
 	"AstrumYouye/internal/logger"
 	"AstrumYouye/internal/maid"
+	"AstrumYouye/internal/media"
 	"AstrumYouye/internal/memory"
 	"AstrumYouye/internal/pipeline"
 	"gopkg.in/yaml.v3"
@@ -85,13 +89,14 @@ type Deps struct {
 }
 
 type Server struct {
-	deps        Deps
-	auth        *AuthManager
-	startedAt   time.Time
-	mux         *http.ServeMux
-	configDirty bool
-	audioMu     sync.Mutex
-	audioFrames []map[string]any
+	deps          Deps
+	auth          *AuthManager
+	stickerVision *media.VisionFallbackAnalyzer
+	startedAt     time.Time
+	mux           *http.ServeMux
+	configDirty   bool
+	audioMu       sync.Mutex
+	audioFrames   []map[string]any
 }
 
 var themePresets = []map[string]any{
@@ -111,11 +116,16 @@ func NewServer(deps Deps) *Server {
 	if deps.Snapshots == nil {
 		deps.Snapshots = NewSnapshotStore(60)
 	}
+	var stickerVision *media.VisionFallbackAnalyzer
+	if deps.Config != nil {
+		stickerVision = media.NewVisionFallbackAnalyzer(deps.Config)
+	}
 	s := &Server{
-		deps:      deps,
-		auth:      NewAuthManager(deps.ConfigDir),
-		startedAt: time.Now(),
-		mux:       http.NewServeMux(),
+		deps:          deps,
+		auth:          NewAuthManager(deps.ConfigDir),
+		stickerVision: stickerVision,
+		startedAt:     time.Now(),
+		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -1385,7 +1395,7 @@ func (s *Server) handleStickers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	emo := strings.TrimSpace(r.URL.Query().Get("emotion"))
-	rows, err := s.deps.Memory.ListStickers(emo, 500)
+	rows, err := s.deps.Memory.ListStickers(emo, 2000)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -1457,15 +1467,17 @@ func (s *Server) handleStickerUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ID          string `json:"id"`
-		Emotion     string `json:"emotion"`
-		Description string `json:"description"`
+		ID             string   `json:"id"`
+		Emotion        string   `json:"emotion"`
+		Description    string   `json:"description"`
+		Tags           []string `json:"tags"`
+		UsageScenarios []string `json:"usage_scenarios"`
 	}
 	if err := readJSONBody(r, &req); err != nil || req.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid payload"})
 		return
 	}
-	if err := s.deps.Memory.UpdateSticker(req.ID, req.Emotion, req.Description); err != nil {
+	if err := s.deps.Memory.UpdateStickerMeta(req.ID, req.Emotion, req.Description, req.Tags, req.UsageScenarios, true); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -1496,47 +1508,145 @@ func (s *Server) handleStickerUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad request"})
 		return
 	}
-	if err := r.ParseMultipartForm(12 << 20); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "multipart parse failed"})
+	if err := r.ParseMultipartForm(64 << 20); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "解析上传表单失败"})
 		return
 	}
-	file, header, err := r.FormFile("file")
+	var fileHeaders []*multipart.FileHeader
+	if r.MultipartForm != nil {
+		fileHeaders = append(fileHeaders, r.MultipartForm.File["files"]...)
+		if len(fileHeaders) == 0 {
+			fileHeaders = append(fileHeaders, r.MultipartForm.File["file"]...)
+		}
+	}
+	if len(fileHeaders) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "没有收到文件（表单字段名 files）"})
+		return
+	}
+	const maxUploadFiles = 10
+	if len(fileHeaders) > maxUploadFiles {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("一次最多上传 %d 张", maxUploadFiles)})
+		return
+	}
+
+	manualEmo := strings.TrimSpace(r.FormValue("emotion"))
+	manualDesc := strings.TrimSpace(r.FormValue("description"))
+	_, _, allEmos := s.loadStickerEmotions()
+
+	results := make([]map[string]any, 0, len(fileHeaders))
+	okCount := 0
+	for _, hdr := range fileHeaders {
+		res := s.processUploadedSticker(r.Context(), hdr, manualEmo, manualDesc, allEmos)
+		if ok, _ := res["ok"].(bool); ok {
+			okCount++
+		}
+		results = append(results, res)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       okCount == len(results) && okCount > 0,
+		"ok_count": okCount,
+		"total":    len(results),
+		"results":  results,
+	})
+}
+
+func (s *Server) processUploadedSticker(ctx context.Context, hdr *multipart.FileHeader, manualEmo, manualDesc string, allEmos []string) map[string]any {
+	const maxStickerBytes = 10 << 20
+	fail := func(msg string) map[string]any {
+		return map[string]any{"ok": false, "filename": hdr.Filename, "error": msg}
+	}
+
+	f, err := hdr.Open()
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing file"})
-		return
+		return fail("打开上传文件失败：" + err.Error())
 	}
-	defer file.Close()
-	ext := strings.ToLower(filepath.Ext(header.Filename))
-	switch ext {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅支持 png/jpg/gif/webp 图片"})
-		return
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxStickerBytes+1))
+	if err != nil {
+		return fail("读取图片失败：" + err.Error())
 	}
-	data, err := io.ReadAll(io.LimitReader(file, 10<<20))
-	if err != nil || len(data) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取图片失败"})
-		return
+	if len(data) == 0 {
+		return fail("空文件")
 	}
-	emo := strings.TrimSpace(r.FormValue("emotion"))
+	if len(data) > maxStickerBytes {
+		return fail("图片超过 10MB")
+	}
+
+	ext, mimeType, ok := media.DetectStickerImageFormat(data, hdr.Filename)
+	if !ok {
+		return fail("仅支持 png/jpg/gif/webp 图片")
+	}
+
+	sum := md5.Sum(data)
+	md5Hex := hex.EncodeToString(sum[:])
+	relPath := filepath.ToSlash(filepath.Join("data", "stickers", md5Hex+ext))
+	absPath := filepath.Join(s.deps.ProjectRoot, filepath.FromSlash(relPath))
+
+	if existing, _ := s.deps.Memory.FindStickerByPath(relPath); existing != nil {
+		if _, statErr := os.Stat(absPath); statErr == nil {
+			return map[string]any{
+				"ok":           true,
+				"filename":     hdr.Filename,
+				"id":           existing.ID,
+				"path":         relPath,
+				"deduplicated": true,
+				"item":         s.stickerToPythonItem(*existing),
+			}
+		}
+	}
+
+	emo := manualEmo
+	desc := manualDesc
+	var tags, scenarios []string
+	if desc == "" {
+		if s.stickerVision == nil {
+			return fail("未初始化视觉打标服务")
+		}
+		vCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		analysis, aErr := s.stickerVision.AnalyzeStickerMeta(vCtx, data, mimeType, allEmos)
+		cancel()
+		if aErr != nil {
+			return fail("视觉打标失败：" + aErr.Error())
+		}
+		if emo == "" {
+			emo = analysis.Emotion
+		}
+		desc = analysis.Description
+		tags = analysis.Tags
+		scenarios = analysis.UsageScenarios
+	}
 	if emo == "" {
 		emo = "中性"
 	}
-	desc := strings.TrimSpace(r.FormValue("description"))
-	id := fmt.Sprintf("stk_%d", time.Now().UnixNano())
-	relPath := filepath.ToSlash(filepath.Join("data", "stickers", id+ext))
-	absPath := filepath.Join(s.deps.ProjectRoot, filepath.FromSlash(relPath))
-	_ = os.MkdirAll(filepath.Dir(absPath), 0o755)
+
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return fail("创建表情包目录失败：" + err.Error())
+	}
 	if err := os.WriteFile(absPath, data, 0o644); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-		return
+		return fail("保存图片失败：" + err.Error())
 	}
-	st := memory.StickerRecord{ID: id, Path: relPath, Emotion: emo, Description: desc, Source: "webui_upload"}
+
+	st := memory.StickerRecord{
+		ID:          "stk_" + md5Hex[:16],
+		Path:        relPath,
+		Emotion:     emo,
+		Description: desc,
+		Tags:        tags,
+		Scenarios:   scenarios,
+		Source:      "webui_upload",
+	}
 	if err := s.deps.Memory.UpsertSticker(st); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-		return
+		return fail("写入图库失败：" + err.Error())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "path": relPath, "item": s.stickerToPythonItem(st)})
+	log.Printf("[WebUI] 已上传表情包 %s (%s) → %s | %s", hdr.Filename, st.ID, st.Emotion, st.Description)
+	return map[string]any{
+		"ok":       true,
+		"filename": hdr.Filename,
+		"id":       st.ID,
+		"path":     relPath,
+		"item":     s.stickerToPythonItem(st),
+	}
 }
 
 func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {

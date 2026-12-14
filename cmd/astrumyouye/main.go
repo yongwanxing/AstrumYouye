@@ -359,15 +359,17 @@ func main() {
 				var tags []string
 				for idx, m := range batch {
 					hasRich := strings.Contains(string(m.RawSegments), `"image"`) ||
+						strings.Contains(string(m.RawSegments), `"file"`) ||
 						strings.Contains(string(m.RawSegments), `"reply"`) ||
 						strings.Contains(string(m.RawSegments), `"forward"`) ||
 						strings.Contains(m.RawText, "[CQ:image") ||
+						strings.Contains(m.RawText, "[CQ:file") ||
 						strings.Contains(m.RawText, "[CQ:reply") ||
 						strings.Contains(m.RawText, "[CQ:forward")
 					if !hasRich {
 						continue
 					}
-					b := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
+					b := media.ExtractInboundBundleLight(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
 					var sfx []string
 					if b.ExtraNote != "" {
 						sfx = append(sfx, b.ExtraNote)
@@ -420,6 +422,8 @@ func main() {
 			perMsgSuffix := make([]string, len(batch))
 			if !iceBreak {
 				activeRoute := llmClient.ActiveRoute()
+				turnQuestion := strings.TrimSpace(plainBatch)
+				seenMediaKeys := map[string]bool{}
 				for idx, m := range batch {
 					bundle := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
 					var sfx []string
@@ -446,14 +450,22 @@ func main() {
 					}
 					curImages = append(curImages, bundle.Images...)
 					for _, med := range bundle.Media {
-						desc, channel, err := visionAnalyzer.AnalyzeMedia(runCtx, med, activeRoute)
+						dedupKey := med.Kind + ":" + med.Path
+						if med.Path == "" {
+							dedupKey = fmt.Sprintf("%s:len=%d:mime=%s", med.Kind, len(med.Data), med.Mime)
+						}
+						if seenMediaKeys[dedupKey] {
+							continue // 同一批内原消息与引用消息指向同一音频/视频，绝不重复转码与二次解读
+						}
+						seenMediaKeys[dedupKey] = true
+						desc, channel, err := visionAnalyzer.AnalyzeMediaWithQuestion(runCtx, med, activeRoute, turnQuestion)
 						if err != nil {
 							log.Printf("[Media] [%s] %s 解析失败 (model=%s): %v", chatID, med.Kind, activeRoute.Model, err)
 							sfx = append(sfx, fmt.Sprintf("[收到%s，解析失败：%v]", med.Kind, err))
 						} else if desc != "" {
 							label := "视频内容解析"
 							if med.Kind == "audio" {
-								label = "语音内容解析"
+								label = "音频内容精听解析"
 							}
 							sfx = append(sfx, fmt.Sprintf("【%s（%s）】%s", label, channel, desc))
 							log.Printf("[Media] [%s] %s 解析成功 | 渠道=%s model=%s | %s", chatID, med.Kind, channel, activeRoute.Model, desc)

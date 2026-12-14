@@ -1963,6 +1963,9 @@ async function uploadStickers(fileList){
     if(d.ok){
       if(msg){msg.style.color="var(--ok)";msg.textContent=`已入库 ${d.ok_count}/${d.total} 张`}
       toast(`已入库 ${d.ok_count}/${d.total} 张表情包`,"ok");
+    }else if(!(d.results&&d.results.length)&&d.error){
+      if(msg){msg.style.color="var(--danger)";msg.textContent=`上传失败：${d.error}`}
+      toast(d.error,"err");
     }else{
       const fails=(d.results||[]).filter(x=>!x.ok).map(x=>`${x.filename}: ${x.error}`).join("；");
       if(msg){msg.style.color="var(--danger)";msg.textContent=`成功 ${d.ok_count||0}/${d.total||0} 张${fails?"，失败："+fails:""}`}

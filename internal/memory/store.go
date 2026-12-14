@@ -1324,6 +1324,23 @@ func (s *Store) MatchJargonHint(chatID, text string, maxPerTurn int, cooldownSec
 
 // --- 表情包元数据 ---
 
+func buildStickerEmbedDoc(st StickerRecord) string {
+	var parts []string
+	if d := strings.TrimSpace(st.Description); d != "" {
+		parts = append(parts, d)
+	}
+	if e := strings.TrimSpace(st.Emotion); e != "" {
+		parts = append(parts, "情绪："+e)
+	}
+	if len(st.Scenarios) > 0 {
+		parts = append(parts, "场景："+strings.Join(st.Scenarios, " "))
+	}
+	if len(st.Tags) > 0 {
+		parts = append(parts, "标签："+strings.Join(st.Tags, " "))
+	}
+	return strings.TrimSpace(strings.Join(parts, " | "))
+}
+
 func (s *Store) UpsertSticker(st StickerRecord) error {
 	if st.ID == "" {
 		st.ID = fmt.Sprintf("stk_%d", time.Now().UnixNano())
@@ -1336,10 +1353,12 @@ func (s *Store) UpsertSticker(st StickerRecord) error {
 		vecBytes = embed.EncodeVec(st.Embedding)
 		dim = len(st.Embedding)
 	} else if s.embedder != nil {
-		doc := strings.TrimSpace(st.Emotion + " " + st.Description + " " + strings.Join(st.Tags, " "))
-		if vec, err := s.embedder.Embed(doc); err == nil && len(vec) > 0 {
-			vecBytes = embed.EncodeVec(vec)
-			dim = len(vec)
+		doc := buildStickerEmbedDoc(st)
+		if doc != "" {
+			if vec, err := s.embedder.Embed(doc); err == nil && len(vec) > 0 {
+				vecBytes = embed.EncodeVec(vec)
+				dim = len(vec)
+			}
 		}
 	}
 	_, err := s.db.Exec(`
@@ -1351,6 +1370,31 @@ func (s *Store) UpsertSticker(st StickerRecord) error {
 			embedding=excluded.embedding, embed_dim=excluded.embed_dim
 	`, st.ID, st.Path, st.Emotion, st.Description, string(tagsB), string(scenB), st.Heat, vecBytes, dim, st.Source, time.Now().Unix())
 	return err
+}
+
+func (s *Store) FindStickerByPath(relPath string) (*StickerRecord, error) {
+	norm := strings.TrimSpace(relPath)
+	if norm == "" {
+		return nil, nil
+	}
+	var st StickerRecord
+	var tagsS, scenS string
+	var blob []byte
+	var dim int
+	err := s.db.QueryRow(`SELECT id, path, emotion, description, tags_json, scenarios_json, heat, embedding, embed_dim, source FROM stickers WHERE path = ? LIMIT 1`, norm).
+		Scan(&st.ID, &st.Path, &st.Emotion, &st.Description, &tagsS, &scenS, &st.Heat, &blob, &dim, &st.Source)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(tagsS), &st.Tags)
+	_ = json.Unmarshal([]byte(scenS), &st.Scenarios)
+	if dim > 0 && len(blob) == dim*4 {
+		st.Embedding = embed.DecodeVec(blob)
+	}
+	return &st, nil
 }
 
 func (s *Store) ListStickers(emotion string, limit int) ([]StickerRecord, error) {
@@ -1823,7 +1867,43 @@ func (s *Store) DeleteJargon(id int64) error {
 }
 
 func (s *Store) UpdateSticker(id, emotion, description string) error {
-	_, err := s.db.Exec(`UPDATE stickers SET emotion = ?, description = ? WHERE id = ?`, strings.TrimSpace(emotion), strings.TrimSpace(description), id)
+	return s.UpdateStickerMeta(id, emotion, description, nil, nil, false)
+}
+
+func (s *Store) UpdateStickerMeta(id, emotion, description string, tags, scenarios []string, replaceLabels bool) error {
+	var oldTagsS, oldScenS string
+	if !replaceLabels {
+		_ = s.db.QueryRow(`SELECT tags_json, scenarios_json FROM stickers WHERE id = ?`, id).Scan(&oldTagsS, &oldScenS)
+		_ = json.Unmarshal([]byte(oldTagsS), &tags)
+		_ = json.Unmarshal([]byte(oldScenS), &scenarios)
+	}
+	emo := strings.TrimSpace(emotion)
+	desc := strings.TrimSpace(description)
+	tagsB, _ := json.Marshal(tags)
+	scenB, _ := json.Marshal(scenarios)
+
+	if s.embedder != nil {
+		doc := buildStickerEmbedDoc(StickerRecord{
+			Emotion:     emo,
+			Description: desc,
+			Tags:        tags,
+			Scenarios:   scenarios,
+		})
+		if doc != "" {
+			if vec, err := s.embedder.Embed(doc); err == nil && len(vec) > 0 {
+				vecBytes := embed.EncodeVec(vec)
+				_, err = s.db.Exec(
+					`UPDATE stickers SET emotion = ?, description = ?, tags_json = ?, scenarios_json = ?, embedding = ?, embed_dim = ? WHERE id = ?`,
+					emo, desc, string(tagsB), string(scenB), vecBytes, len(vec), id,
+				)
+				return err
+			}
+		}
+	}
+	_, err := s.db.Exec(
+		`UPDATE stickers SET emotion = ?, description = ?, tags_json = ?, scenarios_json = ? WHERE id = ?`,
+		emo, desc, string(tagsB), string(scenB), id,
+	)
 	return err
 }
 

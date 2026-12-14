@@ -97,6 +97,19 @@ func saveReceivedFileToDisk(srcPath, origName string) (relPath string, sizeBytes
 		}
 		base = stem + ext
 	}
+	// 同名同体积文件若已落盘且不超过 2 小时则直接复用，避免重复引用同一大文件反复拷贝
+	if entries, rErr := os.ReadDir(dir); rErr == nil {
+		suffix := "_" + base
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			if e.IsDir() || !strings.HasSuffix(e.Name(), suffix) {
+				continue
+			}
+			if info, iErr := e.Info(); iErr == nil && info.Size() == st.Size() && time.Since(info.ModTime()) < 2*time.Hour {
+				return filepath.ToSlash(filepath.Join("output", "received_files", e.Name())), st.Size(), nil
+			}
+		}
+	}
 	destName := fmt.Sprintf("%s_%s", time.Now().Format("20060102_150405"), base)
 	destAbs := filepath.Join(dir, destName)
 	if _, statErr := os.Stat(destAbs); statErr == nil {
@@ -179,6 +192,33 @@ func ExtractInboundBundle(
 	rawSegs json.RawMessage,
 	maxImages int,
 	maxMediaMB int,
+) InboundBundle {
+	return extractInboundBundle(ctx, fetcher, groupID, rawText, rawSegs, maxImages, maxMediaMB, false)
+}
+
+// ExtractInboundBundleLight 用于群聊旁听静默记录：提取图片、引用、转发文本并把文件保存到 output/received_files/，
+// 但跳过重型音视频 ffmpeg 转码，避免跳过发言时浪费 CPU，也不与后续 inspect_audio 争抢资源。
+func ExtractInboundBundleLight(
+	ctx context.Context,
+	fetcher OneBotFetcher,
+	groupID int64,
+	rawText string,
+	rawSegs json.RawMessage,
+	maxImages int,
+	maxMediaMB int,
+) InboundBundle {
+	return extractInboundBundle(ctx, fetcher, groupID, rawText, rawSegs, maxImages, maxMediaMB, true)
+}
+
+func extractInboundBundle(
+	ctx context.Context,
+	fetcher OneBotFetcher,
+	groupID int64,
+	rawText string,
+	rawSegs json.RawMessage,
+	maxImages int,
+	maxMediaMB int,
+	skipAVTranscode bool,
 ) InboundBundle {
 	if maxImages <= 0 {
 		maxImages = 6
@@ -354,6 +394,10 @@ func ExtractInboundBundle(
 			})
 
 		case "video":
+			if skipAVTranscode {
+				notes = append(notes, "[收到群视频]")
+				continue
+			}
 			vPath, vMime, cleanup, ok := fetchSegmentToFile(ctx, videoClient, fetcher, groupID, seg.Data, maxVideoFetchBytes)
 			if !ok || vPath == "" {
 				notes = append(notes, "[收到视频，但 NapCat 未能拉取到视频文件数据或视频体积超过 120MB]")
@@ -376,6 +420,10 @@ func ExtractInboundBundle(
 			}
 
 		case "record":
+			if skipAVTranscode {
+				notes = append(notes, "[收到语音]")
+				continue
+			}
 			data, mime, ok := fetchSegmentBytes(ctx, client, fetcher, groupID, seg.Data, maxMediaBytes)
 			if !ok || len(data) == 0 {
 				notes = append(notes, "[收到语音，但未能拉取到音频文件]")
@@ -408,6 +456,10 @@ func ExtractInboundBundle(
 			}
 			switch ext {
 			case ".mp4", ".mov", ".webm", ".mkv", ".m4v":
+				if skipAVTranscode {
+					cleanup()
+					continue
+				}
 				res, err := CompressVideoFileForLLM(ctx, fPath, fMime, maxMediaBytes)
 				cleanup()
 				if err != nil {
@@ -419,13 +471,17 @@ func ExtractInboundBundle(
 					notes = append(notes, fmt.Sprintf("[提示：视频文件 %s 已压缩为 %s 轻量版，画面极小文字请勿猜测]", fname, res.ProfileLabel))
 				}
 			case ".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".amr":
-				data, rErr := readFileUpTo(fPath, maxMediaBytes*2)
-				cleanup()
-				if rErr == nil && len(data) > 0 {
-					if comp, cMime, err := prepareMediaForLLM(ctx, data, "audio", fMime, maxMediaBytes); err == nil {
-						bundle.Media = append(bundle.Media, MediaItem{Kind: "audio", Mime: cMime, Data: comp})
-					}
+				if skipAVTranscode {
+					cleanup()
+					continue
 				}
+				comp, cMime, err := PrepareAudioFileForLLM(ctx, fPath, fMime, maxMediaBytes)
+				cleanup()
+				if err != nil {
+					notes = append(notes, fmt.Sprintf("[收到音频文件 %s，转码失败：%v]", fname, err))
+					continue
+				}
+				bundle.Media = append(bundle.Media, MediaItem{Kind: "audio", Path: savedRel, Mime: cMime, Data: comp})
 			case ".png", ".jpg", ".jpeg", ".webp", ".gif":
 				data, rErr := readFileUpTo(fPath, 10<<20)
 				cleanup()
@@ -859,39 +915,15 @@ func prepareMediaForLLM(ctx context.Context, raw []byte, kind, mime string, maxB
 	}
 
 	// audio
-	if int64(len(raw)) <= maxBytes && (strings.Contains(mime, "mpeg") || strings.Contains(mime, "mp3") || strings.Contains(mime, "wav") || strings.Contains(mime, "ogg")) {
-		m := "audio/mp3"
-		if strings.Contains(mime, "wav") {
-			m = "audio/wav"
-		} else if strings.Contains(mime, "ogg") {
-			m = "audio/ogg"
-		}
-		return raw, m, nil
-	}
-	ffmpeg, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return raw, "audio/mp3", nil
-	}
 	tmpIn, err := os.CreateTemp("", "youye_aud_in_*")
 	if err != nil {
 		return nil, "", err
 	}
 	inPath := tmpIn.Name()
 	_, _ = tmpIn.Write(raw)
-	tmpIn.Close()
+	_ = tmpIn.Close()
 	defer os.Remove(inPath)
-	outPath := inPath + ".mp3"
-	defer os.Remove(outPath)
-
-	tctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(tctx, ffmpeg, "-y", "-v", "error", "-i", inPath,
-		"-vn", "-ac", "1", "-ar", "22050", "-b:a", "64k", outPath)
-	if err := cmd.Run(); err != nil {
-		return nil, "", err
-	}
-	out, err := os.ReadFile(outPath)
-	return out, "audio/mp3", err
+	return PrepareAudioFileForLLM(ctx, inPath, mime, maxBytes)
 }
 
 type cachedMedia struct {
@@ -917,7 +949,7 @@ type VisionFallbackAnalyzer struct {
 func NewVisionFallbackAnalyzer(cfg *config.Config) *VisionFallbackAnalyzer {
 	return &VisionFallbackAnalyzer{
 		cfg:        cfg,
-		client:     &http.Client{Timeout: 60 * time.Second},
+		client:     &http.Client{Timeout: 120 * time.Second},
 		cache:      map[string]string{},
 		mediaCache: map[string]cachedMedia{},
 	}
@@ -1006,19 +1038,32 @@ func (a *VisionFallbackAnalyzer) AnalyzeNativeMedia(ctx context.Context, item Me
 	return text, err
 }
 
-// AnalyzeMedia 按当前激活模型线路执行 3 层音视频解析瀑布流，并返回命中的渠道标签：
-// 1. Gemini原生(v1beta)：v1beta/models/{model}:generateContent (inline_data)
-// 2. OpenAI原生兼容：/v1/chat/completions 多模态格式（网关未开放 v1beta 时自动兼容）
-// 3. ffmpeg抽帧兜底：备线（如 DeepSeek）或原生均不可用时，视频抽 4 帧给视觉模型
+// AnalyzeMedia 按当前激活模型线路执行 3 层音视频解析瀑布流，并返回命中的渠道标签。
 func (a *VisionFallbackAnalyzer) AnalyzeMedia(ctx context.Context, item MediaItem, route config.ModelRoute) (string, string, error) {
+	return a.AnalyzeMediaWithQuestion(ctx, item, route, "")
+}
+
+// AnalyzeMediaWithQuestion 结合当前群友/主人的具体提问（如“最后一句是不是有处理”）按 3 层瀑布流精准解析音频或视频：
+// - 问题不同时不复用旧通用概要缓存，避免二次追问返回“日语女声唱歌”之类的敷衍旧缓存；
+// - 针对歌曲/混音作品重点关注段落变化、尾音混响/延迟/滤波效果、人声与伴奏细节。
+func (a *VisionFallbackAnalyzer) AnalyzeMediaWithQuestion(ctx context.Context, item MediaItem, route config.ModelRoute, userQuestion string) (string, string, error) {
 	kind := strings.ToLower(strings.TrimSpace(item.Kind))
 	nativeSupported := (kind == "video" && route.Capabilities.NativeVideo) || (kind == "audio" && route.Capabilities.NativeAudio)
+	q := strings.TrimSpace(userQuestion)
+	if r := []rune(q); len(r) > 200 {
+		q = string(r[:200])
+	}
 	sum := sha256.Sum256(item.Data)
+	qHash := ""
+	if q != "" {
+		qh := sha256.Sum256([]byte(q))
+		qHash = ":" + hex.EncodeToString(qh[:6])
+	}
 	modeKey := "fallback"
 	if nativeSupported {
 		modeKey = "native:" + route.Model
 	}
-	ck := modeKey + ":" + kind + ":" + hex.EncodeToString(sum[:10])
+	ck := modeKey + ":" + kind + ":" + hex.EncodeToString(sum[:10]) + qHash
 	a.mu.RLock()
 	if hit, ok := a.mediaCache[ck]; ok && hit.Text != "" {
 		a.mu.RUnlock()
@@ -1051,9 +1096,27 @@ func (a *VisionFallbackAnalyzer) AnalyzeMedia(ctx context.Context, item MediaIte
 		return text, "非原生语音", err
 	}
 
-	prompt := "请仔细看这段视频（含画面与声音），用简洁客观的中文概括：1)画面主体、动作与变化；2)听清的对白、歌词或画面文字（没听清别编）；3)背景音或语气氛围。总计120字以内。"
-	if kind == "audio" {
-		prompt = "请仔细听这段音频，用简洁客观的中文说明：1)是说话、唱歌还是音乐；2)听清的说话内容或歌词（没听清别编）；3)声音语气与背景音。总计100字以内。"
+	var prompt string
+	switch kind {
+	case "audio":
+		if q != "" {
+			prompt = fmt.Sprintf(
+				"请认真、完整地聆听这段音频，重点回答用户的提问：「%s」。\n"+
+					"如果是歌曲或混音作品，请不要只概括成一句话，而是重点关注用户提到的位置（尤其是结尾/最后一句或指定段落）有没有明显混音与人声处理（如延迟 Delay/回声、大混响 Reverb、电话/Radio 带通滤波、Auto-Tune/电音修音、失真、淡出/切干、和声叠轨等），同时简要描述歌曲风格、演唱情绪与乐器编排（200~350字）。如果听不清或不能确定细节请如实说明，绝不编造。",
+				q,
+			)
+		} else {
+			prompt = "请完整聆听这段音频并用中文详细但客观地描述（约180~280字，不要用一两句话敷衍）：1) 类型是人声说话、歌曲还是纯器乐；2) 若是说话/唱歌，写出听清的核心内容/语言/歌词情绪、唱腔咬字与风格；3) 若是歌曲，说明主要配器、全曲段落变化以及整体混音听感（如声场、人声混响/延迟、结尾收尾方式）。没听清的部分绝不编造。"
+		}
+	default:
+		if q != "" {
+			prompt = fmt.Sprintf(
+				"请仔细看并听这段视频（含完整画面与音轨），重点回答用户提问：「%s」。说明画面主体变化、字幕或语音歌词细节以及音频氛围（200~350字），没看清/没听清请如实说明。",
+				q,
+			)
+		} else {
+			prompt = "请仔细看这段视频（含画面与声音），用客观中文描述（约180~250字）：1) 画面主体、动作与分镜变化；2) 听清的对白、歌声/歌词或画面文字（没听清别编）；3) 背景音乐或语气氛围。"
+		}
 	}
 
 	// Tier 1: Gemini 原生 v1beta inline_data
@@ -1083,13 +1146,93 @@ func (a *VisionFallbackAnalyzer) AnalyzeMedia(ctx context.Context, item MediaIte
 	return "", "原生失败", fmt.Errorf("v1beta=%v; openai=%v", v1Err, oaiErr)
 }
 
+// AudioCompareEntry 表示同场 A/B 对比听音中的其中一段音频。
+type AudioCompareEntry struct {
+	Label string
+	Mime  string
+	Data  []byte
+}
+
+// AnalyzeAudioCompare 将多段音频（如 A 版与 B 版混音）在同一次多模态请求中并行送听，实现真正 A/B 盲听级对比。
+func (a *VisionFallbackAnalyzer) AnalyzeAudioCompare(ctx context.Context, entries []AudioCompareEntry, route config.ModelRoute, question string) (string, string, error) {
+	if len(entries) == 0 {
+		return "", "", fmt.Errorf("未提供可对比的音频")
+	}
+	if !route.Capabilities.NativeAudio {
+		return "", "", fmt.Errorf("当前激活模型 %s 不支持原生多音频输入对比", route.Model)
+	}
+	var labelDesc []string
+	for i, e := range entries {
+		labelDesc = append(labelDesc, fmt.Sprintf("第 %d 段音频=%s", i+1, e.Label))
+	}
+	q := strings.TrimSpace(question)
+	if q == "" {
+		q = "请从人声位置、伴奏比例、高低频平衡、声场/混响与母带响度等方面详细对比这两段音频的异同与优劣。"
+	}
+	prompt := fmt.Sprintf(
+		"以下是同一场 A/B 对比的 %d 段音频（按顺序依次为：%s）。\n请认真对比细听并直接回答提问：「%s」。\n要求：逐项对比差异（人声清晰度与贴耳度、齿音与高频毛刺、伴奏掩蔽程度、延迟/混响空间感、低频下潜与整体响度），指出哪一版更优或各自还要调整哪里（250~450字）。未听清处绝不编造。",
+		len(entries), strings.Join(labelDesc, "；"), q,
+	)
+
+	var v1Parts []map[string]any
+	var oaiParts []map[string]any
+	oaiParts = append(oaiParts, map[string]any{"type": "text", "text": prompt})
+	for i, e := range entries {
+		b64 := base64.StdEncoding.EncodeToString(e.Data)
+		v1Parts = append(v1Parts, map[string]any{"text": fmt.Sprintf("【音频 %c：%s】", 'A'+i, e.Label)})
+		v1Parts = append(v1Parts, map[string]any{
+			"inline_data": map[string]any{"mime_type": e.Mime, "data": b64},
+		})
+		lowM := strings.ToLower(e.Mime)
+		shortFmt := "mp3"
+		switch {
+		case strings.Contains(lowM, "wav"):
+			shortFmt = "wav"
+		case strings.Contains(lowM, "flac"):
+			shortFmt = "flac"
+		case strings.Contains(lowM, "ogg"):
+			shortFmt = "ogg"
+		case strings.Contains(lowM, "aac"):
+			shortFmt = "aac"
+		case strings.Contains(lowM, "mp4"), strings.Contains(lowM, "m4a"):
+			shortFmt = "mp4"
+		}
+		oaiParts = append(oaiParts, map[string]any{"type": "text", "text": fmt.Sprintf("【音频 %c：%s】", 'A'+i, e.Label)})
+		oaiParts = append(oaiParts, map[string]any{
+			"type": "input_audio",
+			"input_audio": map[string]any{"data": b64, "format": shortFmt},
+		})
+	}
+	v1Parts = append(v1Parts, map[string]any{"text": prompt})
+
+	text, v1Err := callGeminiV1BetaParts(ctx, a.client, route.BaseURL, route.APIKey, route.Model, v1Parts)
+	if v1Err == nil && strings.TrimSpace(text) != "" {
+		return text, "Gemini原生多轨对比(v1beta)", nil
+	}
+	oaiText, oaiErr := callOpenAIParts(ctx, a.client, route.BaseURL, route.APIKey, route.Model, oaiParts)
+	if oaiErr == nil && strings.TrimSpace(oaiText) != "" {
+		return oaiText, "OpenAI原生多轨对比", nil
+	}
+	return "", "对比失败", fmt.Errorf("v1beta=%v; openai=%v", v1Err, oaiErr)
+}
+
 func callOpenAINativeMedia(ctx context.Context, client *http.Client, baseURL, apiKey, model, kind, mime string, data []byte, prompt string) (string, error) {
 	b64 := base64.StdEncoding.EncodeToString(data)
 	var mediaBlock map[string]any
 	if kind == "audio" {
+		lowM := strings.ToLower(mime)
 		shortFmt := "mp3"
-		if strings.Contains(strings.ToLower(mime), "wav") {
+		switch {
+		case strings.Contains(lowM, "wav"):
 			shortFmt = "wav"
+		case strings.Contains(lowM, "flac"):
+			shortFmt = "flac"
+		case strings.Contains(lowM, "ogg"):
+			shortFmt = "ogg"
+		case strings.Contains(lowM, "aac"):
+			shortFmt = "aac"
+		case strings.Contains(lowM, "mp4"), strings.Contains(lowM, "m4a"):
+			shortFmt = "mp4"
 		}
 		mediaBlock = map[string]any{
 			"type": "input_audio",
@@ -1109,17 +1252,21 @@ func callOpenAINativeMedia(ctx context.Context, client *http.Client, baseURL, ap
 			},
 		}
 	}
+	return callOpenAIParts(ctx, client, baseURL, apiKey, model, []map[string]any{
+		{"type": "text", "text": prompt},
+		mediaBlock,
+	})
+}
+
+func callOpenAIParts(ctx context.Context, client *http.Client, baseURL, apiKey, model string, content []map[string]any) (string, error) {
 	payload := map[string]any{
 		"model":       model,
 		"temperature": 0.2,
-		"max_tokens":  600,
+		"max_tokens":  900,
 		"messages": []map[string]any{
 			{
-				"role": "user",
-				"content": []map[string]any{
-					{"type": "text", "text": prompt},
-					mediaBlock,
-				},
+				"role":    "user",
+				"content": content,
 			},
 		},
 	}
@@ -1159,21 +1306,29 @@ func callOpenAINativeMedia(ctx context.Context, client *http.Client, baseURL, ap
 }
 
 func callGeminiV1BetaInline(ctx context.Context, client *http.Client, baseURL, apiKey, model, mime string, data []byte, prompt string) (string, error) {
+	return callGeminiV1BetaParts(ctx, client, baseURL, apiKey, model, []map[string]any{
+		{"inline_data": map[string]any{
+			"mime_type": mime,
+			"data":      base64.StdEncoding.EncodeToString(data),
+		}},
+		{"text": prompt},
+	})
+}
+
+func callGeminiV1BetaParts(ctx context.Context, client *http.Client, baseURL, apiKey, model string, parts []map[string]any) (string, error) {
 	root := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	root = strings.TrimSuffix(root, "/v1")
 	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", root, model)
 	payload := map[string]any{
 		"contents": []map[string]any{
 			{
-				"role": "user",
-				"parts": []map[string]any{
-					{"inline_data": map[string]any{
-						"mime_type": mime,
-						"data":      base64.StdEncoding.EncodeToString(data),
-					}},
-					{"text": prompt},
-				},
+				"role":  "user",
+				"parts": parts,
 			},
+		},
+		"generationConfig": map[string]any{
+			"temperature":     0.2,
+			"maxOutputTokens": 1200,
 		},
 	}
 	body, _ := json.Marshal(payload)
@@ -1199,7 +1354,8 @@ func callGeminiV1BetaInline(ctx context.Context, client *http.Client, baseURL, a
 		Candidates []struct {
 			Content struct {
 				Parts []struct {
-					Text string `json:"text"`
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
@@ -1207,13 +1363,20 @@ func callGeminiV1BetaInline(ctx context.Context, client *http.Client, baseURL, a
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&parsed); err != nil {
 		return "", err
 	}
-	var out []string
+	var out, thoughtFallback []string
 	if len(parsed.Candidates) > 0 {
 		for _, p := range parsed.Candidates[0].Content.Parts {
 			if t := strings.TrimSpace(p.Text); t != "" {
-				out = append(out, t)
+				if p.Thought {
+					thoughtFallback = append(thoughtFallback, t)
+				} else {
+					out = append(out, t)
+				}
 			}
 		}
+	}
+	if len(out) == 0 {
+		out = thoughtFallback
 	}
 	if len(out) == 0 {
 		return "", fmt.Errorf("empty v1beta response")

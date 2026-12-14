@@ -15,7 +15,10 @@ import (
 	"AstrumYouye/internal/config"
 	"AstrumYouye/internal/llm"
 	"AstrumYouye/internal/maid"
+	"AstrumYouye/internal/memory"
 	"AstrumYouye/internal/pipeline"
+	"io"
+	"mime/multipart"
 )
 
 func newTestServer(t *testing.T) (*Server, *config.Config, string) {
@@ -183,5 +186,136 @@ func TestWebUIModelSwitchRedactionAndSandbox(t *testing.T) {
 	srv.Handler().ServeHTTP(recIcon, httptest.NewRequest(http.MethodGet, "/icon.svg", nil))
 	if recIcon.Code != http.StatusOK || !strings.Contains(recIcon.Body.String(), "<svg") {
 		t.Fatalf("icon.svg failed: %d", recIcon.Code)
+	}
+}
+
+func TestWebUIStickerUploadAndMetadataUpdate(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "configs")
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.WriteFile(filepath.Join(cfgDir, "webui.json"), []byte(`{"username":"astrbot","password":"secret123","session_ttl":3600}`), 0o600)
+
+	visionCalls := 0
+	mockVision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		visionCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"content": "```json\n{\"description\":\"黑发小恶魔捂嘴偷笑眨眼\",\"emotion\":\"开心\",\"usage_scenarios\":[\"吃瓜看戏\",\"调侃群友\"],\"tags\":[\"小恶魔\",\"偷笑\"]}\n```",
+					},
+				},
+			},
+		})
+	}))
+	defer mockVision.Close()
+
+	cfg := config.Default()
+	cfg.API.ImageProcessURL = mockVision.URL + "/v1"
+	cfg.API.ImageProcessAPIKey = "sk-vision-test"
+	cfg.Model.Vision = "mock-vision"
+
+	mem, err := memory.Open(filepath.Join(tmp, "memory.db"), nil)
+	if err != nil {
+		t.Fatalf("open memory: %v", err)
+	}
+	defer mem.Close()
+
+	srv := NewServer(Deps{
+		Config:      cfg,
+		ConfigPath:  filepath.Join(cfgDir, "config.yaml"),
+		ConfigDir:   cfgDir,
+		ProjectRoot: tmp,
+		Memory:      mem,
+	})
+	cookie := loginCookie(t, srv)
+
+	// 最小合法 1x1 PNG 魔数与头（供 DetectContentType 识别为 image/png）
+	pngBytes := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+		0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+		0xAE, 0x42, 0x60, 0x82,
+	}
+
+	buildUploadReq := func(files map[string][]byte) *http.Request {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		for name, content := range files {
+			fw, wErr := mw.CreateFormFile("files", name)
+			if wErr != nil {
+				t.Fatal(wErr)
+			}
+			_, _ = io.Copy(fw, bytes.NewReader(content))
+		}
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/stickers/upload", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.AddCookie(cookie)
+		return req
+	}
+
+	// 1. 一次传两张（1张合法 PNG + 1张非法伪装图片），验证部分成功与精确报告
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, buildUploadReq(map[string][]byte{
+		"smile.png": pngBytes,
+		"fake.png":  []byte("not an image at all"),
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload failed status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var upResp struct {
+		OK      bool             `json:"ok"`
+		OKCount int              `json:"ok_count"`
+		Total   int              `json:"total"`
+		Results []map[string]any `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &upResp); err != nil {
+		t.Fatal(err)
+	}
+	if upResp.OK || upResp.Total != 2 || upResp.OKCount != 1 || visionCalls != 1 {
+		t.Fatalf("unexpected mixed upload result: %+v visionCalls=%d", upResp, visionCalls)
+	}
+
+	// 2. 相同图片再传一次，验证 MD5 去重与全成功 ok=true（不再触发视觉接口）
+	recDup := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDup, buildUploadReq(map[string][]byte{
+		"smile_again.png": pngBytes,
+	}))
+	if recDup.Code != http.StatusOK {
+		t.Fatalf("dup upload failed: %d %s", recDup.Code, recDup.Body.String())
+	}
+	var dupResp struct {
+		OK      bool `json:"ok"`
+		OKCount int  `json:"ok_count"`
+		Total   int  `json:"total"`
+	}
+	_ = json.Unmarshal(recDup.Body.Bytes(), &dupResp)
+	if !dupResp.OK || dupResp.OKCount != 1 || dupResp.Total != 1 || visionCalls != 1 {
+		t.Fatalf("expected deduplicated ok without extra vision call: %+v visionCalls=%d", dupResp, visionCalls)
+	}
+
+	// 3. 查询并修改 tags + usage_scenarios 后持久化验证
+	rows, err := mem.ListStickers("all", 20)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected 1 sticker in store, got %v len=%d", err, len(rows))
+	}
+	if rows[0].Emotion != "开心" || rows[0].Description != "黑发小恶魔捂嘴偷笑眨眼" {
+		t.Fatalf("unexpected tagged sticker: %+v", rows[0])
+	}
+	updBody := bytes.NewBufferString(`{"id":"` + rows[0].ID + `","emotion":"撒娇","description":"手动修正描述","tags":["新标签"],"usage_scenarios":["新场景"]}`)
+	reqUpd := httptest.NewRequest(http.MethodPost, "/api/stickers/update", updBody)
+	reqUpd.AddCookie(cookie)
+	recUpd := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recUpd, reqUpd)
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("update failed: %d %s", recUpd.Code, recUpd.Body.String())
+	}
+	rows2, _ := mem.ListStickers("all", 20)
+	if len(rows2) != 1 || rows2[0].Emotion != "撒娇" || len(rows2[0].Tags) != 1 || rows2[0].Tags[0] != "新标签" || len(rows2[0].Scenarios) != 1 || rows2[0].Scenarios[0] != "新场景" {
+		t.Fatalf("sticker metadata update not persisted: %+v", rows2)
 	}
 }

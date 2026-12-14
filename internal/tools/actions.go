@@ -632,6 +632,8 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 			return ToolResult{Success: true, Content: txt}
 		},
 	})
+
+	registerAudioInspectTool(reg, deps)
 }
 
 var allowedSendFileRoots = []string{
