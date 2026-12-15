@@ -118,7 +118,7 @@ func (m *Manager) EntityBoundary() string {
 func (m *Manager) MaidSetting() string {
 	return "\n## 【附属实体：小女仆】\n" +
 		"- **身份定位**：小女仆是你的后台工具助手，适合处理耗时、需要写/运行代码或整理资料的重型任务。\n" +
-		"- **调用方式**：需要时使用 toolcall 工具 `delegate_to_maid`。\n" +
+		"- **调用方式**：需要时使用 toolcall 工具 `maid`（`action=\"delegate\"` 派单，`action=\"status\"` 查进度）。\n" +
 		"- **信息反馈**：你会自动收到她的汇报，如果没收到汇报就是还没完成或者任务中断，不用多次下发任务。\n"
 }
 
@@ -169,8 +169,8 @@ func (m *Manager) RulesAndToolsGuide(mode string) string {
 
 	return "【工具与纪律】\n" +
 		loadedLine +
-		"- **查证与记忆**：查日记 `search_diary`；记约定 `update_notebook`；记群友细节或存自设/人设参考图用 `remember_user_profile`（存图必须传 `persona_image=\"[img:XXX]\"` 才会真正入库图库）；记群黑话 `record_group_jargon`；查群友/艾特 `list_group_members`/`at_group_member`；看群友或好友的高清 QQ 头像画面与最新个性签名用 `inspect_qq_profile`；细听音频/混音：本轮若已自动附带【音频内容精听解析】且能回答则直接答；当主人后续追问之前那首歌、要严谨评价混音优缺点、问尾音/特定时间段处理、或要求对比两版音频(`compare_file`)时，必须调 `inspect_audio` 重新细听再答，严禁拿旧记忆脑补；戳人 `poke_user`；撤回自己刚发的消息 `recall_my_message`；查 GitHub `github_search`；查网页/新闻 `search_web`/`open_webpage`/`web_browser`；解析抖音/小红书/B站/快手/微博等短视频或图文分享链接优先用 `parse_video_link`；点歌 `kg_search`/`kg_download`/`ncm_search`；画图 `generate_image`（画群友自设传 `target_user`，参考图传 `[img:XXX]`，说了要画必须当轮立刻调用）；发图/文件 `send_qq_file`；长内容手账卡片 `send_markdown_card`；天气/车票/地图/空间/提醒/切模型用对应工具；主人授权单条命令直接用 `run_bash`。\n" +
-		"- **小女仆铁律**：仅多轮写代码/编译/大工程才调 `delegate_to_maid`（当轮立刻调用，查进度先调 `maid_task_status`），搜资料/点歌/画图/发文件全部自己做。\n" +
+		"- **查证与记忆**：查日记 `search_diary`；记约定 `update_notebook`；记群友细节或存自设/人设参考图用 `remember_user_profile`（存图必须传 `persona_image=\"[img:XXX]\"` 才会真正入库图库）；查群友/艾特 `list_group_members`/`at_group_member`；看群友或好友的高清 QQ 头像画面与最新个性签名用 `inspect_qq_profile`；细听音频/混音：本轮若已自动附带【音频内容精听解析】且能回答则直接答；当主人后续追问之前那首歌、要严谨评价混音优缺点、问尾音/特定时间段处理、或要求对比两版音频(`compare_file`)时，必须调 `inspect_audio` 重新细听再答，严禁拿旧记忆脑补；戳人 `poke_user`；撤回自己刚发的消息 `recall_my_message`；查 GitHub `github_search`；查网页/天气/新闻/地点 `search_web`；打开链接或操作无头浏览器/截网页图用 `open_webpage`；解析抖音/小红书/B站/快手/微博等短视频或图文分享链接优先用 `parse_video_link`；点歌/查歌词用 `music`（支持酷狗 `kugou` 默认与网易云 `netease`）；QQ 空间看动态/点赞/评论/发说说用 `qzone`；画图 `generate_image`（画群友自设传 `target_user`，参考图传 `[img:XXX]`，说了要画必须当轮立刻调用）；发图/文件 `send_qq_file`；长内容手账卡片 `send_markdown_card`；定时提醒 `set_reminder`；查主人电脑在线/窗口状态 `get_master_status`；名片点赞 `send_like`；切模型 `switch_model`；主人授权单条命令直接用 `run_bash`。\n" +
+		"- **小女仆铁律**：仅多轮写代码/编译/大工程才调 `maid`（`action=\"delegate\"` 当轮立刻派单，`action=\"status\"` 查进度），搜资料/点歌/画图/发文件全部自己做。\n" +
 		"- **正文与事实**：正文只写对人说的话，不写工具排查或内心独白；回忆与档案仅作参考，与眼前发言冲突时以眼前发言为准，没搜到日记就说记不清，不编造。" +
 		skipRule
 }

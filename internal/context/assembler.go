@@ -14,6 +14,7 @@ import (
 
 const (
 	DefaultHistoryTokenBudget  = 8000
+	DefaultHistoryMaxMsgs      = 96
 	DefaultHistoryLowWatermark = 0.65
 	MaxPersistedToolChars      = 360
 )
@@ -76,6 +77,7 @@ type TurnImageRefs struct {
 // 3. messages[N] 末尾 user，用 <background_reference> 与 <current_message> 隔离动态背景。
 type Assembler struct {
 	Budget       int
+	MaxMsgs      int
 	LowWatermark float64
 
 	mu      sync.Mutex
@@ -91,6 +93,7 @@ func NewAssembler(budget int, lowWatermark float64) *Assembler {
 	}
 	return &Assembler{
 		Budget:       budget,
+		MaxMsgs:      DefaultHistoryMaxMsgs,
 		LowWatermark: lowWatermark,
 		anchors:      map[string]string{},
 	}
@@ -185,7 +188,7 @@ func entrySig(m llm.ChatMessage) string {
 }
 
 func (a *Assembler) anchoredWindowStart(chatID string, msgs []llm.ChatMessage) int {
-	if a.Budget <= 0 || len(msgs) == 0 {
+	if len(msgs) == 0 || (a.Budget <= 0 && a.MaxMsgs <= 0) {
 		return 0
 	}
 	costs := make([]int, len(msgs))
@@ -196,13 +199,18 @@ func (a *Assembler) anchoredWindowStart(chatID string, msgs []llm.ChatMessage) i
 		total += costs[i]
 	}
 
+	overBudget := func(tok, count int) bool {
+		if a.Budget > 0 && tok > a.Budget {
+			return true
+		}
+		if a.MaxMsgs > 0 && count > a.MaxMsgs {
+			return true
+		}
+		return false
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	if total <= a.Budget {
-		delete(a.anchors, chatID)
-		return 0
-	}
 
 	if anchor, ok := a.anchors[chatID]; ok {
 		for i, m := range msgs {
@@ -211,7 +219,7 @@ func (a *Assembler) anchoredWindowStart(chatID string, msgs []llm.ChatMessage) i
 				for _, c := range costs[i:] {
 					sub += c
 				}
-				if sub <= a.Budget {
+				if !overBudget(sub, len(msgs)-i) {
 					return i
 				}
 				break
@@ -219,17 +227,34 @@ func (a *Assembler) anchoredWindowStart(chatID string, msgs []llm.ChatMessage) i
 		}
 	}
 
-	target := int(float64(a.Budget) * a.LowWatermark)
-	if target < 1 {
-		target = 1
+	if !overBudget(total, len(msgs)) {
+		a.anchors[chatID] = entrySig(msgs[0])
+		return 0
 	}
+
+	targetTokens := int(float64(a.Budget) * a.LowWatermark)
+	if a.Budget > 0 && targetTokens < 1 {
+		targetTokens = 1
+	}
+	targetMsgs := int(float64(a.MaxMsgs) * a.LowWatermark)
+	if a.MaxMsgs > 0 && targetMsgs < 1 {
+		targetMsgs = 1
+	}
+
 	startIdx := len(msgs) - 1
-	used := 0
+	usedTokens := 0
+	usedMsgs := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if i < len(msgs)-1 && used+costs[i] > target {
-			break
+		if i < len(msgs)-1 {
+			if a.Budget > 0 && usedTokens+costs[i] > targetTokens {
+				break
+			}
+			if a.MaxMsgs > 0 && usedMsgs+1 > targetMsgs {
+				break
+			}
 		}
-		used += costs[i]
+		usedTokens += costs[i]
+		usedMsgs++
 		startIdx = i
 	}
 	if startIdx < len(msgs) {

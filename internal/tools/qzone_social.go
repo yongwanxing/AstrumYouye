@@ -443,187 +443,216 @@ func QZoneCommentMood(ctx context.Context, gw *gateway.OneBotGateway, cfg *confi
 }
 
 func registerQZoneSocialTools(reg *Registry, deps ActionDeps) {
-	// 1. qzone_read_feeds：查看自己说说与评论 或 浏览好友空间动态
 	reg.Register(Spec{
-		Name:        "qzone_read_feeds",
-		Description: "浏览 QQ 空间动态：target=friends 查看好友最新动态（返回发帖人 QQ、昵称、动态 key 与内容），target=mine 查看自己最近的说说以及大家的评论。",
+		Name:        "qzone",
+		Description: "QQ 空间统一互动工具：action=read_feeds 查看好友/自己说说，action=like 给说说点赞，action=comment 评论/回复说说，action=publish 发布纯文本或带图说说（image_paths 支持 [img:XXX]）。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"target": map[string]any{"type": "string", "enum": []string{"friends", "mine"}, "description": "friends=看好友空间动态，mine=看自己说说和评论"},
-				"limit":  map[string]any{"type": "integer", "description": "查看条数，默认 8，上限 15"},
+				"action": map[string]any{
+					"type":        "string",
+					"enum":        []string{"read_feeds", "like", "comment", "publish"},
+					"description": "操作类型：read_feeds(看动态)、like(点赞)、comment(评论/回复)、publish(发说说)",
+				},
+				"target":      map[string]any{"type": "string", "enum": []string{"friends", "mine"}, "description": "action=read_feeds 时使用：friends=好友动态（默认），mine=自己说说和评论"},
+				"limit":       map[string]any{"type": "integer", "description": "action=read_feeds 查看条数，默认 8，上限 15"},
+				"target_uin":  map[string]any{"type": "string", "description": "action=like/comment 时必填：动态作者 QQ 号（主人可填「主人」）"},
+				"mood_id":     map[string]any{"type": "string", "description": "action=like/comment 可选：动态 key/tid；留空则自动找最新一条"},
+				"content":     map[string]any{"type": "string", "description": "action=comment/publish 时必填：评论或说说正文"},
+				"visible":     map[string]any{"type": "integer", "description": "action=publish 可选：1=公开（默认），4=仅自己可见"},
+				"image_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "action=publish 可选：附图路径或 [img:XXX] 索引列表"},
 			},
-			"required": []string{"target"},
+			"required": []string{"action"},
 		},
 		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
-			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				return ToolResult{Success: true, Content: "（沙盒模式无法读取真实 QQ 空间动态）"}
-			}
 			var args struct {
-				Target string `json:"target"`
-				Limit  int    `json:"limit"`
+				Action     string   `json:"action"`
+				Target     string   `json:"target"`
+				Limit      int      `json:"limit"`
+				TargetUin  any      `json:"target_uin"`
+				MoodID     string   `json:"mood_id"`
+				MoodKey    string   `json:"mood_key"`
+				MoodTid    string   `json:"mood_tid"`
+				Content    string   `json:"content"`
+				Visible    int      `json:"visible"`
+				ImagePaths []string `json:"image_paths"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
-			limit := args.Limit
-			if limit <= 0 {
-				limit = 8
-			}
-			if limit > 15 {
-				limit = 15
-			}
-			if strings.EqualFold(strings.TrimSpace(args.Target), "mine") {
-				moods, err := QZoneListMyMoods(ctx, deps.Gateway, deps.Config, limit)
-				if err != nil {
-					return ToolResult{Success: false, Error: err.Error(), Content: "读取自己空间说说失败：" + err.Error()}
+			act := strings.ToLower(strings.TrimSpace(args.Action))
+
+			resolveUin := func() string {
+				uin := formatAnyIDString(args.TargetUin)
+				if (uin == "主人" || uin == "哥哥") && deps.Config != nil && deps.Config.Target.QQ > 0 {
+					uin = strconv.FormatInt(deps.Config.Target.QQ, 10)
 				}
-				if len(moods) == 0 {
-					return ToolResult{Success: true, Content: "空间里暂时没有说说记录哦。"}
+				return uin
+			}
+			resolveMoodID := func() string {
+				for _, cand := range []string{args.MoodID, args.MoodKey, args.MoodTid} {
+					if s := strings.TrimSpace(cand); s != "" {
+						return s
+					}
+				}
+				return ""
+			}
+
+			switch act {
+			case "read_feeds":
+				if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+					return ToolResult{Success: true, Content: "（沙盒模式无法读取真实 QQ 空间动态）"}
+				}
+				limit := args.Limit
+				if limit <= 0 {
+					limit = 8
+				}
+				if limit > 15 {
+					limit = 15
+				}
+				if strings.EqualFold(strings.TrimSpace(args.Target), "mine") {
+					moods, err := QZoneListMyMoods(ctx, deps.Gateway, deps.Config, limit)
+					if err != nil {
+						return ToolResult{Success: false, Error: err.Error(), Content: "读取自己空间说说失败：" + err.Error()}
+					}
+					if len(moods) == 0 {
+						return ToolResult{Success: true, Content: "空间里暂时没有说说记录哦。"}
+					}
+					var sb strings.Builder
+					sb.WriteString(fmt.Sprintf("幽夜最近的 %d 条空间说说：\n", len(moods)))
+					for i, m := range moods {
+						body := m.Content
+						if r := []rune(body); len(r) > 90 {
+							body = string(r[:90]) + "…"
+						}
+						sb.WriteString(fmt.Sprintf("%d. [%s] tid=%s uin=%s | %s (评论:%d)\n", i+1, m.CreateTime, m.TID, m.Uin, body, m.CommentCnt))
+						for _, c := range m.Comments {
+							sb.WriteString(fmt.Sprintf("   └ %s(%s): %s\n", c.Name, c.Uin, c.Content))
+						}
+					}
+					return ToolResult{Success: true, Content: strings.TrimSpace(sb.String())}
+				}
+				feeds, err := QZoneListFriendFeeds(ctx, deps.Gateway, deps.Config, limit)
+				if err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "读取好友空间动态失败：" + err.Error()}
+				}
+				if len(feeds) == 0 {
+					return ToolResult{Success: true, Content: "空间好友动态暂时是空的。"}
 				}
 				var sb strings.Builder
-				sb.WriteString(fmt.Sprintf("幽夜最近的 %d 条空间说说：\n", len(moods)))
-				for i, m := range moods {
-					body := m.Content
-					if r := []rune(body); len(r) > 90 {
-						body = string(r[:90]) + "…"
+				sb.WriteString(fmt.Sprintf("最近 %d 条好友空间动态：\n", len(feeds)))
+				for i, f := range feeds {
+					name := f.Remark
+					if name == "" {
+						name = f.Nickname
 					}
-					sb.WriteString(fmt.Sprintf("%d. [%s] tid=%s uin=%s | %s (评论:%d)\n", i+1, m.CreateTime, m.TID, m.Uin, body, m.CommentCnt))
-					for _, c := range m.Comments {
-						sb.WriteString(fmt.Sprintf("   └ %s(%s): %s\n", c.Name, c.Uin, c.Content))
+					body := f.Content
+					if r := []rune(body); len(r) > 100 {
+						body = string(r[:100]) + "…"
 					}
+					if body == "" && len(f.ImageURLs) > 0 {
+						body = fmt.Sprintf("[发了 %d 张图]", len(f.ImageURLs))
+					}
+					sb.WriteString(fmt.Sprintf("%d. %s(QQ:%s) [%s] key=%s | %s\n", i+1, name, f.OpUin, f.FeedsTime, f.Key, body))
 				}
 				return ToolResult{Success: true, Content: strings.TrimSpace(sb.String())}
-			}
 
-			feeds, err := QZoneListFriendFeeds(ctx, deps.Gateway, deps.Config, limit)
-			if err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "读取好友空间动态失败：" + err.Error()}
-			}
-			if len(feeds) == 0 {
-				return ToolResult{Success: true, Content: "空间好友动态暂时是空的。"}
-			}
-			var sb strings.Builder
-			sb.WriteString(fmt.Sprintf("最近 %d 条好友空间动态：\n", len(feeds)))
-			for i, f := range feeds {
-				name := f.Remark
-				if name == "" {
-					name = f.Nickname
+			case "like":
+				if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+					return ToolResult{Success: true, Content: "（沙盒模式模拟空间点赞成功）"}
 				}
-				body := f.Content
-				if r := []rune(body); len(r) > 100 {
-					body = string(r[:100]) + "…"
-				}
-				if body == "" && len(f.ImageURLs) > 0 {
-					body = fmt.Sprintf("[发了 %d 张图]", len(f.ImageURLs))
-				}
-				sb.WriteString(fmt.Sprintf("%d. %s(QQ:%s) [%s] key=%s | %s\n", i+1, name, f.OpUin, f.FeedsTime, f.Key, body))
-			}
-			return ToolResult{Success: true, Content: strings.TrimSpace(sb.String())}
-		},
-	})
-
-	// 2. qzone_like_mood：给好友或指定说说点赞（不传 mood_key 时自动找该 QQ 最新一条动态点赞）
-	reg.Register(Spec{
-		Name:        "qzone_like_mood",
-		Description: "给指定 QQ 好友的空间动态点赞；如果不传 mood_key，会自动去空间动态里找该好友最新一条动态点个赞。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"target_uin": map[string]any{"type": "string", "description": "动态作者的 QQ 号（也可填「主人」自动对应主人 QQ）"},
-				"mood_key":   map[string]any{"type": "string", "description": "可选：qzone_read_feeds 返回的动态 key/tid；留空则自动找该好友最新一条"},
-			},
-			"required": []string{"target_uin"},
-		},
-		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
-			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				return ToolResult{Success: true, Content: "（沙盒模式模拟空间点赞成功）"}
-			}
-			var args struct {
-				TargetUin any    `json:"target_uin"`
-				MoodKey   string `json:"mood_key"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			uin := formatAnyIDString(args.TargetUin)
-			if (uin == "主人" || uin == "哥哥") && deps.Config != nil && deps.Config.Target.QQ > 0 {
-				uin = strconv.FormatInt(deps.Config.Target.QQ, 10)
-			}
-			key := strings.TrimSpace(args.MoodKey)
-			if uin == "" {
-				return ToolResult{Success: false, Error: "missing_uin", Content: "请提供要空间点赞的目标 QQ 号"}
-			}
-			if key == "" {
-				feeds, err := QZoneListFriendFeeds(ctx, deps.Gateway, deps.Config, 20)
-				if err == nil {
-					for _, f := range feeds {
-						if f.OpUin == uin && f.Key != "" {
-							key = f.Key
-							break
-						}
-					}
+				uin := resolveUin()
+				key := resolveMoodID()
+				if uin == "" {
+					return ToolResult{Success: false, Error: "missing_uin", Content: "请提供要空间点赞的目标 QQ 号"}
 				}
 				if key == "" {
-					return ToolResult{Success: false, Error: "mood_not_found", Content: fmt.Sprintf("在最近空间动态里没找到 QQ:%s 的说说，可以先用 qzone_read_feeds 看看。", uin)}
-				}
-			}
-			if err := QZoneLikeMood(ctx, deps.Gateway, deps.Config, uin, key); err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "空间点赞失败：" + err.Error()}
-			}
-			return ToolResult{Success: true, Content: fmt.Sprintf("已经去 QQ 空间给 %s 的说说点好赞啦！", uin)}
-		},
-	})
-
-	// 3. qzone_comment_mood：给指定说说评论或回复自己说说下的评论
-	reg.Register(Spec{
-		Name:        "qzone_comment_mood",
-		Description: "在 QQ 空间给指定说说发表评论或回复留言（可先调用 qzone_read_feeds 获取 target_uin 和 mood_tid/key）。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"target_uin": map[string]any{"type": "string", "description": "说说作者的 QQ 号（自己说说填幽夜自己的 QQ，主人可填「主人」）"},
-				"mood_tid":   map[string]any{"type": "string", "description": "说说的 tid 或 key（留空且给了好友 QQ 时尝试自动找其最新一条）"},
-				"content":    map[string]any{"type": "string", "description": "要发表的评论内容"},
-			},
-			"required": []string{"target_uin", "content"},
-		},
-		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
-			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				return ToolResult{Success: true, Content: "（沙盒模式模拟空间评论成功）"}
-			}
-			var args struct {
-				TargetUin any    `json:"target_uin"`
-				MoodTid   string `json:"mood_tid"`
-				Content   string `json:"content"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			uin := formatAnyIDString(args.TargetUin)
-			if (uin == "主人" || uin == "哥哥") && deps.Config != nil && deps.Config.Target.QQ > 0 {
-				uin = strconv.FormatInt(deps.Config.Target.QQ, 10)
-			}
-			tid := strings.TrimSpace(args.MoodTid)
-			content := strings.TrimSpace(args.Content)
-			if uin == "" || content == "" {
-				return ToolResult{Success: false, Error: "missing_args", Content: "缺少目标 QQ 号或评论内容"}
-			}
-			if tid == "" {
-				if deps.Config != nil && uin == strconv.FormatInt(deps.Config.Connection.QQ, 10) {
-					if moods, err := QZoneListMyMoods(ctx, deps.Gateway, deps.Config, 1); err == nil && len(moods) > 0 {
-						tid = moods[0].TID
-					}
-				} else if feeds, err := QZoneListFriendFeeds(ctx, deps.Gateway, deps.Config, 20); err == nil {
-					for _, f := range feeds {
-						if f.OpUin == uin && f.Key != "" {
-							tid = f.Key
-							break
+					feeds, err := QZoneListFriendFeeds(ctx, deps.Gateway, deps.Config, 20)
+					if err == nil {
+						for _, f := range feeds {
+							if f.OpUin == uin && f.Key != "" {
+								key = f.Key
+								break
+							}
 						}
 					}
+					if key == "" {
+						return ToolResult{Success: false, Error: "mood_not_found", Content: fmt.Sprintf("在最近空间动态里没找到 QQ:%s 的说说，可以先用 qzone(action=\"read_feeds\") 看看。", uin)}
+					}
+				}
+				if err := QZoneLikeMood(ctx, deps.Gateway, deps.Config, uin, key); err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "空间点赞失败：" + err.Error()}
+				}
+				return ToolResult{Success: true, Content: fmt.Sprintf("已经去 QQ 空间给 %s 的说说点好赞啦！", uin)}
+
+			case "comment":
+				if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+					return ToolResult{Success: true, Content: "（沙盒模式模拟空间评论成功）"}
+				}
+				uin := resolveUin()
+				tid := resolveMoodID()
+				content := strings.TrimSpace(args.Content)
+				if uin == "" || content == "" {
+					return ToolResult{Success: false, Error: "missing_args", Content: "缺少目标 QQ 号或评论内容"}
 				}
 				if tid == "" {
-					return ToolResult{Success: false, Error: "mood_not_found", Content: "没找到对应的说说 tid，请先用 qzone_read_feeds 获取。"}
+					if deps.Config != nil && uin == strconv.FormatInt(deps.Config.Connection.QQ, 10) {
+						if moods, err := QZoneListMyMoods(ctx, deps.Gateway, deps.Config, 1); err == nil && len(moods) > 0 {
+							tid = moods[0].TID
+						}
+					} else if feeds, err := QZoneListFriendFeeds(ctx, deps.Gateway, deps.Config, 20); err == nil {
+						for _, f := range feeds {
+							if f.OpUin == uin && f.Key != "" {
+								tid = f.Key
+								break
+							}
+						}
+					}
+					if tid == "" {
+						return ToolResult{Success: false, Error: "mood_not_found", Content: "没找到对应的说说 tid，请先用 qzone(action=\"read_feeds\") 获取。"}
+					}
 				}
+				if err := QZoneCommentMood(ctx, deps.Gateway, deps.Config, uin, tid, content); err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "空间评论失败：" + err.Error()}
+				}
+				return ToolResult{Success: true, Content: fmt.Sprintf("已经在 QQ 空间给 %s 的说说留言啦：%s", uin, content)}
+
+			case "publish":
+				if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+					return ToolResult{Success: false, Error: "sandbox_mode", Content: "纯沙盒模式已禁止发布真实 QQ 空间说说。"}
+				}
+				content := strings.TrimSpace(args.Content)
+				if content == "" {
+					return ToolResult{Success: false, Error: "missing_content", Content: "缺少说说内容"}
+				}
+				vis := args.Visible
+				if vis != 1 && vis != 4 {
+					vis = 1
+				}
+				var safePaths []string
+				for _, rawP := range args.ImagePaths {
+					cand := strings.TrimSpace(rawP)
+					if deps.ImageStore != nil {
+						if r := deps.ImageStore.Resolve(tc.ChatID, cand); r != "" {
+							cand = r
+						}
+					}
+					safePath, err := resolveSafeProjectFile(deps.ProjectRoot, cand)
+					if err != nil {
+						return ToolResult{Success: false, Error: "invalid_image", Content: "附图路径无效：" + err.Error()}
+					}
+					safePaths = append(safePaths, safePath)
+				}
+				if err := QZonePublishMood(ctx, deps.Gateway, deps.Config, content, vis, safePaths); err != nil {
+					return ToolResult{Success: false, Error: "publish_failed", Content: err.Error()}
+				}
+				suffix := ""
+				if len(safePaths) > 0 {
+					suffix = fmt.Sprintf("（带 %d 张图）", len(safePaths))
+				}
+				return ToolResult{Success: true, Content: fmt.Sprintf("QQ 空间说说发布成功%s：%s", suffix, content)}
+
+			default:
+				return ToolResult{Success: false, Error: "invalid_action", Content: "不支持的空间操作：" + act + "（可选 read_feeds / like / comment / publish）"}
 			}
-			if err := QZoneCommentMood(ctx, deps.Gateway, deps.Config, uin, tid, content); err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "空间评论失败：" + err.Error()}
-			}
-			return ToolResult{Success: true, Content: fmt.Sprintf("已经在 QQ 空间给 %s 的说说留言啦：%s", uin, content)}
 		},
 	})
 }

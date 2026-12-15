@@ -58,383 +58,365 @@ type kgSongInfo struct {
 	Filename string
 }
 
-// RegisterMusicTools 1:1 移植酷狗（默认点歌音源）与网易云音乐的搜歌、下载（自动发送到 QQ）与歌词查询。
+// RegisterMusicTools 注册统一音乐工具 `music`（整合酷狗与网易云搜歌、优先无损 FLAC 下载并自动发 QQ、以及歌词查询）。
 func RegisterMusicTools(reg *Registry, deps ActionDeps) {
-	// 1. kg_search（酷狗搜歌）
 	reg.Register(Spec{
-		Name:        "kg_search",
-		Description: "在酷狗音乐搜索歌曲（点歌默认音源），返回歌曲 hash、歌名、歌手、专辑与时长。",
+		Name:        "music",
+		Description: "点歌与查歌词统一工具，支持酷狗(kugou，默认音源)与网易云(netease)：action=search 搜歌，action=download 按歌曲 hash/song_id 下载（默认优先无损 FLAC 自动降级 320k/128k，落盘后自动发到当前 QQ 聊天），action=lyrics 查询歌词纯文本。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"keyword": map[string]any{"type": "string", "description": "歌名或 歌名 歌手"},
-				"limit":   map[string]any{"type": "integer", "description": "返回数量，默认 5"},
-			},
-			"required": []string{"keyword"},
-		},
-		Handler: func(ctx context.Context, _ ToolContext, rawArgs string) ToolResult {
-			var args struct {
-				Keyword string `json:"keyword"`
-				Limit   int    `json:"limit"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			kw := strings.TrimSpace(args.Keyword)
-			if kw == "" {
-				return ToolResult{Success: false, Error: "missing_keyword", Content: "缺少搜索关键词"}
-			}
-			if args.Limit <= 0 || args.Limit > 8 {
-				args.Limit = 5
-			}
-			vals := url.Values{
-				"format":   {"json"},
-				"keyword":  {kw},
-				"page":     {"1"},
-				"pagesize": {strconv.Itoa(args.Limit)},
-			}
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, kgSearchURL+"?"+vals.Encode(), nil)
-			req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
-			req.Header.Set("Referer", "https://www.kugou.com/")
-			resp, err := httpClientWithTimeout(12 * time.Second).Do(req)
-			if err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "酷狗搜歌失败：" + err.Error()}
-			}
-			defer resp.Body.Close()
-			var parsed struct {
-				Data struct {
-					Info []struct {
-						Hash      string `json:"hash"`
-						SQHash    string `json:"sqhash"`
-						Hash320   string `json:"320hash"`
-						SongName  string `json:"songname"`
-						Singer    string `json:"singername"`
-						AlbumName string `json:"album_name"`
-						Duration  int    `json:"duration"`
-						Filename  string `json:"filename"`
-					} `json:"info"`
-				} `json:"data"`
-			}
-			if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&parsed); err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "酷狗搜歌返回解析失败"}
-			}
-			if len(parsed.Data.Info) == 0 {
-				return ToolResult{Success: true, Content: "酷狗没搜到相关歌曲，换个关键词或试试网易云 ncm_search。"}
-			}
-			var lines []string
-			kgCacheMu.Lock()
-			for i, it := range parsed.Data.Info {
-				h := strings.ToLower(strings.TrimSpace(it.Hash))
-				sq := strings.ToLower(strings.TrimSpace(it.SQHash))
-				h320 := strings.ToLower(strings.TrimSpace(it.Hash320))
-				info := kgSongInfo{
-					Hash: h, SQHash: sq, Hash320: h320,
-					Name: strings.TrimSpace(it.SongName), Singer: strings.TrimSpace(it.Singer),
-					Album: strings.TrimSpace(it.AlbumName), Duration: it.Duration, Filename: strings.TrimSpace(it.Filename),
-				}
-				for _, key := range []string{h, sq, h320} {
-					if key != "" {
-						kgSongCache[key] = info
-					}
-				}
-				qualTag := "128k"
-				if sq != "" {
-					qualTag = "无损FLAC"
-				} else if h320 != "" {
-					qualTag = "320k"
-				}
-				lines = append(lines, fmt.Sprintf("%d. %s - %s | 专辑:%s | %d:%02d | 音质:%s | hash=%s",
-					i+1, info.Name, info.Singer, info.Album, it.Duration/60, it.Duration%60, qualTag, h))
-			}
-			kgCacheMu.Unlock()
-			return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
-		},
-	})
-
-	// 2. kg_download（酷狗下载歌曲，默认优先无损 FLAC，免登录自动降级 trackercdn，落盘后自动发 QQ）
-	reg.Register(Spec{
-		Name:        "kg_download",
-		Description: "按歌曲 hash 从酷狗下载音频到本地并自动发送到当前 QQ 聊天。默认 quality=auto 会优先下载无损 FLAC，无损不可用时才依次降级到 320k / 128k。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"song_hash": map[string]any{"type": "string", "description": "kg_search 返回的歌曲 hash"},
-				"quality":   map[string]any{"type": "string", "enum": []string{"auto", "lossless", "320", "128"}, "description": "音质偏好，默认 auto（优先无损 FLAC）"},
+				"action": map[string]any{
+					"type":        "string",
+					"enum":        []string{"search", "download", "lyrics"},
+					"description": "操作类型：search(搜歌)、download(下载并发 QQ)、lyrics(查歌词)",
+				},
+				"source": map[string]any{
+					"type":        "string",
+					"enum":        []string{"kugou", "netease"},
+					"description": "音源平台：kugou(酷狗，默认) 或 netease(网易云)",
+				},
+				"keyword":   map[string]any{"type": "string", "description": "action=search/lyrics 时必填：歌名或 歌名 歌手"},
+				"song_id":   map[string]any{"type": "string", "description": "action=download 时必填：搜歌返回的酷狗 hash 或网易云 song_id"},
+				"quality":   map[string]any{"type": "string", "description": "音质偏好：auto(默认优先无损FLAC)/lossless/320/128（网易云也支持 999000/320000/128000）"},
 				"filename":  map[string]any{"type": "string", "description": "可选：自定义文件标题（如 歌名 - 歌手）"},
-				"auto_send": map[string]any{"type": "boolean", "description": "下载后是否自动发到当前 QQ 聊天，默认 true"},
+				"limit":     map[string]any{"type": "integer", "description": "action=search 返回数量，默认 5"},
+				"auto_send": map[string]any{"type": "boolean", "description": "action=download 后是否自动发到当前 QQ 聊天，默认 true"},
 			},
-			"required": []string{"song_hash"},
+			"required": []string{"action"},
 		},
 		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
 			var args struct {
+				Action   string `json:"action"`
+				Source   string `json:"source"`
+				Keyword  string `json:"keyword"`
+				SongID   any    `json:"song_id"`
 				SongHash string `json:"song_hash"`
 				Hash     string `json:"hash"`
 				Quality  string `json:"quality"`
 				Filename string `json:"filename"`
+				Limit    int    `json:"limit"`
 				AutoSend *bool  `json:"auto_send"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
-			h := strings.ToLower(strings.TrimSpace(args.SongHash))
-			if h == "" {
-				h = strings.ToLower(strings.TrimSpace(args.Hash))
-			}
-			if h == "" {
-				return ToolResult{Success: false, Error: "missing_hash", Content: "缺少歌曲 hash，请先用 kg_search 搜索。"}
-			}
-			qualities := []string{"flac", "320", "128"}
-			switch strings.ToLower(strings.TrimSpace(args.Quality)) {
-			case "lossless":
-				qualities = []string{"flac"}
-			case "320":
-				qualities = []string{"320", "128"}
-			case "128":
-				qualities = []string{"128"}
-			}
-			cookieMap := parseCookieKV(readExpandFile(deps.Config.Paths.KGCookieFile, "~/.cache/kg_cookie.txt"))
-
-			kgCacheMu.Lock()
-			cached := kgSongCache[h]
-			kgCacheMu.Unlock()
-
-			var streamURL, ext, fname string
-			var errs []string
-			for _, q := range qualities {
-				reqHash := h
-				if q == "flac" && cached.SQHash != "" {
-					// 若主 hash 未返回 flac，也尝试显式 sqhash
-					u, e, fn, err := fetchKGStream(ctx, h, q, cookieMap)
-					if err == nil && u != "" && strings.EqualFold(e, "flac") {
-						streamURL, ext, fname = u, e, fn
-						break
-					}
-					if u2, e2, fn2, err2 := fetchKGStream(ctx, cached.SQHash, q, cookieMap); err2 == nil && u2 != "" {
-						streamURL, ext, fname = u2, e2, fn2
-						break
-					}
-					if err == nil && u != "" {
-						streamURL, ext, fname = u, e, fn
-						break
-					}
-					if err != nil {
-						errs = append(errs, q+":"+err.Error())
-					}
-					continue
-				}
-				u, e, fn, err := fetchKGStream(ctx, reqHash, q, cookieMap)
-				if err == nil && u != "" {
-					streamURL, ext, fname = u, e, fn
-					break
-				}
-				if err != nil {
-					errs = append(errs, q+":"+err.Error())
-				}
-			}
-			if streamURL == "" {
-				return ToolResult{Success: false, Error: "no_stream", Content: "无法获取酷狗音频直链（" + strings.Join(errs, "; ") + "），可改试网易云 ncm_search/ncm_download。"}
+			act := strings.ToLower(strings.TrimSpace(args.Action))
+			src := strings.ToLower(strings.TrimSpace(args.Source))
+			switch src {
+			case "", "kg", "kugou":
+				src = "kugou"
+			case "ncm", "netease", "163":
+				src = "netease"
+			default:
+				return ToolResult{Success: false, Error: "invalid_source", Content: "不支持的音源平台：" + src + "（可选 kugou / netease）"}
 			}
 
-			// 命名优先「歌名 - 歌手」，绝不采用酷狗 CDN 返回的 32 位十六进制乱码（如 36CDE669...wa）
-			title := pickCleanSongTitle(ctx, args.Filename, cached, fname, h)
-			if ext == "" {
-				ext = "mp3"
+			switch act {
+			case "search":
+				kw := strings.TrimSpace(args.Keyword)
+				if kw == "" {
+					return ToolResult{Success: false, Error: "missing_keyword", Content: "缺少搜索关键词"}
+				}
+				if src == "netease" {
+					return handleNCMSearch(ctx, deps, kw, args.Limit)
+				}
+				return handleKGSearch(ctx, kw, args.Limit)
+
+			case "download":
+				sid := formatAnyIDString(args.SongID)
+				if sid == "" {
+					sid = strings.TrimSpace(args.SongHash)
+				}
+				if sid == "" {
+					sid = strings.TrimSpace(args.Hash)
+				}
+				if src == "netease" {
+					return handleNCMDownload(ctx, tc, deps, sid, args.Quality, args.AutoSend)
+				}
+				return handleKGDownload(ctx, tc, deps, sid, args.Quality, args.Filename, args.AutoSend)
+
+			case "lyrics":
+				h := strings.TrimSpace(args.SongHash)
+				if h == "" {
+					h = strings.TrimSpace(args.Hash)
+				}
+				if h == "" {
+					h = formatAnyIDString(args.SongID)
+				}
+				lrc, err := fetchKGLyrics(ctx, strings.TrimSpace(args.Keyword), h)
+				if err != nil || lrc == "" {
+					return ToolResult{Success: false, Error: "no_lyrics", Content: "没找到这首歌的歌词。"}
+				}
+				return ToolResult{Success: true, Content: lrc}
+
+			default:
+				return ToolResult{Success: false, Error: "invalid_action", Content: "不支持的音乐动作：" + act + "（可选 search / download / lyrics）"}
 			}
-			outDir := resolveOutputSubdir(deps.ProjectRoot, deps.Config.Paths.KGDownloadDir, "output/kg")
-			outPath := filepath.Join(outDir, makeSafeFilename(title, "kg_"+h[:min(8, len(h))], ext))
-			size, err := downloadStreamToFile(ctx, streamURL, outPath, 120<<20)
+		},
+	})
+}
+
+func handleKGSearch(ctx context.Context, kw string, limit int) ToolResult {
+	if limit <= 0 || limit > 8 {
+		limit = 5
+	}
+	vals := url.Values{
+		"format":   {"json"},
+		"keyword":  {kw},
+		"page":     {"1"},
+		"pagesize": {strconv.Itoa(limit)},
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, kgSearchURL+"?"+vals.Encode(), nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
+	req.Header.Set("Referer", "https://www.kugou.com/")
+	resp, err := httpClientWithTimeout(12 * time.Second).Do(req)
+	if err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "酷狗搜歌失败：" + err.Error()}
+	}
+	defer resp.Body.Close()
+	var parsed struct {
+		Data struct {
+			Info []struct {
+				Hash      string `json:"hash"`
+				SQHash    string `json:"sqhash"`
+				Hash320   string `json:"320hash"`
+				SongName  string `json:"songname"`
+				Singer    string `json:"singername"`
+				AlbumName string `json:"album_name"`
+				Duration  int    `json:"duration"`
+				Filename  string `json:"filename"`
+			} `json:"info"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&parsed); err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "酷狗搜歌返回解析失败"}
+	}
+	if len(parsed.Data.Info) == 0 {
+		return ToolResult{Success: true, Content: "酷狗没搜到相关歌曲，换个关键词或改用 source=\"netease\" 试试网易云。"}
+	}
+	var lines []string
+	kgCacheMu.Lock()
+	for i, it := range parsed.Data.Info {
+		h := strings.ToLower(strings.TrimSpace(it.Hash))
+		sq := strings.ToLower(strings.TrimSpace(it.SQHash))
+		h320 := strings.ToLower(strings.TrimSpace(it.Hash320))
+		info := kgSongInfo{
+			Hash: h, SQHash: sq, Hash320: h320,
+			Name: strings.TrimSpace(it.SongName), Singer: strings.TrimSpace(it.Singer),
+			Album: strings.TrimSpace(it.AlbumName), Duration: it.Duration, Filename: strings.TrimSpace(it.Filename),
+		}
+		for _, key := range []string{h, sq, h320} {
+			if key != "" {
+				kgSongCache[key] = info
+			}
+		}
+		qualTag := "128k"
+		if sq != "" {
+			qualTag = "无损FLAC"
+		} else if h320 != "" {
+			qualTag = "320k"
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s - %s | 专辑:%s | %d:%02d | 音质:%s | song_id=%s",
+			i+1, info.Name, info.Singer, info.Album, it.Duration/60, it.Duration%60, qualTag, h))
+	}
+	kgCacheMu.Unlock()
+	return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
+}
+
+func handleKGDownload(ctx context.Context, tc ToolContext, deps ActionDeps, rawHash, quality, filename string, autoSendPtr *bool) ToolResult {
+	h := strings.ToLower(strings.TrimSpace(rawHash))
+	if h == "" {
+		return ToolResult{Success: false, Error: "missing_hash", Content: "缺少歌曲 hash/song_id，请先用 music(action=\"search\") 搜索。"}
+	}
+	qualities := []string{"flac", "320", "128"}
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "lossless":
+		qualities = []string{"flac"}
+	case "320":
+		qualities = []string{"320", "128"}
+	case "128":
+		qualities = []string{"128"}
+	}
+	cookieMap := parseCookieKV(readExpandFile(deps.Config.Paths.KGCookieFile, "~/.cache/kg_cookie.txt"))
+
+	kgCacheMu.Lock()
+	cached := kgSongCache[h]
+	kgCacheMu.Unlock()
+
+	var streamURL, ext, fname string
+	var errs []string
+	for _, q := range qualities {
+		reqHash := h
+		if q == "flac" && cached.SQHash != "" {
+			u, e, fn, err := fetchKGStream(ctx, h, q, cookieMap)
+			if err == nil && u != "" && strings.EqualFold(e, "flac") {
+				streamURL, ext, fname = u, e, fn
+				break
+			}
+			if u2, e2, fn2, err2 := fetchKGStream(ctx, cached.SQHash, q, cookieMap); err2 == nil && u2 != "" {
+				streamURL, ext, fname = u2, e2, fn2
+				break
+			}
+			if err == nil && u != "" {
+				streamURL, ext, fname = u, e, fn
+				break
+			}
 			if err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "下载音频失败：" + err.Error()}
+				errs = append(errs, q+":"+err.Error())
 			}
-			autoSend := args.AutoSend == nil || *args.AutoSend
-			if autoSend && deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				if err := deps.Gateway.SendLocalFile(ctx, tc.ChatID, tc.Mode, outPath, filepath.Base(outPath)); err != nil {
-					return ToolResult{Success: true, Content: fmt.Sprintf("歌曲已下载到 output/kg/%s (%s, %.1f MB)，但发 QQ 失败：%v", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024), err)}
-				}
-				return ToolResult{Success: true, Content: fmt.Sprintf("点歌成功！已把《%s》(%s, %.1f MB) 发到聊天啦。", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024))}
-			}
-			return ToolResult{Success: true, Content: fmt.Sprintf("歌曲已下载：output/kg/%s (%s, %.1f MB)", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024))}
-		},
-	})
+			continue
+		}
+		u, e, fn, err := fetchKGStream(ctx, reqHash, q, cookieMap)
+		if err == nil && u != "" {
+			streamURL, ext, fname = u, e, fn
+			break
+		}
+		if err != nil {
+			errs = append(errs, q+":"+err.Error())
+		}
+	}
+	if streamURL == "" {
+		return ToolResult{Success: false, Error: "no_stream", Content: "无法获取酷狗音频直链（" + strings.Join(errs, "; ") + "），可改用 source=\"netease\" 试试网易云。"}
+	}
 
-	// 3. kg_lyrics（酷狗歌词查询）
-	reg.Register(Spec{
-		Name:        "kg_lyrics",
-		Description: "查询指定歌曲的歌词纯文本（自动清洗 LRC 时间戳）。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"keyword":   map[string]any{"type": "string", "description": "歌名或 歌名 歌手"},
-				"song_hash": map[string]any{"type": "string", "description": "可选：歌曲 hash"},
-			},
-			"required": []string{"keyword"},
-		},
-		Handler: func(ctx context.Context, _ ToolContext, rawArgs string) ToolResult {
-			var args struct {
-				Keyword  string `json:"keyword"`
-				SongHash string `json:"song_hash"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			lrc, err := fetchKGLyrics(ctx, strings.TrimSpace(args.Keyword), strings.TrimSpace(args.SongHash))
-			if err != nil || lrc == "" {
-				return ToolResult{Success: false, Error: "no_lyrics", Content: "没找到这首歌的歌词。"}
-			}
-			return ToolResult{Success: true, Content: lrc}
-		},
-	})
+	title := pickCleanSongTitle(ctx, filename, cached, fname, h)
+	if ext == "" {
+		ext = "mp3"
+	}
+	outDir := resolveOutputSubdir(deps.ProjectRoot, deps.Config.Paths.KGDownloadDir, "output/kg")
+	outPath := filepath.Join(outDir, makeSafeFilename(title, "kg_"+h[:min(8, len(h))], ext))
+	size, err := downloadStreamToFile(ctx, streamURL, outPath, 120<<20)
+	if err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "下载音频失败：" + err.Error()}
+	}
+	autoSend := autoSendPtr == nil || *autoSendPtr
+	if autoSend && deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+		if err := deps.Gateway.SendLocalFile(ctx, tc.ChatID, tc.Mode, outPath, filepath.Base(outPath)); err != nil {
+			return ToolResult{Success: true, Content: fmt.Sprintf("歌曲已下载到 output/kg/%s (%s, %.1f MB)，但发 QQ 失败：%v", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024), err)}
+		}
+		return ToolResult{Success: true, Content: fmt.Sprintf("点歌成功！已把《%s》(%s, %.1f MB) 发到聊天啦。", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024))}
+	}
+	return ToolResult{Success: true, Content: fmt.Sprintf("歌曲已下载：output/kg/%s (%s, %.1f MB)", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024))}
+}
 
-	// 4. ncm_search（网易云搜歌）
-	reg.Register(Spec{
-		Name:        "ncm_search",
-		Description: "在网易云音乐搜索歌曲，返回歌曲 id、歌名、歌手、专辑与时长。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"keyword": map[string]any{"type": "string", "description": "搜索关键词"},
-				"limit":   map[string]any{"type": "integer", "description": "返回数量，默认 5"},
-			},
-			"required": []string{"keyword"},
-		},
-		Handler: func(ctx context.Context, _ ToolContext, rawArgs string) ToolResult {
-			var args struct {
-				Keyword string `json:"keyword"`
-				Limit   int    `json:"limit"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			kw := strings.TrimSpace(args.Keyword)
-			if kw == "" {
-				return ToolResult{Success: false, Error: "missing_keyword", Content: "缺少搜索关键词"}
-			}
-			if args.Limit <= 0 || args.Limit > 5 {
-				args.Limit = 5
-			}
-			cookie := readExpandFile(deps.Config.Paths.NCMCookieFile, "~/.cache/ncm_cookie.txt")
-			form := fmt.Sprintf("s=%s&type=1&limit=%d&offset=0", url.QueryEscape(kw), args.Limit)
-			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ncmSearchURL, strings.NewReader(form))
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("Referer", "https://music.163.com/")
-			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-			if cookie != "" {
-				req.Header.Set("Cookie", cookie)
-			}
-			resp, err := httpClientWithTimeout(15 * time.Second).Do(req)
-			if err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "网易云搜歌失败：" + err.Error()}
-			}
-			defer resp.Body.Close()
-			var parsed struct {
-				Code   int `json:"code"`
-				Result struct {
-					Songs []struct {
-						ID       int64  `json:"id"`
-						Name     string `json:"name"`
-						Duration int    `json:"duration"`
-						Artists  []struct {
-							Name string `json:"name"`
-						} `json:"artists"`
-						Album struct {
-							Name string `json:"name"`
-						} `json:"album"`
-					} `json:"songs"`
-				} `json:"result"`
-			}
-			if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&parsed); err != nil || parsed.Code != 200 {
-				return ToolResult{Success: false, Error: "ncm_search_failed", Content: "网易云搜索返回异常（可能需要刷新 ncm_cookie.txt）"}
-			}
-			if len(parsed.Result.Songs) == 0 {
-				return ToolResult{Success: true, Content: "网易云没搜到相关歌曲。"}
-			}
-			var lines []string
-			for i, s := range parsed.Result.Songs {
-				var ars []string
-				for _, a := range s.Artists {
-					ars = append(ars, a.Name)
-				}
-				sec := s.Duration / 1000
-				lines = append(lines, fmt.Sprintf("%d. %s - %s | 专辑:%s | %d:%02d | song_id=%d",
-					i+1, s.Name, strings.Join(ars, "/"), s.Album.Name, sec/60, sec%60, s.ID))
-			}
-			return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
-		},
-	})
+func handleNCMSearch(ctx context.Context, deps ActionDeps, kw string, limit int) ToolResult {
+	if limit <= 0 || limit > 5 {
+		limit = 5
+	}
+	cookie := readExpandFile(deps.Config.Paths.NCMCookieFile, "~/.cache/ncm_cookie.txt")
+	form := fmt.Sprintf("s=%s&type=1&limit=%d&offset=0", url.QueryEscape(kw), limit)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ncmSearchURL, strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", "https://music.163.com/")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	resp, err := httpClientWithTimeout(15 * time.Second).Do(req)
+	if err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "网易云搜歌失败：" + err.Error()}
+	}
+	defer resp.Body.Close()
+	var parsed struct {
+		Code   int `json:"code"`
+		Result struct {
+			Songs []struct {
+				ID       int64  `json:"id"`
+				Name     string `json:"name"`
+				Duration int    `json:"duration"`
+				Artists  []struct {
+					Name string `json:"name"`
+				} `json:"artists"`
+				Album struct {
+					Name string `json:"name"`
+				} `json:"album"`
+			} `json:"songs"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&parsed); err != nil || parsed.Code != 200 {
+		return ToolResult{Success: false, Error: "ncm_search_failed", Content: "网易云搜索返回异常（可能需要刷新 ncm_cookie.txt）"}
+	}
+	if len(parsed.Result.Songs) == 0 {
+		return ToolResult{Success: true, Content: "网易云没搜到相关歌曲，可改用 source=\"kugou\" 试试酷狗。"}
+	}
+	var lines []string
+	for i, s := range parsed.Result.Songs {
+		var ars []string
+		for _, a := range s.Artists {
+			ars = append(ars, a.Name)
+		}
+		sec := s.Duration / 1000
+		lines = append(lines, fmt.Sprintf("%d. %s - %s | 专辑:%s | %d:%02d | song_id=%d",
+			i+1, s.Name, strings.Join(ars, "/"), s.Album.Name, sec/60, sec%60, s.ID))
+	}
+	return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
+}
 
-	// 5. ncm_download（网易云下载，默认优先无损 FLAC，自动降级 320k/128k，并自动发到 QQ）
-	reg.Register(Spec{
-		Name:        "ncm_download",
-		Description: "按网易云 song_id 下载歌曲（默认优先无损 FLAC 999000，无损不可用时自动降级 320000 / 128000）到本地并自动发送到当前 QQ 聊天。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"song_id":   map[string]any{"type": "string", "description": "ncm_search 返回的 song_id"},
-				"quality":   map[string]any{"type": "string", "description": "码率，默认 999000（无损 FLAC），可指定 320000 或 128000"},
-				"auto_send": map[string]any{"type": "boolean", "description": "下载后是否自动发到 QQ，默认 true"},
-			},
-			"required": []string{"song_id"},
-		},
-		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
-			var args struct {
-				SongID   any    `json:"song_id"`
-				Quality  string `json:"quality"`
-				AutoSend *bool  `json:"auto_send"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			sid := formatAnyIDString(args.SongID)
-			if sid == "" {
-				return ToolResult{Success: false, Error: "missing_song_id", Content: "缺少 song_id"}
-			}
-			brs := []string{"999000", "320000", "128000"}
-			if custom := strings.TrimSpace(args.Quality); custom != "" && custom != "auto" && custom != "lossless" {
-				brs = []string{custom, "320000", "128000"}
-			}
-			cookie := readExpandFile(deps.Config.Paths.NCMCookieFile, "~/.cache/ncm_cookie.txt")
-			var streamURL, ext string
-			for _, br := range brs {
-				form := fmt.Sprintf("ids=[%s]&br=%s", sid, br)
-				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ncmPlayerURL, strings.NewReader(form))
-				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				req.Header.Set("Referer", "https://music.163.com/")
-				req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-				if cookie != "" {
-					req.Header.Set("Cookie", cookie)
-				}
-				resp, err := httpClientWithTimeout(20 * time.Second).Do(req)
-				if err != nil {
-					continue
-				}
-				var urlResp struct {
-					Code int `json:"code"`
-					Data []struct {
-						URL  string `json:"url"`
-						Type string `json:"type"`
-					} `json:"data"`
-				}
-				_ = json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&urlResp)
-				_ = resp.Body.Close()
-				if len(urlResp.Data) > 0 && urlResp.Data[0].URL != "" {
-					streamURL = urlResp.Data[0].URL
-					ext = strings.ToLower(strings.TrimSpace(urlResp.Data[0].Type))
-					break
-				}
-			}
-			if streamURL == "" {
-				return ToolResult{Success: false, Error: "no_stream_url", Content: "该歌曲可能 VIP/版权受限，拿不到直链；可试试酷狗 kg_search/kg_download。"}
-			}
-			title := fetchNCMSongTitle(ctx, sid)
-			if ext == "" {
-				ext = "mp3"
-			}
-			outDir := resolveOutputSubdir(deps.ProjectRoot, deps.Config.Paths.NCMDownloadDir, "output/ncm")
-			outPath := filepath.Join(outDir, makeSafeFilename(title, "ncm_"+sid, ext))
-			size, err := downloadStreamToFile(ctx, streamURL, outPath, 120<<20)
-			if err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "下载歌曲失败：" + err.Error()}
-			}
-			autoSend := args.AutoSend == nil || *args.AutoSend
-			if autoSend && deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				if err := deps.Gateway.SendLocalFile(ctx, tc.ChatID, tc.Mode, outPath, filepath.Base(outPath)); err != nil {
-					return ToolResult{Success: true, Content: fmt.Sprintf("歌曲已下载到 output/ncm/%s (%s, %.1f MB)，但发 QQ 失败：%v", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024), err)}
-				}
-				return ToolResult{Success: true, Content: fmt.Sprintf("点歌成功！已把《%s》(%s, %.1f MB) 发到聊天啦。", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024))}
-			}
-			return ToolResult{Success: true, Content: fmt.Sprintf("歌曲已下载：output/ncm/%s (%s, %.1f MB)", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024))}
-		},
-	})
+func handleNCMDownload(ctx context.Context, tc ToolContext, deps ActionDeps, sid, quality string, autoSendPtr *bool) ToolResult {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return ToolResult{Success: false, Error: "missing_song_id", Content: "缺少网易云 song_id，请先用 music(action=\"search\", source=\"netease\") 搜索。"}
+	}
+	brs := []string{"999000", "320000", "128000"}
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "", "auto", "lossless":
+	case "320":
+		brs = []string{"320000", "128000"}
+	case "128":
+		brs = []string{"128000"}
+	default:
+		brs = []string{strings.TrimSpace(quality), "320000", "128000"}
+	}
+	cookie := readExpandFile(deps.Config.Paths.NCMCookieFile, "~/.cache/ncm_cookie.txt")
+	var streamURL, ext string
+	for _, br := range brs {
+		form := fmt.Sprintf("ids=[%s]&br=%s", sid, br)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ncmPlayerURL, strings.NewReader(form))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Referer", "https://music.163.com/")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+		resp, err := httpClientWithTimeout(20 * time.Second).Do(req)
+		if err != nil {
+			continue
+		}
+		var urlResp struct {
+			Code int `json:"code"`
+			Data []struct {
+				URL  string `json:"url"`
+				Type string `json:"type"`
+			} `json:"data"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&urlResp)
+		_ = resp.Body.Close()
+		if len(urlResp.Data) > 0 && urlResp.Data[0].URL != "" {
+			streamURL = urlResp.Data[0].URL
+			ext = strings.ToLower(strings.TrimSpace(urlResp.Data[0].Type))
+			break
+		}
+	}
+	if streamURL == "" {
+		return ToolResult{Success: false, Error: "no_stream_url", Content: "该歌曲可能 VIP/版权受限，拿不到直链；可改用 source=\"kugou\" 试试酷狗。"}
+	}
+	title := fetchNCMSongTitle(ctx, sid)
+	if ext == "" {
+		ext = "mp3"
+	}
+	outDir := resolveOutputSubdir(deps.ProjectRoot, deps.Config.Paths.NCMDownloadDir, "output/ncm")
+	outPath := filepath.Join(outDir, makeSafeFilename(title, "ncm_"+sid, ext))
+	size, err := downloadStreamToFile(ctx, streamURL, outPath, 120<<20)
+	if err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "下载歌曲失败：" + err.Error()}
+	}
+	autoSend := autoSendPtr == nil || *autoSendPtr
+	if autoSend && deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+		if err := deps.Gateway.SendLocalFile(ctx, tc.ChatID, tc.Mode, outPath, filepath.Base(outPath)); err != nil {
+			return ToolResult{Success: true, Content: fmt.Sprintf("歌曲已下载到 output/ncm/%s (%s, %.1f MB)，但发 QQ 失败：%v", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024), err)}
+		}
+		return ToolResult{Success: true, Content: fmt.Sprintf("点歌成功！已把《%s》(%s, %.1f MB) 发到聊天啦。", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024))}
+	}
+	return ToolResult{Success: true, Content: fmt.Sprintf("歌曲已下载：output/ncm/%s (%s, %.1f MB)", filepath.Base(outPath), strings.ToUpper(ext), float64(size)/(1024*1024))}
 }
 
 func md5Hex(s string) string {

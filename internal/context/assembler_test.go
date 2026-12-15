@@ -87,6 +87,37 @@ func TestAnchoredHistoryWindowPreservesPrefix(t *testing.T) {
 	}
 }
 
+func TestAnchoredHistoryWindowShortMessagesNeverSlideEveryTurn(t *testing.T) {
+	// 复现真实私聊场景：200 条短消息总 token < 8000，若只按 token 触发锚点会因 SQLite LIMIT 每轮滑动导致跨轮缓存清零；
+	// 引入 MaxMsgs(96) 锚定后，窗口跳到低水位（~62条）并锁死锚点，接下来 15 轮新对话 messages[1] 必须逐字不变！
+	a := NewAssembler(8000, 0.65)
+	var all []HistoryEntry
+	for i := 0; i < 200; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		all = append(all, HistoryEntry{
+			Role:    role,
+			Content: fmt.Sprintf("短消息 #%d 今天天气真不错喵", i),
+			Time:    fmt.Sprintf("2026年12月15日21:%02d", i%60),
+		})
+	}
+	base := a.BuildMessages(AssembleInput{ChatID: "P_MASTER", StaticSystem: "sys", History: all[:170], CurrentText: "q0"})
+	if len(base) > DefaultHistoryMaxMsgs+2 {
+		t.Fatalf("expected MaxMsgs trim, got %d", len(base))
+	}
+	firstHist := base[1].Content
+	// 模拟连续 12 轮每轮新增 2 条消息（user+assistant），同时传入最近 240 条历史池
+	for turn := 1; turn <= 12; turn++ {
+		end := 170 + turn*2
+		m := a.BuildMessages(AssembleInput{ChatID: "P_MASTER", StaticSystem: "sys", History: all[:end], CurrentText: fmt.Sprintf("q%d", turn)})
+		if m[1].Content != firstHist {
+			t.Fatalf("turn %d broke KV-Cache prefix! want %q, got %q", turn, firstHist, m[1].Content)
+		}
+	}
+}
+
 func TestSummarizeToolResultForHistory(t *testing.T) {
 	big, _ := json.Marshal(map[string]any{
 		"success": true,

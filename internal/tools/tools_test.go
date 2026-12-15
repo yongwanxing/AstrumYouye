@@ -716,19 +716,22 @@ func TestWebBrowserRegistrationSSRFAndFormatting(t *testing.T) {
 		}
 	}
 
-	// 4. 工具注册与 status/close/SSRF 拦截全链路
+	// 4. 工具注册与 status/close/SSRF 拦截全链路（统一 open_webpage 工具）
 	reg := NewRegistry()
 	ctrl := RegisterBrowserTools(reg, ActionDeps{ProjectRoot: t.TempDir()})
 	defer ctrl.Close()
 
 	tc := ToolContext{ChatID: "G_TEST", Mode: "group"}
-	if st := reg.Execute(context.Background(), tc, "web_browser", `{"action":"status"}`); !st.Success || !strings.Contains(st.Content, "0 MiB") {
+	if st := reg.Execute(context.Background(), tc, "open_webpage", `{"action":"status"}`); !st.Success || !strings.Contains(st.Content, "0 MiB") {
 		t.Fatalf("expected idle browser status=0 MiB, got %+v", st)
 	}
-	if blocked := reg.Execute(context.Background(), tc, "web_browser", `{"action":"open","url":"http://127.0.0.1:8777"}`); blocked.Success {
+	if blocked := reg.Execute(context.Background(), tc, "open_webpage", `{"action":"open","url":"http://127.0.0.1:8777"}`); blocked.Success {
 		t.Fatalf("expected localhost open blocked by SSRF guard, got %+v", blocked)
 	}
-	if closed := reg.Execute(context.Background(), tc, "web_browser", `{"action":"close"}`); !closed.Success {
+	if blockedFetch := reg.Execute(context.Background(), tc, "open_webpage", `{"url":"http://127.0.0.1:8777"}`); blockedFetch.Success {
+		t.Fatalf("expected localhost default fetch blocked by SSRF guard, got %+v", blockedFetch)
+	}
+	if closed := reg.Execute(context.Background(), tc, "open_webpage", `{"action":"close"}`); !closed.Success {
 		t.Fatalf("expected close ok, got %+v", closed)
 	}
 
@@ -1122,5 +1125,63 @@ func TestSearchWebProviderPriorityAndHotSwitch(t *testing.T) {
 	res3 := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group"}, "search_web", fmt.Sprintf(`{"keyword":%q}`, kw+"_only"))
 	if res3.Success || deepSeekHits != 1 {
 		t.Fatalf("expected tavily_only failure without deepseek fallback, got res=%+v ds=%d", res3, deepSeekHits)
+	}
+}
+
+
+func TestConsolidatedAndPrunedToolRegistry(t *testing.T) {
+	cfg := config.Default()
+	cfg.StatusPullEnabled = true
+	cfg.StatusPullURL = "http://127.0.0.1:18999"
+
+	reg := NewRegistry()
+	deps := ActionDeps{
+		Config:      cfg,
+		ProjectRoot: t.TempDir(),
+		NoNapCat:    true,
+	}
+	RegisterWebTools(reg, cfg)
+	RegisterActionTools(reg, deps)
+	RegisterMusicTools(reg, deps)
+	RegisterQZoneAndLifeTools(reg, deps)
+	ctrl := RegisterBrowserTools(reg, deps)
+	defer ctrl.Close()
+
+	names := map[string]bool{}
+	for _, n := range reg.NamesFor(ToolContext{Mode: "master_private", IsMaster: true}) {
+		names[n] = true
+	}
+
+	for _, mustKeep := range []string{
+		"search_web", "github_search", "get_master_status",
+		"set_reminder", "music", "qzone", "open_webpage", "send_like",
+	} {
+		if !names[mustKeep] {
+			t.Fatalf("expected tool %q to be registered", mustKeep)
+		}
+	}
+	for _, mustDrop := range []string{
+		"query_train_tickets", "amap_search", "get_weather", "group_sign",
+		"record_group_jargon", "list_recent_images", "web_browser",
+		"kg_search", "kg_download", "kg_lyrics", "ncm_search", "ncm_download",
+		"qzone_read_feeds", "qzone_like_mood", "qzone_comment_mood", "publish_qzone_mood",
+	} {
+		if names[mustDrop] {
+			t.Fatalf("expected pruned/merged tool %q not to be registered", mustDrop)
+		}
+	}
+
+	tc := ToolContext{ChatID: "webui_sandbox_test", Mode: "master_private", IsMaster: true}
+	if res := reg.Execute(context.Background(), tc, "music", `{"action":"download","source":"netease"}`); res.Success || res.Error != "missing_song_id" {
+		t.Fatalf("expected netease download missing_song_id, got %+v", res)
+	}
+	if res := reg.Execute(context.Background(), tc, "music", `{"action":"search","source":"invalid"}`); res.Success || res.Error != "invalid_source" {
+		t.Fatalf("expected invalid_source error, got %+v", res)
+	}
+	if res := reg.Execute(context.Background(), tc, "qzone", `{"action":"publish","content":"hi"}`); res.Success || res.Error != "sandbox_mode" {
+		t.Fatalf("expected sandbox_mode block on qzone publish, got %+v", res)
+	}
+	if res := reg.Execute(context.Background(), tc, "qzone", `{"action":"read_feeds","target":"friends"}`); !res.Success {
+		t.Fatalf("expected sandbox read_feeds ok, got %+v", res)
 	}
 }

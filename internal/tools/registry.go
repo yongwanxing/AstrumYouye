@@ -19,7 +19,7 @@ type ToolContext struct {
 	ChatID            string
 	Mode              string
 	IsMaster          bool
-	BatchHasNonMaster bool // 防抖窗口同批中若混有非主人消息，高危宿主机工具（如 run_bash/delegate_to_maid）拒收以防搭顺风车注入
+	BatchHasNonMaster bool // 防抖窗口同批中若混有非主人消息，高危宿主机工具（如 run_bash/maid delegate）拒收以防搭顺风车注入
 	UserID            int64
 }
 

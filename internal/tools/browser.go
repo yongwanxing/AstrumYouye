@@ -797,7 +797,7 @@ func (b *BrowserController) Snapshot(ctx context.Context, maxChars int) (browser
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.isRunningLocked() {
-		return browserSnapshot{}, fmt.Errorf("浏览器尚未打开网页，请先调用 web_browser(action=\"open\", url=\"...\")")
+		return browserSnapshot{}, fmt.Errorf("浏览器尚未打开网页，请先调用 open_webpage(action=\"open\", url=\"...\")")
 	}
 	if err := b.checkMemoryGuardLocked(false); err != nil {
 		return browserSnapshot{}, err
@@ -1622,22 +1622,89 @@ func (b *BrowserController) ExtractBilibiliPage(ctx context.Context, rawURL stri
 	return res, nil
 }
 
-// RegisterBrowserTools 注册可交互无头浏览器工具 `web_browser`，返回控制器供进程退出时回收子进程。
+// fetchWebpageFast 带 SSRF 内网防护的轻量 HTTP 网页抓取（零浏览器内存开销，自动适配移动端短链/OG 元数据）。
+func fetchWebpageFast(ctx context.Context, rawURL string) ToolResult {
+	target := strings.TrimSpace(rawURL)
+	if err := ValidateBrowserURL(target); err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "拒绝访问该地址：" + err.Error()}
+	}
+	isMobile := isMobileShareHost(target)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if proxyStr := resolveOutboundProxy(""); proxyStr != "" {
+		if pu, pErr := url.Parse(proxyStr); pErr == nil {
+			transport.Proxy = http.ProxyURL(pu)
+		}
+	}
+	client := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 8 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			if err := ValidateBrowserURL(req.URL.String()); err != nil {
+				return fmt.Errorf("重定向目标受限: %w", err)
+			}
+			if isMobile {
+				req.Header.Set("User-Agent", browserMobileUA)
+			}
+			return nil
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "无效链接"}
+	}
+	if isMobile {
+		req.Header.Set("User-Agent", browserMobileUA)
+	} else {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+	}
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "抓取网页失败：" + err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return ToolResult{Success: false, Error: fmt.Sprintf("http_%d", resp.StatusCode), Content: fmt.Sprintf("网页返回 HTTP %d（可改传 action=\"open\" 用无头浏览器打开）", resp.StatusCode)}
+	}
+	rawBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	rawHTML := string(rawBytes)
+	finalURL := target
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	if shareSummary := ExtractSharePageSummary(rawHTML, finalURL); shareSummary != "" {
+		return ToolResult{Success: true, Content: shareSummary}
+	}
+	title, text := ExtractReadableText(rawHTML, 3500)
+	if text == "" {
+		return ToolResult{Success: false, Error: "empty_page", Content: "该网页未能提取出可见正文（可能是纯前端渲染页面，请改传 action=\"open\" 用无头浏览器打开查看）。"}
+	}
+	if title != "" {
+		return ToolResult{Success: true, Content: fmt.Sprintf("标题：%s\n链接：%s\n正文：%s", title, finalURL, text)}
+	}
+	return ToolResult{Success: true, Content: fmt.Sprintf("链接：%s\n正文：%s", finalURL, text)}
+}
+
+// RegisterBrowserTools 注册统一网页工具 `open_webpage`（整合轻量 HTTP 直抓与可交互无头浏览器），返回控制器供视频解析与退出清理共用。
 func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 	ctrl := NewBrowserController(deps.ProjectRoot)
 	reg.Register(Spec{
-		Name:        "web_browser",
-		Description: "轻量级真实可交互无头浏览器（按需启动、防 OOM、空闲 180s 自动销毁）。支持打开动态网页、查看带 ref 编号的按钮/链接/输入框、点击元素、输入文字回车提交、上下滚动、后退、截图并直接发到当前聊天。",
+		Name:        "open_webpage",
+		Description: "打开公网网页或操作无头浏览器：默认 action=fetch 轻量极速直抓正文（零内存开销）；遇到动态渲染/反爬/需要点击填表/截网页图时，传 action=open/snapshot/click/type/scroll/back/screenshot/status/close 按需启停无头浏览器（空闲 180s 自动销毁防 OOM）。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type":        "string",
-					"enum":        []string{"open", "snapshot", "click", "type", "scroll", "back", "screenshot", "status", "close"},
-					"description": "动作：open(打开网页)、snapshot(刷新页面与元素编号)、click(点击按钮/链接)、type(向输入框填字)、scroll(滚动页面)、back(后退)、screenshot(截网页图)、status(查状态内存)、close(关闭释放内存)",
+					"enum":        []string{"fetch", "open", "snapshot", "click", "type", "scroll", "back", "screenshot", "status", "close"},
+					"description": "动作：fetch(默认，轻量快速提取正文)、open(无头浏览器打开动态页)、snapshot(刷新页面与元素编号)、click(点击)、type(填字)、scroll(滚动)、back(后退)、screenshot(截网页图)、status(查浏览器状态内存)、close(关闭释放内存)",
 				},
-				"url":          map[string]any{"type": "string", "description": "action=open 时必填：目标公网 http/https 网址"},
-				"mobile":       map[string]any{"type": "boolean", "description": "action=open 时可选：是否使用手机端 UA 与视口（抖音/小红书/B站短链默认自动开启）"},
+				"url":          map[string]any{"type": "string", "description": "action=fetch/open 时必填：目标公网 http/https 网址"},
+				"mobile":       map[string]any{"type": "boolean", "description": "action=open 时可选：是否使用手机端 UA 与视口（短链默认自动开启）"},
 				"ref":          map[string]any{"type": "integer", "description": "action=click/type 时使用：来自页面快照的元素编号 [1]、[2]..."},
 				"selector":     map[string]any{"type": "string", "description": "可选 CSS 选择器（无 ref 时兜底）"},
 				"text":         map[string]any{"type": "string", "description": "action=type 时必填：要输入的文字"},
@@ -1649,7 +1716,6 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 				"send_to_chat": map[string]any{"type": "boolean", "description": "action=screenshot 时是否直接把截图发回当前聊天，默认 false"},
 				"max_chars":    map[string]any{"type": "integer", "description": "action=snapshot 时正文最大字数，默认 2600"},
 			},
-			"required": []string{"action"},
 		},
 		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
 			var args struct {
@@ -1671,7 +1737,7 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 			act := strings.ToLower(strings.TrimSpace(args.Action))
 			if act == "" {
 				if strings.TrimSpace(args.URL) != "" {
-					act = "open"
+					act = "fetch"
 				} else {
 					act = "snapshot"
 				}
@@ -1683,6 +1749,12 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 			}
 
 			switch act {
+			case "fetch":
+				if strings.TrimSpace(args.URL) == "" {
+					return ToolResult{Success: false, Error: "missing_url", Content: "缺少要打开的网址 url"}
+				}
+				return fetchWebpageFast(ctx, args.URL)
+
 			case "open":
 				if strings.TrimSpace(args.URL) == "" {
 					return ToolResult{Success: false, Error: "missing_url", Content: "缺少要打开的网址 url"}
@@ -1769,7 +1841,7 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 				return ToolResult{
 					Success: false,
 					Error:   "invalid_action",
-					Content: fmt.Sprintf("不支持的浏览器动作：%s（可选 open/snapshot/click/type/scroll/back/screenshot/status/close）", act),
+					Content: fmt.Sprintf("不支持的网页动作：%s（可选 fetch/open/snapshot/click/type/scroll/back/screenshot/status/close）", act),
 				}
 			}
 		},

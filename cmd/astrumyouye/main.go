@@ -479,9 +479,11 @@ func main() {
 			}
 			combinedText := formatBatchLines(batch, perMsgSuffix)
 
-			histLimit := cfg.RAG.KeepLastDialogue * 3
-			if histLimit < 64 {
-				histLimit = 64
+			// 拉取远大于 Assembler 锚定窗口上限（MaxMsgs=96）的候选历史池，
+			// 杜绝短消息会话在未触达 8000 token 前因 SQLite LIMIT 72 每轮挤掉最老 2 条消息而把跨轮 KV-Cache 打穿成 0！
+			histLimit := cfg.RAG.KeepLastDialogue * 12
+			if histLimit < 240 {
+				histLimit = 240
 			}
 			histSnap, _ := memStore.GetHistory(chatID, histLimit)
 
@@ -1141,7 +1143,7 @@ func main() {
 			},
 			RunSandbox: func(sCtx context.Context, req webui.SandboxRequest) (webui.SandboxResponse, error) {
 				nowStr := time.Now().Format("2006年01月02日15:04")
-				histSnap, _ := memStore.GetHistory(req.ChatID, 48)
+				histSnap, _ := memStore.GetHistory(req.ChatID, 240)
 
 				var icePrompt string
 				currentText := ""
@@ -1378,67 +1380,62 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 	})
 
 	reg.Register(tools.Spec{
-		Name:        "delegate_to_maid",
-		Description: "将重型多轮工程任务委托给宿主侧小女仆后台执行，完成后自动汇报。",
+		Name:        "maid",
+		Description: "宿主侧小女仆后台工程助手：action=delegate 派发重型多轮写代码/编译/大工程任务（仅主人可用，完成后自动汇报），action=status 查询最近任务进度与结果。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"goal": map[string]any{"type": "string", "description": "任务目标与验收标准"},
+				"action": map[string]any{"type": "string", "enum": []string{"delegate", "status"}, "description": "delegate(派单给小女仆) 或 status(查最近任务进度)"},
+				"goal":   map[string]any{"type": "string", "description": "action=delegate 时必填：任务目标与验收标准"},
+				"limit":  map[string]any{"type": "integer", "description": "action=status 时可选：返回最近几条，默认 5"},
 			},
-			"required": []string{"goal"},
+			"required": []string{"action"},
 		},
 		Handler: func(_ context.Context, tc tools.ToolContext, rawArgs string) tools.ToolResult {
-			if !tc.IsMaster {
-				return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能指派小女仆去执行后台任务哦！"}
-			}
-			if tc.BatchHasNonMaster {
-				return tools.ToolResult{Success: false, Error: "mixed_batch_forbidden", Content: "当前窗口里混有其他群友同时发言，为了防误触发，请主人单独再发一句或私聊派单喵~"}
-			}
-			if noNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				return tools.ToolResult{Success: false, Error: "sandbox_blocked", Content: "当前处于纯沙盒模式，禁止触发真实宿主小女仆任务。"}
-			}
 			var args struct {
-				Goal string `json:"goal"`
+				Action string `json:"action"`
+				Goal   string `json:"goal"`
+				Limit  int    `json:"limit"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
-			id, dup, err := maidClient.Delegate(tc.ChatID, tc.Mode, args.Goal)
-			if err != nil {
-				return tools.ToolResult{Success: false, Error: err.Error(), Content: "派单失败：" + err.Error()}
-			}
-			if dup {
-				return tools.ToolResult{Success: true, Content: "这个任务刚才已经派发过、正在后台执行中，先等一等。"}
-			}
-			return tools.ToolResult{Success: true, Content: "已交给小女仆后台处理（task_id=" + id + "）。"}
-		},
-	})
-
-	reg.Register(tools.Spec{
-		Name:        "maid_task_status",
-		Description: "查询小女仆最近任务的进行中/已完成状态。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"limit": map[string]any{"type": "integer", "description": "返回最近几条，默认 5"},
-			},
-		},
-		Handler: func(_ context.Context, _ tools.ToolContext, rawArgs string) tools.ToolResult {
-			var args struct {
-				Limit int `json:"limit"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			list := maidClient.ListStatus(args.Limit)
-			if len(list) == 0 {
-				return tools.ToolResult{Success: true, Content: "还没有小女仆任务记录。"}
-			}
-			var lines []string
-			for _, it := range list {
-				line := fmt.Sprintf("- %s | %s | %s", it.TaskID, it.Status, it.Goal)
-				if it.Result != "" {
-					line += " | 结果：" + it.Result
+			switch strings.ToLower(strings.TrimSpace(args.Action)) {
+			case "delegate":
+				if !tc.IsMaster {
+					return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能指派小女仆去执行后台任务哦！"}
 				}
-				lines = append(lines, line)
+				if tc.BatchHasNonMaster {
+					return tools.ToolResult{Success: false, Error: "mixed_batch_forbidden", Content: "当前窗口里混有其他群友同时发言，为了防误触发，请主人单独再发一句或私聊派单喵~"}
+				}
+				if noNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+					return tools.ToolResult{Success: false, Error: "sandbox_blocked", Content: "当前处于纯沙盒模式，禁止触发真实宿主小女仆任务。"}
+				}
+				id, dup, err := maidClient.Delegate(tc.ChatID, tc.Mode, args.Goal)
+				if err != nil {
+					return tools.ToolResult{Success: false, Error: err.Error(), Content: "派单失败：" + err.Error()}
+				}
+				if dup {
+					return tools.ToolResult{Success: true, Content: "这个任务刚才已经派发过、正在后台执行中，先等一等。"}
+				}
+				return tools.ToolResult{Success: true, Content: "已交给小女仆后台处理（task_id=" + id + "）。"}
+
+			case "status":
+				list := maidClient.ListStatus(args.Limit)
+				if len(list) == 0 {
+					return tools.ToolResult{Success: true, Content: "还没有小女仆任务记录。"}
+				}
+				var lines []string
+				for _, it := range list {
+					line := fmt.Sprintf("- %s | %s | %s", it.TaskID, it.Status, it.Goal)
+					if it.Result != "" {
+						line += " | 结果：" + it.Result
+					}
+					lines = append(lines, line)
+				}
+				return tools.ToolResult{Success: true, Content: strings.Join(lines, "\n")}
+
+			default:
+				return tools.ToolResult{Success: false, Error: "invalid_action", Content: "不支持的小女仆操作：" + args.Action + "（可选 delegate / status）"}
 			}
-			return tools.ToolResult{Success: true, Content: strings.Join(lines, "\n")}
 		},
 	})
 

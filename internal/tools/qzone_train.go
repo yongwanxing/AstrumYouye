@@ -192,169 +192,12 @@ func QZonePublishMood(ctx context.Context, gw *gateway.OneBotGateway, cfg *confi
 	return fmt.Errorf("说说发布失败：%v", res["message"])
 }
 
-// RegisterQZoneAndLifeTools 注册 QQ 空间发说说（支持纯文本+带图）、12306 火车票余票查询、手动群打卡与手动点赞工具。
+// RegisterQZoneAndLifeTools 注册统一 QQ 空间工具（qzone）与名片点赞工具（send_like）。
 func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
-	// 1. publish_qzone_mood（1:1 复刻 modules/qzone/publisher.py）
-	reg.Register(Spec{
-		Name:        "publish_qzone_mood",
-		Description: "发布 QQ 空间说说，支持纯文本与带图说说（image_paths 支持 [img:XXX] 索引或白名单本地路径）。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"content":     map[string]any{"type": "string", "description": "说说正文"},
-				"visible":     map[string]any{"type": "integer", "description": "1=公开（默认），4=仅自己可见"},
-				"image_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：附图路径或 [img:XXX] 索引列表"},
-			},
-			"required": []string{"content"},
-		},
-		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
-			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				return ToolResult{Success: false, Error: "sandbox_mode", Content: "纯沙盒模式已禁止发布真实 QQ 空间说说。"}
-			}
-			var args struct {
-				Content    string   `json:"content"`
-				Visible    int      `json:"visible"`
-				ImagePaths []string `json:"image_paths"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			content := strings.TrimSpace(args.Content)
-			if content == "" {
-				return ToolResult{Success: false, Error: "missing_content", Content: "缺少说说内容"}
-			}
-			vis := args.Visible
-			if vis != 1 && vis != 4 {
-				vis = 1
-			}
-			var safePaths []string
-			for _, rawP := range args.ImagePaths {
-				cand := strings.TrimSpace(rawP)
-				if deps.ImageStore != nil {
-					if r := deps.ImageStore.Resolve(tc.ChatID, cand); r != "" {
-						cand = r
-					}
-				}
-				safePath, err := resolveSafeProjectFile(deps.ProjectRoot, cand)
-				if err != nil {
-					return ToolResult{Success: false, Error: "invalid_image", Content: "附图路径无效：" + err.Error()}
-				}
-				safePaths = append(safePaths, safePath)
-			}
-			if err := QZonePublishMood(ctx, deps.Gateway, deps.Config, content, vis, safePaths); err != nil {
-				return ToolResult{Success: false, Error: "publish_failed", Content: err.Error()}
-			}
-			suffix := ""
-			if len(safePaths) > 0 {
-				suffix = fmt.Sprintf("（带 %d 张图）", len(safePaths))
-			}
-			return ToolResult{Success: true, Content: fmt.Sprintf("QQ 空间说说发布成功%s：%s", suffix, content)}
-		},
-	})
+	// 1. QQ 空间统一互动与发说说工具（read_feeds / like / comment / publish）
+	registerQZoneSocialTools(reg, deps)
 
-	// 2. query_train_tickets（1:1 复刻 tools_train.py 12306 余票与票价查询）
-	reg.Register(Spec{
-		Name:        "query_train_tickets",
-		Description: "查询 12306 两站之间的火车票车次、发到时刻、余票与票价。",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"from_station": map[string]any{"type": "string", "description": "出发站，如 吉林、北京"},
-				"to_station":   map[string]any{"type": "string", "description": "到达站，如 张掖、长春"},
-				"date":         map[string]any{"type": "string", "description": "可选：乘车日期 YYYY-MM-DD，默认今天"},
-			},
-			"required": []string{"from_station", "to_station"},
-		},
-		Handler: func(ctx context.Context, _ ToolContext, rawArgs string) ToolResult {
-			var args struct {
-				From string `json:"from_station"`
-				To   string `json:"to_station"`
-				Date string `json:"date"`
-			}
-			_ = json.Unmarshal([]byte(rawArgs), &args)
-			from := strings.TrimSpace(args.From)
-			to := strings.TrimSpace(args.To)
-			if from == "" || to == "" {
-				return ToolResult{Success: false, Error: "missing_station", Content: "需要出发站和到达站名称"}
-			}
-			rideDate := normalizeTrainDate(args.Date)
-			if rideDate == "" {
-				return ToolResult{Success: false, Error: "invalid_date", Content: "日期格式应为 YYYY-MM-DD"}
-			}
-			vals := url.Values{"from": {from}, "to": {to}, "date": {rideDate}}
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, trainAPIURL+"?"+vals.Encode(), nil)
-			resp, err := httpClientWithTimeout(12 * time.Second).Do(req)
-			if err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "车票接口暂不可用：" + err.Error()}
-			}
-			defer resp.Body.Close()
-			var data map[string]any
-			if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&data); err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "车票返回解析失败"}
-			}
-			if code, _ := data["code"].(float64); int(code) != 200 {
-				return ToolResult{Success: false, Error: "train_api_error", Content: fmt.Sprintf("车票接口返回错误：%v", data["message"])}
-			}
-			payload, _ := data["data"].(map[string]any)
-			trains, _ := payload["trainList"].([]any)
-			lines := []string{fmt.Sprintf("%s -> %s (%s)", from, to, rideDate)}
-			if len(trains) == 0 {
-				return ToolResult{Success: true, Content: lines[0] + "\n未查到可用车次，请确认站名或换个日期。"}
-			}
-			seatLabels := [][2]string{
-				{"secondClass", "二等"}, {"firstClass", "一等"}, {"business", "商务"},
-				{"hardSleeper", "硬卧"}, {"softSleeper", "软卧"}, {"hardSeat", "硬座"}, {"noSeat", "无座"},
-			}
-			for i, rawT := range trains {
-				if i >= 8 {
-					break
-				}
-				tm, ok := rawT.(map[string]any)
-				if !ok {
-					continue
-				}
-				tkt, _ := tm["ticket"].(map[string]any)
-				prc, _ := tm["price"].(map[string]any)
-				var seats []string
-				for _, sl := range seatLabels {
-					left := strings.TrimSpace(fmt.Sprint(tkt[sl[0]]))
-					if left == "" || left == "<nil>" || left == "--" || left == "-" {
-						continue
-					}
-					p := strings.TrimSpace(fmt.Sprint(prc[sl[0]]))
-					if p != "" && p != "<nil>" && p != "--" {
-						seats = append(seats, fmt.Sprintf("%s%s(%s)", sl[1], left, p))
-					} else {
-						seats = append(seats, fmt.Sprintf("%s%s", sl[1], left))
-					}
-					if len(seats) >= 3 {
-						break
-					}
-				}
-				lines = append(lines, fmt.Sprintf("%v %v-%v | %s", tm["trainNo"], tm["departTime"], tm["arriveTime"], strings.Join(seats, " ")))
-			}
-			return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
-		},
-	})
-
-	// 3. group_sign & send_like（按需群打卡与点赞，均受防火墙保护）
-	reg.Register(Spec{
-		Name:        "group_sign",
-		Description: "在当前授权 QQ 群执行群打卡。",
-		Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
-		Handler: func(ctx context.Context, tc ToolContext, _ string) ToolResult {
-			if deps.NoNapCat || deps.Gateway == nil || tc.Mode != "group" {
-				return ToolResult{Success: false, Error: "not_group", Content: "只有在真实群聊中才能群打卡哦。"}
-			}
-			if deps.Gateway.AllowSend != nil && !deps.Gateway.AllowSend(tc.ChatID, "group") {
-				return ToolResult{Success: false, Error: "firewall", Content: "当前群未在出站授权范围内"}
-			}
-			gid, _ := strconv.ParseInt(tc.ChatID, 10, 64)
-			if _, err := deps.Gateway.Call(ctx, "set_group_sign", map[string]any{"group_id": gid}, 10*time.Second); err != nil {
-				return ToolResult{Success: false, Error: err.Error(), Content: "群打卡失败：" + err.Error()}
-			}
-			return ToolResult{Success: true, Content: "群打卡完成啦！"}
-		},
-	})
-
+	// 2. send_like（名片点赞）
 	reg.Register(Spec{
 		Name:        "send_like",
 		Description: "给指定 QQ 号点名片赞（每次 1~10 下，最多 50 下）。",
@@ -392,9 +235,6 @@ func RegisterQZoneAndLifeTools(reg *Registry, deps ActionDeps) {
 			return ToolResult{Success: true, Content: fmt.Sprintf("已经给 %d 点了 %d 个赞啦！", uid, times)}
 		},
 	})
-
-	// 4. QQ 空间社交互动工具（看自己说说与评论 / 刷好友动态 / 点赞 / 评论）
-	registerQZoneSocialTools(reg, deps)
 }
 
 func computeQZoneGTK(pSkey string) int {
