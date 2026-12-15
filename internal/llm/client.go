@@ -35,6 +35,7 @@ type ChatOptions struct {
 	Tools            []map[string]any
 	ToolChoice       any
 	Stream           bool
+	SessionID        string        // 可选：会话亲和标识（通过 HTTP X-Session-Id 供 CLIProxyAPI 等号池代理粘性复用同一凭证与 KV-Cache）
 	IdleTimeout      time.Duration // 可选：覆盖默认 sock_read 静默超时（如长视频多模态解读传 120s）
 	DisableBackup    bool          // 可选：禁止自动降级备线与触发主线熔断（如备线不支持原生视频）
 	OnTextDelta      func(string)
@@ -216,6 +217,11 @@ func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, message
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if sid := strings.TrimSpace(opts.SessionID); sid != "" {
+		req.Header.Set("X-Session-Id", sid)
+		req.Header.Set("Session-Id", sid)
+		req.Header.Set("X-Conversation-Id", sid)
+	}
 	if strings.TrimSpace(route.APIKey) != "" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(route.APIKey))
 	}

@@ -257,7 +257,9 @@ func TestClientFailoverAndNoRetryAfterCommit(t *testing.T) {
 	}
 
 	// DisableBackup=true 且主线成功时，必须正常返回结果而非 (nil, nil)
+	var gotSessionHeader string
 	okPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSessionHeader = r.Header.Get("X-Session-Id")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"视频解析结果正常"}}]}`))
 	}))
@@ -271,9 +273,10 @@ func TestClientFailoverAndNoRetryAfterCommit(t *testing.T) {
 	okRes, okErr := clientOK.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "看视频"}}, ChatOptions{
 		Stream:        false,
 		DisableBackup: true,
+		SessionID:     "astrumyouye-test-session",
 	})
-	if okErr != nil || okRes == nil || okRes.Content != "视频解析结果正常" {
-		t.Fatalf("expected non-nil result when DisableBackup=true succeeds, got res=%+v err=%v", okRes, okErr)
+	if okErr != nil || okRes == nil || okRes.Content != "视频解析结果正常" || gotSessionHeader != "astrumyouye-test-session" {
+		t.Fatalf("expected non-nil result and X-Session-Id header, got res=%+v err=%v header=%q", okRes, okErr, gotSessionHeader)
 	}
 
 	// DisableBackup=true 且主线失败时，绝不切到备线

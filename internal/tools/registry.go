@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -19,6 +21,16 @@ type ToolContext struct {
 	IsMaster          bool
 	BatchHasNonMaster bool // 防抖窗口同批中若混有非主人消息，高危宿主机工具（如 run_bash/delegate_to_maid）拒收以防搭顺风车注入
 	UserID            int64
+}
+
+// SessionAffinityKey 生成脱敏且同一会话稳定的亲和键，供多账号号池代理将同群/同私聊粘性路由至同一上游凭证以复用 KV-Cache。
+func (tc ToolContext) SessionAffinityKey() string {
+	cid := strings.TrimSpace(tc.ChatID)
+	if cid == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(tc.Mode) + ":" + cid))
+	return "astrumyouye-" + hex.EncodeToString(sum[:12])
 }
 
 type ToolResult struct {
@@ -243,6 +255,8 @@ func RunLoopWithHooks(
 	toolsExecuted := false
 	drawForced := false
 
+	sessionID := tc.SessionAffinityKey()
+
 	retryForceReply := func(curMsgs []llm.ChatMessage, lastRes *llm.ChatResult) *llm.ChatResult {
 		retryMsgs := append(append([]llm.ChatMessage(nil), curMsgs...), llm.ChatMessage{
 			Role:    "user",
@@ -254,6 +268,7 @@ func RunLoopWithHooks(
 				Temperature: &retryTemp,
 				TopP:        &defaultTopP,
 				Stream:      true,
+				SessionID:   sessionID,
 			})
 			if err != nil {
 				break
@@ -276,6 +291,7 @@ func RunLoopWithHooks(
 			Tools:            schemas,
 			ToolChoice:       "auto",
 			Stream:           true,
+			SessionID:        sessionID,
 		}
 		if streamer != nil && !streamer.HasCommitted() {
 			streamer.Reset()
@@ -411,6 +427,7 @@ func RunLoopWithHooks(
 		Temperature: &retryTemp,
 		TopP:        &defaultTopP,
 		Stream:      true,
+		SessionID:   sessionID,
 	})
 	if err != nil {
 		return nil, toolsExecuted, fmt.Errorf("tool loop exhausted final call: %w", err)
