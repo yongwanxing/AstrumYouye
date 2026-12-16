@@ -217,6 +217,8 @@ func main() {
 		}
 	}
 
+	var sched *scheduler.Engine
+
 	buildDynamicContext := func(chatID, mode, queryText string, speakerIDs []string, _ bool, icePrompt, echoHint string) chatctx.DynamicContext {
 		scope := "group:" + chatID
 		if mode != "group" {
@@ -250,8 +252,19 @@ func main() {
 		if nb == "" {
 			nb = memStore.GetNotebook("global")
 		}
+		var lifeState string
+		// 仅在群聊冷场主动破冰时附带当前小日子状态作为氛围底色；日常连续对话绝不每轮塞入，避免模型反复念台词复读。
+		if icePrompt != "" && cfg.GetCompanionConfig().DailyLifeStateEnabled {
+			lifeState = memStore.LatestDailyLifeState(time.Now())
+		}
+		var masterStatus string
+		if mode == "master_private" && sched != nil {
+			masterStatus = sched.LatestMasterStatusBrief(15 * time.Minute)
+		}
 		return chatctx.DynamicContext{
 			Notebook:       nb,
+			LifeState:      lifeState,
+			MasterStatus:   masterStatus,
 			IceBreakPrompt: icePrompt,
 			Profiles:       profilesTxt,
 			Diaries:        diaryTexts,
@@ -295,7 +308,6 @@ func main() {
 
 	var gw *gateway.OneBotGateway
 	var outSender *sender.OutboundSender
-	var sched *scheduler.Engine
 	var queue *pipeline.DebounceQueue
 
 	queue = pipeline.NewDebounceQueue(
@@ -499,7 +511,11 @@ func main() {
 						recentUsers = append(recentUsers, h.Content)
 					}
 				}
-				icePrompt = pipeline.BuildIceBreakInstructions(time.Now(), own)
+				if ov := promptMgr.IceBreakOverride(); ov != "" {
+					icePrompt = ov + "\n\n当前时间：" + time.Now().Format("2006-01-02 15:04")
+				} else {
+					icePrompt = pipeline.BuildIceBreakInstructions(time.Now(), own)
+				}
 				// 破冰仅取最近 2 条真实用户短文本检索回忆，绝不拼接 assistant/tool 噪音
 				if len(recentUsers) > 2 {
 					recentUsers = recentUsers[len(recentUsers)-2:]
@@ -1100,6 +1116,7 @@ func main() {
 			Decision:    decision,
 			Maid:              maidClient,
 			Memory:            memStore,
+			Prompts:           promptMgr,
 			Logger:            logMgr,
 			Logs:              logBroadcaster,
 			Snapshots:         snapshots,
@@ -1155,7 +1172,11 @@ func main() {
 							own = append(own, h.Content)
 						}
 					}
-					icePrompt = pipeline.BuildIceBreakInstructions(time.Now(), own)
+					if ov := promptMgr.IceBreakOverride(); ov != "" {
+						icePrompt = ov + "\n\n当前时间：" + time.Now().Format("2006-01-02 15:04")
+					} else {
+						icePrompt = pipeline.BuildIceBreakInstructions(time.Now(), own)
+					}
 					ragQuery = ""
 				} else {
 					masterAttr := ""

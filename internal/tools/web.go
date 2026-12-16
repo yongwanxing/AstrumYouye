@@ -171,55 +171,94 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 			Description: "查看主人电脑当前的在线状态、正在用的软件与窗口标题（按需拉取，失败时静默降级）。",
 			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
 			Handler: func(ctx context.Context, _ ToolContext, _ string) ToolResult {
-				ttl := time.Duration(cfg.StatusPullCacheTTL) * time.Second
-				if ttl <= 0 {
-					ttl = 60 * time.Second
-				}
-				statusCacheMu.Lock()
-				if statusCached != "" && time.Since(statusAt) < ttl {
-					val := statusCached
-					statusCacheMu.Unlock()
-					return ToolResult{Success: true, Content: val}
-				}
-				statusCacheMu.Unlock()
-
-				to := time.Duration(cfg.StatusPullTimeout * float64(time.Second))
-				if to <= 0 {
-					to = 2 * time.Second
-				}
-				endpoint := strings.TrimRight(cfg.StatusPullURL, "/") + "/status"
-				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-				if cfg.StatusPullToken != "" {
-					req.Header.Set("X-Status-Token", cfg.StatusPullToken)
-				}
-				resp, err := httpClientWithTimeout(to).Do(req)
+				snap, err := FetchMasterStatus(ctx, cfg)
 				if err != nil {
 					return ToolResult{Success: false, Error: "offline", Content: "主人电脑状态服务暂时连不上（可能关机或休眠了）。"}
 				}
-				defer resp.Body.Close()
-				var payload struct {
-					OK          bool    `json:"ok"`
-					IdleSeconds float64 `json:"idle_seconds"`
-					Active      bool    `json:"active"`
-					Process     string  `json:"process"`
-					Window      string  `json:"window"`
-				}
-				if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil || !payload.OK {
-					return ToolResult{Success: false, Error: "invalid_status", Content: "未获取到有效的主人电脑状态。"}
-				}
-				state := "活跃中"
-				if !payload.Active {
-					state = fmt.Sprintf("离开 %.0f 秒", payload.IdleSeconds)
-				}
-				txt := fmt.Sprintf("主人电脑状态：%s | 进程：%s | 窗口：%s", state, payload.Process, payload.Window)
-				statusCacheMu.Lock()
-				statusCached = txt
-				statusAt = time.Now()
-				statusCacheMu.Unlock()
-				return ToolResult{Success: true, Content: txt}
+				return ToolResult{Success: true, Content: snap.Formatted}
 			},
 		})
 	}
+}
+
+// MasterStatusSnapshot 表示从主人电脑拉取到的结构化在线活跃窗口状态（供 get_master_status 与后台陪伴引擎共用）。
+type MasterStatusSnapshot struct {
+	Active      bool
+	IdleSeconds float64
+	Process     string
+	Window      string
+	Formatted   string
+	FetchedAt   time.Time
+}
+
+var (
+	statusSnapCached MasterStatusSnapshot
+)
+
+// FetchMasterStatus 按需拉取并缓存主人 Windows 电脑当前活跃窗口状态。
+func FetchMasterStatus(ctx context.Context, cfg *config.Config) (MasterStatusSnapshot, error) {
+	if cfg == nil || !cfg.StatusPullEnabled || strings.TrimSpace(cfg.StatusPullURL) == "" {
+		return MasterStatusSnapshot{}, fmt.Errorf("status pull disabled")
+	}
+	ttl := time.Duration(cfg.StatusPullCacheTTL) * time.Second
+	if ttl <= 0 {
+		ttl = 60 * time.Second
+	}
+	statusCacheMu.Lock()
+	if statusCached != "" && time.Since(statusAt) < ttl {
+		snap := statusSnapCached
+		statusCacheMu.Unlock()
+		return snap, nil
+	}
+	statusCacheMu.Unlock()
+
+	to := time.Duration(cfg.StatusPullTimeout * float64(time.Second))
+	if to <= 0 {
+		to = 2 * time.Second
+	}
+	endpoint := strings.TrimRight(cfg.StatusPullURL, "/") + "/status"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return MasterStatusSnapshot{}, err
+	}
+	if cfg.StatusPullToken != "" {
+		req.Header.Set("X-Status-Token", cfg.StatusPullToken)
+	}
+	resp, err := httpClientWithTimeout(to).Do(req)
+	if err != nil {
+		return MasterStatusSnapshot{}, err
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		OK          bool    `json:"ok"`
+		IdleSeconds float64 `json:"idle_seconds"`
+		Active      bool    `json:"active"`
+		Process     string  `json:"process"`
+		Window      string  `json:"window"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil || !payload.OK {
+		return MasterStatusSnapshot{}, fmt.Errorf("invalid status payload")
+	}
+	state := "活跃中"
+	if !payload.Active {
+		state = fmt.Sprintf("离开 %.0f 秒", payload.IdleSeconds)
+	}
+	txt := fmt.Sprintf("主人电脑状态：%s | 进程：%s | 窗口：%s", state, payload.Process, payload.Window)
+	now := time.Now()
+	snap := MasterStatusSnapshot{
+		Active:      payload.Active,
+		IdleSeconds: payload.IdleSeconds,
+		Process:     strings.TrimSpace(payload.Process),
+		Window:      strings.TrimSpace(payload.Window),
+		Formatted:   txt,
+		FetchedAt:   now,
+	}
+	statusCacheMu.Lock()
+	statusCached = txt
+	statusAt = now
+	statusSnapCached = snap
+	statusCacheMu.Unlock()
+	return snap, nil
 }
 
 var (

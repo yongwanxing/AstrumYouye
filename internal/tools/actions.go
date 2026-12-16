@@ -497,39 +497,125 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 		},
 	})
 
-	// 5. set_reminder（轻量进程内定时提醒，到点通过防火墙发回原会话）
+	// 5. set_reminder（SQLite 持久化定时与循环提醒：支持相对延迟、绝对日期时间、每天/每周/工作日循环，以及查询与取消，重启永不丢失）
 	reg.Register(Spec{
 		Name:        "set_reminder",
-		Description: "设置一个定时提醒，在指定秒数或分钟后自动提醒当前会话。",
+		Description: "设置、查看或取消持久化定时提醒（存数据库重启不丢）：action=add(默认) 创建提醒，支持 delay_seconds 延迟或 due_at 绝对时间（如 '2026-12-18 09:00'、'明天 08:30'、'23:00'），可选 repeat=daily/weekly/weekday 循环；action=list 查看当前会话待触发提醒；action=cancel 按 reminder_id 取消。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"delay_seconds": map[string]any{"type": "integer", "description": "延迟秒数（10 到 86400）"},
-				"message":       map[string]any{"type": "string", "description": "到点提醒的内容"},
+				"action":        map[string]any{"type": "string", "enum": []string{"add", "list", "cancel"}, "description": "add(创建，默认)、list(查看待触发提醒)、cancel(取消提醒)"},
+				"delay_seconds": map[string]any{"type": "integer", "description": "相对延迟秒数（5 到 2592000，即 30 天内；与 due_at 二选一）"},
+				"due_at":        map[string]any{"type": "string", "description": "绝对触发时间，如 '2026-12-18 09:00'、'12-18 09:00'、'明天 08:30'、'23:00'（与 delay_seconds 二选一）"},
+				"repeat":        map[string]any{"type": "string", "enum": []string{"none", "daily", "weekly", "weekday"}, "description": "可选循环规则：none(单次，默认)、daily(每天)、weekly(每周)、weekday(工作日)"},
+				"message":       map[string]any{"type": "string", "description": "action=add 时必填：到点提醒的内容"},
+				"reminder_id":   map[string]any{"type": "integer", "description": "action=cancel 时必填：要取消的提醒 ID"},
 			},
-			"required": []string{"delay_seconds", "message"},
 		},
 		Handler: func(_ context.Context, tc ToolContext, rawArgs string) ToolResult {
 			var args struct {
+				Action       string `json:"action"`
 				DelaySeconds int    `json:"delay_seconds"`
+				DueAt        string `json:"due_at"`
+				Repeat       string `json:"repeat"`
 				Message      string `json:"message"`
+				ReminderID   int64  `json:"reminder_id"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
-			if args.DelaySeconds < 5 || args.DelaySeconds > 86400 {
-				return ToolResult{Success: false, Error: "invalid_delay", Content: "提醒时长需在 5 秒到 24 小时之间"}
+			act := strings.ToLower(strings.TrimSpace(args.Action))
+			if act == "" {
+				act = "add"
 			}
-			msg := strings.TrimSpace(args.Message)
-			if msg == "" {
-				return ToolResult{Success: false, Error: "missing_message", Content: "提醒内容不能为空"}
+			isSandbox := deps.NoNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox")
+
+			switch act {
+			case "list":
+				if deps.Memory == nil {
+					return ToolResult{Success: true, Content: "当前没有持久化提醒记录。"}
+				}
+				items, err := deps.Memory.ListPendingReminders(tc.ChatID, 20)
+				if err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "查询提醒失败：" + err.Error()}
+				}
+				if len(items) == 0 {
+					return ToolResult{Success: true, Content: "当前会话还没有待触发的提醒哦。"}
+				}
+				var lines []string
+				for _, r := range items {
+					dueStr := time.Unix(r.DueAt, 0).Format("2006-01-02 15:04")
+					lines = append(lines, fmt.Sprintf("#%d | %s (%s) | %s", r.ID, dueStr, memory.RepeatRuleLabel(r.RepeatRule), r.Message))
+				}
+				return ToolResult{Success: true, Content: "待触发提醒列表：\n" + strings.Join(lines, "\n")}
+
+			case "cancel":
+				if args.ReminderID <= 0 {
+					return ToolResult{Success: false, Error: "missing_id", Content: "请提供要取消的提醒编号 reminder_id（可先用 action=list 查看）。"}
+				}
+				if deps.Memory == nil {
+					return ToolResult{Success: false, Error: "no_memory", Content: "提醒数据库未就绪"}
+				}
+				ok, err := deps.Memory.CancelReminder(tc.ChatID, args.ReminderID)
+				if err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "取消提醒失败：" + err.Error()}
+				}
+				if !ok {
+					return ToolResult{Success: false, Error: "not_found", Content: fmt.Sprintf("没找到编号 #%d 的待触发提醒。", args.ReminderID)}
+				}
+				return ToolResult{Success: true, Content: fmt.Sprintf("已经把 #%d 号提醒取消掉啦！", args.ReminderID)}
+
+			case "add":
+				msg := strings.TrimSpace(args.Message)
+				if msg == "" {
+					return ToolResult{Success: false, Error: "missing_message", Content: "提醒内容不能为空"}
+				}
+				now := time.Now()
+				var due time.Time
+				if strings.TrimSpace(args.DueAt) != "" {
+					parsed, err := parseFlexibleReminderTime(args.DueAt, now)
+					if err != nil {
+						return ToolResult{Success: false, Error: "invalid_due_at", Content: err.Error()}
+					}
+					due = parsed
+				} else if args.DelaySeconds > 0 {
+					if args.DelaySeconds < 5 || args.DelaySeconds > 30*86400 {
+						return ToolResult{Success: false, Error: "invalid_delay", Content: "相对延迟需在 5 秒到 30 天之间"}
+					}
+					due = now.Add(time.Duration(args.DelaySeconds) * time.Second)
+				} else {
+					return ToolResult{Success: false, Error: "missing_time", Content: "请提供 delay_seconds 或 due_at 触发时间"}
+				}
+				if !due.After(now.Add(2 * time.Second)) {
+					return ToolResult{Success: false, Error: "past_time", Content: "提醒时间必须在未来哦，请换一个晚一点的时间。"}
+				}
+				rule := memory.NormalizeRepeatRule(args.Repeat)
+				repeatNote := ""
+				if rule != "" {
+					repeatNote = "（" + memory.RepeatRuleLabel(rule) + "循环）"
+				}
+				if !isSandbox && deps.Memory != nil {
+					id, err := deps.Memory.CreateReminder(tc.ChatID, tc.Mode, msg, due, rule)
+					if err != nil {
+						return ToolResult{Success: false, Error: err.Error(), Content: "写入提醒数据库失败：" + err.Error()}
+					}
+					return ToolResult{
+						Success: true,
+						Content: fmt.Sprintf("记进小闹钟啦（#%d）！会在 %s%s 提醒你：%s", id, due.Format("2006-01-02 15:04:05"), repeatNote, msg),
+					}
+				}
+				if !isSandbox && deps.Gateway != nil {
+					chatID, mode := tc.ChatID, tc.Mode
+					time.AfterFunc(time.Until(due), func() {
+						_ = deps.Gateway.SendText(context.Background(), chatID, mode, "⏰ 幽夜定时提醒："+msg)
+					})
+				}
+				return ToolResult{
+					Success: true,
+					Content: fmt.Sprintf("记好啦！会在 %s%s 提醒你：%s", due.Format("2006-01-02 15:04:05"), repeatNote, msg),
+				}
+
+			default:
+				return ToolResult{Success: false, Error: "invalid_action", Content: "不支持的提醒操作：" + act + "（可选 add / list / cancel）"}
 			}
-			if deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
-				chatID, mode := tc.ChatID, tc.Mode
-				time.AfterFunc(time.Duration(args.DelaySeconds)*time.Second, func() {
-					_ = deps.Gateway.SendText(context.Background(), chatID, mode, "⏰ 幽夜定时提醒："+msg)
-				})
-			}
-			due := time.Now().Add(time.Duration(args.DelaySeconds) * time.Second).Format("15:04:05")
-			return ToolResult{Success: true, Content: fmt.Sprintf("记好啦！会在 %s（%d 秒后）提醒你：%s", due, args.DelaySeconds, msg)}
 		},
 	})
 
@@ -633,4 +719,94 @@ func resolveSafeProjectFile(projectRoot, raw string) (string, error) {
 		return "", fmt.Errorf("文件不存在")
 	}
 	return full, nil
+}
+
+
+var (
+	reminderCNDayPrefixRe = regexp.MustCompile(`^(今天|明天|后天|大后天)\s*(.*)$`)
+	reminderClockRe       = regexp.MustCompile(`^(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?$`)
+)
+
+// parseFlexibleReminderTime 解析常见绝对/口语化提醒时间（支持 ISO/YYYY-MM-DD HH:MM/MM-DD HH:MM/明天 08:30/23:00）。
+func parseFlexibleReminderTime(raw string, now time.Time) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, fmt.Errorf("触发时间为空")
+	}
+	loc := now.Location()
+	// 1. 兼容 RFC3339
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.In(loc), nil
+	}
+	// 2. 统一中文标点与斜杠
+	norm := strings.NewReplacer("年", "-", "月", "-", "日", " ", "号", " ", "/", "-", "：", ":", "T", " ").Replace(s)
+	norm = strings.TrimSpace(strings.Join(strings.Fields(norm), " "))
+
+	// 3. 兼容 "今天/明天/后天/大后天 HH:MM"
+	if m := reminderCNDayPrefixRe.FindStringSubmatch(norm); len(m) == 3 {
+		dayOffset := 0
+		switch m[1] {
+		case "明天":
+			dayOffset = 1
+		case "后天":
+			dayOffset = 2
+		case "大后天":
+			dayOffset = 3
+		}
+		clk := strings.TrimSpace(m[2])
+		if cm := reminderClockRe.FindStringSubmatch(clk); len(cm) >= 3 {
+			hh, _ := strconv.Atoi(cm[1])
+			mm, _ := strconv.Atoi(cm[2])
+			ss := 0
+			if cm[3] != "" {
+				ss, _ = strconv.Atoi(cm[3])
+			}
+			if hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59 {
+				base := now.AddDate(0, 0, dayOffset)
+				return time.Date(base.Year(), base.Month(), base.Day(), hh, mm, ss, 0, loc), nil
+			}
+		}
+	}
+
+	// 4. 完整日期时间格式
+	for _, layout := range []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006-1-2 15:04:05",
+		"2006-1-2 15:04",
+	} {
+		if t, err := time.ParseInLocation(layout, norm, loc); err == nil {
+			return t, nil
+		}
+	}
+
+	// 5. 省略年份的 MM-DD HH:MM
+	for _, layout := range []string{"01-02 15:04:05", "01-02 15:04", "1-2 15:04:05", "1-2 15:04"} {
+		if t, err := time.ParseInLocation(layout, norm, loc); err == nil {
+			cand := time.Date(now.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, loc)
+			if !cand.After(now) {
+				cand = cand.AddDate(1, 0, 0)
+			}
+			return cand, nil
+		}
+	}
+
+	// 6. 纯时刻 HH:MM[:SS]（若今天已过自动顺延明天）
+	if cm := reminderClockRe.FindStringSubmatch(norm); len(cm) >= 3 {
+		hh, _ := strconv.Atoi(cm[1])
+		mm, _ := strconv.Atoi(cm[2])
+		ss := 0
+		if cm[3] != "" {
+			ss, _ = strconv.Atoi(cm[3])
+		}
+		if hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59 {
+			cand := time.Date(now.Year(), now.Month(), now.Day(), hh, mm, ss, 0, loc)
+			if !cand.After(now) {
+				cand = cand.AddDate(0, 0, 1)
+			}
+			return cand, nil
+		}
+	}
+
+	return time.Time{}, fmt.Errorf("无法解析提醒时间 %q，请用类似 '2026-12-18 09:00'、'明天 08:30' 或 '23:00' 的格式", raw)
 }

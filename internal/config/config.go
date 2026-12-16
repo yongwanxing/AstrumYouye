@@ -231,6 +231,17 @@ type DailyPosterConfig struct {
 	Theme       string  `yaml:"theme"`
 }
 
+// CompanionConfig 控制幽夜主动陪伴与活人感生活系统（均支持 WebUI 热开关与防打扰护栏）。
+type CompanionConfig struct {
+	MasterCareEnabled     bool `yaml:"master_care_enabled"`      // 主人电脑状态轻陪伴（熬夜催睡/长时间专注提醒）
+	LateNightStartHour    int  `yaml:"late_night_start_hour"`    // 熬夜陪伴起始小时（默认 1，即凌晨 01:00）
+	LateNightEndHour      int  `yaml:"late_night_end_hour"`      // 熬夜陪伴结束小时（默认 5，即凌晨 05:00）
+	MaxDailyMasterCare    int  `yaml:"max_daily_master_care"`    // 每天最多主动关怀次数（默认 2，严防烦人）
+	CareCooldownHours     int  `yaml:"care_cooldown_hours"`      // 两次主动关怀最短间隔小时（默认 4）
+	BirthdayCareEnabled   bool `yaml:"birthday_care_enabled"`    // 生日与小本本当日重要日程自动记挂
+	DailyLifeStateEnabled bool `yaml:"daily_life_state_enabled"` // 幽夜每日四时段小日子状态线
+}
+
 // MCPServerConfig 描述一个外部 MCP 工具服务端（支持 streamable HTTP / SSE 与懒加载 stdio 两种传输）。
 type MCPServerConfig struct {
 	Name              string            `yaml:"name"`
@@ -269,6 +280,7 @@ type Config struct {
 	GitHubMonitor           GitHubMonitorConfig `yaml:"github_monitor"`
 	QZoneMonitor            QZoneMonitorConfig  `yaml:"qzone_monitor"`
 	DailyPoster             DailyPosterConfig   `yaml:"daily_poster"`
+	Companion               CompanionConfig     `yaml:"companion"`
 	MCPServers              []MCPServerConfig   `yaml:"mcp_servers"`
 	DailyJobs               DailyJobsConfig     `yaml:"daily_jobs"`
 	StatusPullEnabled       bool             `yaml:"status_pull_enabled"`
@@ -364,6 +376,15 @@ func Default() *Config {
 		},
 		Search: SearchConfig{
 			Provider: "tavily",
+		},
+		Companion: CompanionConfig{
+			MasterCareEnabled:     true,
+			LateNightStartHour:    1,
+			LateNightEndHour:      5,
+			MaxDailyMasterCare:    2,
+			CareCooldownHours:     4,
+			BirthdayCareEnabled:   true,
+			DailyLifeStateEnabled: true,
 		},
 		Energy: EnergyConfig{
 			Initial:        100,
@@ -808,4 +829,19 @@ func (c *Config) GroupMembersNote(groupID string) string {
 		return "【群聊名单】群里常见活跃的 bot 与用户有：" + strings.Join(c.Target.CommonActiveMembers, "、") + "。"
 	}
 	return ""
+}
+
+
+// GetCompanionConfig 线程安全获取当前主动陪伴与每日生活状态配置（支持 WebUI 热修改）。
+func (c *Config) GetCompanionConfig() CompanionConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Companion
+}
+
+// SetCompanionConfig 线程安全更新主动陪伴配置并立即热生效。
+func (c *Config) SetCompanionConfig(cc CompanionConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Companion = cc
 }

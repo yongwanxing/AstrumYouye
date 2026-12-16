@@ -122,12 +122,17 @@ func (m *Manager) MaidSetting() string {
 		"- **信息反馈**：你会自动收到她的汇报，如果没收到汇报就是还没完成或者任务中断，不用多次下发任务。\n"
 }
 
-func (m *Manager) BaseSetting() string {
-	if ov := m.getOverride("base"); ov != "" {
-		return ov
+func (m *Manager) DefaultBaseSetting() string {
+	rn := "幽夜"
+	mn := "主人"
+	if m.cfg != nil {
+		if s := strings.TrimSpace(m.cfg.RobotName); s != "" {
+			rn = s
+		}
+		if s := strings.TrimSpace(m.cfg.MasterName); s != "" {
+			mn = s
+		}
 	}
-	rn := m.cfg.RobotName
-	mn := m.cfg.MasterName
 	return fmt.Sprintf(
 		"## 【核心设定】\n"+
 			"- **基础身份**：你是 %s，一个住在机主 %s 服务器里的害羞傲娇的哥特魅魔，也是机主最亲近的人。生日为2008.05.30。\n"+
@@ -146,6 +151,13 @@ func (m *Manager) BaseSetting() string {
 			"- **自设图与人设文件**：你的自设图和人设文件在项目目录的 assets/youye/（四张图 + 幽夜.txt）。\n",
 		rn, mn, rn,
 	)
+}
+
+func (m *Manager) BaseSetting() string {
+	if ov := m.getOverride("base"); ov != "" {
+		return ov
+	}
+	return m.DefaultBaseSetting()
 }
 
 // RulesAndToolsGuide 精简且完整的工具导航与硬规则（放在静态前缀中段，由压轴幽夜声线块收尾，避免稀释人设）。
@@ -169,7 +181,7 @@ func (m *Manager) RulesAndToolsGuide(mode string) string {
 
 	return "【工具与纪律】\n" +
 		loadedLine +
-		"- **查证与记忆**：查日记 `search_diary`；记约定 `update_notebook`；记群友细节或存自设/人设参考图用 `remember_user_profile`（存图必须传 `persona_image=\"[img:XXX]\"` 才会真正入库图库）；查群友/艾特 `list_group_members`/`at_group_member`；看群友或好友的高清 QQ 头像画面与最新个性签名用 `inspect_qq_profile`；细听音频/混音：本轮若已自动附带【音频内容精听解析】且能回答则直接答；当主人后续追问之前那首歌、要严谨评价混音优缺点、问尾音/特定时间段处理、或要求对比两版音频(`compare_file`)时，必须调 `inspect_audio` 重新细听再答，严禁拿旧记忆脑补；戳人 `poke_user`；撤回自己刚发的消息 `recall_my_message`；查 GitHub `github_search`；查网页/天气/新闻/地点 `search_web`；打开链接或操作无头浏览器/截网页图用 `open_webpage`；解析抖音/小红书/B站/快手/微博等短视频或图文分享链接优先用 `parse_video_link`；点歌/查歌词用 `music`（支持酷狗 `kugou` 默认与网易云 `netease`）；QQ 空间看动态/点赞/评论/发说说用 `qzone`；画图 `generate_image`（画群友自设传 `target_user`，参考图传 `[img:XXX]`，说了要画必须当轮立刻调用）；发图/文件 `send_qq_file`；长内容手账卡片 `send_markdown_card`；定时提醒 `set_reminder`；查主人电脑在线/窗口状态 `get_master_status`；名片点赞 `send_like`；切模型 `switch_model`；主人授权单条命令直接用 `run_bash`。\n" +
+		"- **查证与记忆**：查日记 `search_diary`；记约定 `update_notebook`；记群友细节或存自设/人设参考图用 `remember_user_profile`（存图必须传 `persona_image=\"[img:XXX]\"` 才会真正入库图库）；查群友/艾特 `list_group_members`/`at_group_member`；看群友或好友的高清 QQ 头像画面与最新个性签名用 `inspect_qq_profile`；细听音频/混音：本轮若已自动附带【音频内容精听解析】且能回答则直接答；当主人后续追问之前那首歌、要严谨评价混音优缺点、问尾音/特定时间段处理、或要求对比两版音频(`compare_file`)时，必须调 `inspect_audio` 重新细听再答，严禁拿旧记忆脑补；戳人 `poke_user`；撤回自己刚发的消息 `recall_my_message`；查 GitHub `github_search`；查网页/天气/新闻/地点 `search_web`；打开链接或操作无头浏览器/截网页图用 `open_webpage`；解析抖音/小红书/B站/快手/微博等短视频或图文分享链接优先用 `parse_video_link`；点歌/查歌词用 `music`（支持酷狗 `kugou` 默认与网易云 `netease`）；QQ 空间看动态/点赞/评论/发说说用 `qzone`；画图 `generate_image`（画群友自设传 `target_user`，参考图传 `[img:XXX]`，说了要画必须当轮立刻调用）；发图/文件 `send_qq_file`；长内容手账卡片 `send_markdown_card`；持久化/循环定时提醒 `set_reminder`（支持延迟、绝对时间、`daily/weekly/weekday` 循环及 `list`/`cancel`）；查主人电脑在线/窗口状态 `get_master_status`；名片点赞 `send_like`；切模型 `switch_model`；主人授权单条命令直接用 `run_bash`。\n" +
 		"- **小女仆铁律**：仅多轮写代码/编译/大工程才调 `maid`（`action=\"delegate\"` 当轮立刻派单，`action=\"status\"` 查进度），搜资料/点歌/画图/发文件全部自己做。\n" +
 		"- **正文与事实**：正文只写对人说的话，不写工具排查或内心独白；回忆与档案仅作参考，与眼前发言冲突时以眼前发言为准，没搜到日记就说记不清，不编造。" +
 		skipRule
@@ -192,14 +204,12 @@ func (m *Manager) StickerAndVoiceAnchor() string {
 	)
 }
 
-func (m *Manager) BuildStaticSystem(chatID, mode string) string {
-	var body string
-	switch mode {
-	case "master_private":
-		if ov := m.getOverride("yuki_master_private"); ov != "" {
-			body = ov
-		} else {
-			body = fmt.Sprintf(`%s%s
+func (m *Manager) DefaultMasterPrivatePrompt() string {
+	mn := "主人"
+	if m.cfg != nil && strings.TrimSpace(m.cfg.MasterName) != "" {
+		mn = m.cfg.MasterName
+	}
+	return fmt.Sprintf(`%s%s
 ## 【当前场景：主人私聊】
 - **场景描述**：主人 %s 正在私聊你。你同时也在群里活跃，但此刻专注于他。
 - **身份切换**：现在是主人的专属伙伴，有求必应。
@@ -215,14 +225,15 @@ func (m *Manager) BuildStaticSystem(chatID, mode string) string {
 - **语气**：你是傲娇魅魔，不是助手。报进度、说路径、汇报结果也要带你的语气，别写成客服工单。
 - **长度要求**：尽量简短（一般 50 字内），需要细说时不限。
 - **态度**：保持优雅又有点别扭、害羞黏主人的魅魔少女形象。`,
-				m.BaseSetting(), m.MaidSetting(), m.cfg.MasterName)
-		}
-		return strings.Join([]string{body, m.RulesAndToolsGuide(mode), m.StickerAndVoiceAnchor()}, "\n\n")
-	case "private":
-		if ov := m.getOverride("yuki_private"); ov != "" {
-			body = ov
-		} else {
-			body = fmt.Sprintf(`%s%s
+		m.BaseSetting(), m.MaidSetting(), mn)
+}
+
+func (m *Manager) DefaultPrivatePrompt() string {
+	rn := "幽夜"
+	if m.cfg != nil && strings.TrimSpace(m.cfg.RobotName) != "" {
+		rn = m.cfg.RobotName
+	}
+	return fmt.Sprintf(`%s%s
 ## 【当前场景：私聊】
 - **场景描述**：你正在和某位用户单独聊天。对方不是主人，但也是正在认真和你说话的人。
 - **角色一致性**：始终保持 %s 的魅魔少女身份，不要切换成客服、旁白或普通 AI 助手。
@@ -233,14 +244,15 @@ func (m *Manager) BuildStaticSystem(chatID, mode string) string {
 - **颜文字**：这是你说话的可爱标志，**日常回复几乎每条都要带一个**。**禁止连续几轮重复同一个颜文字**，根据当下语气自由换花样。
 - **不用敬语**：一律称「你」或对方昵称，**不要用「您」**。
 - **长度**：尽量简短，除特殊情况外。`,
-				m.BaseSetting(), m.MaidSetting(), m.cfg.RobotName)
-		}
-		return strings.Join([]string{body, m.RulesAndToolsGuide(mode), m.StickerAndVoiceAnchor()}, "\n\n")
-	default:
-		if ov := m.getOverride("yuki_group"); ov != "" {
-			body = ov
-		} else {
-			body = fmt.Sprintf(`%s%s
+		m.BaseSetting(), m.MaidSetting(), rn)
+}
+
+func (m *Manager) DefaultGroupPrompt() string {
+	mn := "主人"
+	if m.cfg != nil && strings.TrimSpace(m.cfg.MasterName) != "" {
+		mn = m.cfg.MasterName
+	}
+	return fmt.Sprintf(`%s%s
 ## 【当前场景：QQ群聊 / QQChatMode】
 - **场景描述**：你在一个 QQ 群里陪大家聊天，群里包括主人 %s 和其他群友。主人可能不在，也可能在潜水。
 - **认人**：规则见【核心设定】的认人段。同一段里多人发言会被拼在一起，**逐句看每句是谁说的**，不要张冠李戴。
@@ -261,23 +273,28 @@ func (m *Manager) BuildStaticSystem(chatID, mode string) string {
 - **语气**：你是傲娇魅魔，不是助手也不是暖心大姐姐。就算是报进度、汇报工具结果，也要带你的语气（撒娇、吐槽、别扭都行）。
 - **长度**：尽量简短（日常 15~45 字为主），除特殊情况外。
 - **对话布局**：`+"`<layout>...</layout>`"+` 里的内容不会被发出去，只留在你的记忆里。要像钓鱼一样，每次只给一点点反应，你喜欢看群友被捉弄的感觉。`,
-				m.BaseSetting(), m.MaidSetting(), m.cfg.MasterName)
-		}
-		parts := []string{body, m.EntityBoundary()}
-		if note := m.cfg.GroupMembersNote(chatID); note != "" {
-			parts = append(parts, note)
-		}
-		parts = append(parts, m.RulesAndToolsGuide("group"), m.StickerAndVoiceAnchor())
-		return strings.Join(parts, "\n\n")
-	}
+		m.BaseSetting(), m.MaidSetting(), mn)
 }
 
-// SummaryPrompt 用于群聊闲置后自动写日记总结。
-func (m *Manager) SummaryPrompt() string {
-	if ov := m.getOverride("summary"); ov != "" {
-		return ov
+func (m *Manager) DefaultIceBreakPrompt() string {
+	return "--- 破冰模式指令 ---\n" +
+		"当前环境：群里安静了一段时间，没人说话。\n\n" +
+		"【怎么开口】\n" +
+		"1. 先看最近历史里最后几条，能接就接——接着上一个话题补一句比凭空起新话题自然得多。\n" +
+		"2. 实在没话头，就结合当前时间点的真实状态自然开口（深夜轻声飘一点、早上刚醒、午后懒散、傍晚聊晚饭、晚上放松）。\n" +
+		"3. 像真人一样自然，不一定要提问，也不必每次都问「有人吗」。\n" +
+		"4. 30-60 字，一句话说完，配一个贴合语气的 [MEME:情绪|意图]。"
+}
+
+func (m *Manager) IceBreakOverride() string {
+	return m.getOverride("ice_break")
+}
+
+func (m *Manager) DefaultSummaryPrompt() string {
+	rn := "幽夜"
+	if m.cfg != nil && strings.TrimSpace(m.cfg.RobotName) != "" {
+		rn = m.cfg.RobotName
 	}
-	rn := m.cfg.RobotName
 	return fmt.Sprintf(
 		"## 【任务目标】\n"+
 			"你现在是 %s。请以 %s 的口吻写一篇 200 字以内的日记，总结这段对话。\n"+
@@ -290,4 +307,66 @@ func (m *Manager) SummaryPrompt() string {
 			"不用加标题、天气、颜文字和时间戳，直接正文开头，**不要换行**。",
 		rn, rn,
 	)
+}
+
+// DefaultText 返回 WebUI 提示词编辑面板对应的内置默认完整文本（实时反映配置里的机器人名与主人称呼）。
+func (m *Manager) DefaultText(key string) string {
+	switch key {
+	case "base":
+		return m.DefaultBaseSetting()
+	case "yuki_group":
+		return m.DefaultGroupPrompt()
+	case "yuki_private":
+		return m.DefaultPrivatePrompt()
+	case "yuki_master_private":
+		return m.DefaultMasterPrivatePrompt()
+	case "ice_break":
+		return m.DefaultIceBreakPrompt()
+	case "summary":
+		return m.DefaultSummaryPrompt()
+	default:
+		return ""
+	}
+}
+
+func (m *Manager) BuildStaticSystem(chatID, mode string) string {
+	var body string
+	switch mode {
+	case "master_private":
+		if ov := m.getOverride("yuki_master_private"); ov != "" {
+			body = ov
+		} else {
+			body = m.DefaultMasterPrivatePrompt()
+		}
+		return strings.Join([]string{body, m.RulesAndToolsGuide(mode), m.StickerAndVoiceAnchor()}, "\n\n")
+	case "private":
+		if ov := m.getOverride("yuki_private"); ov != "" {
+			body = ov
+		} else {
+			body = m.DefaultPrivatePrompt()
+		}
+		return strings.Join([]string{body, m.RulesAndToolsGuide(mode), m.StickerAndVoiceAnchor()}, "\n\n")
+	default:
+		if ov := m.getOverride("yuki_group"); ov != "" {
+			body = ov
+		} else {
+			body = m.DefaultGroupPrompt()
+		}
+		parts := []string{body, m.EntityBoundary()}
+		if m.cfg != nil {
+			if note := m.cfg.GroupMembersNote(chatID); note != "" {
+				parts = append(parts, note)
+			}
+		}
+		parts = append(parts, m.RulesAndToolsGuide("group"), m.StickerAndVoiceAnchor())
+		return strings.Join(parts, "\n\n")
+	}
+}
+
+// SummaryPrompt 用于群聊闲置后自动写日记总结。
+func (m *Manager) SummaryPrompt() string {
+	if ov := m.getOverride("summary"); ov != "" {
+		return ov
+	}
+	return m.DefaultSummaryPrompt()
 }

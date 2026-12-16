@@ -179,6 +179,16 @@ daily_poster:
   min_messages: 20
   theme: gothic
 
+# 主动陪伴与活人感生活线（均支持 WebUI 控制台实时热开关）
+companion:
+  master_care_enabled: true       # 主人电脑状态轻陪伴（熬夜催睡/长时间专注歇息，需开启 status_pull_enabled）
+  late_night_start_hour: 1        # 熬夜催睡起始小时（默认凌晨 01:00）
+  late_night_end_hour: 5          # 熬夜催睡结束小时（默认凌晨 05:00）
+  max_daily_master_care: 2        # 每天最多主动关怀次数（严防打扰）
+  care_cooldown_hours: 4          # 两次主动关怀最短间隔小时
+  birthday_care_enabled: true     # 生日与小本本当日重要日程主动记挂
+  daily_life_state_enabled: true  # 幽夜每日四时段小日子状态线（0% 破坏 KV-Cache）
+
 # 通用 MCP 客户端（支持 streamable HTTP 与懒加载 stdio，空闲自动释放进程）
 mcp_servers: []
 #  - name: phone

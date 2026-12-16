@@ -1185,3 +1185,46 @@ func TestConsolidatedAndPrunedToolRegistry(t *testing.T) {
 		t.Fatalf("expected sandbox read_feeds ok, got %+v", res)
 	}
 }
+
+
+func TestPersistentSetReminderTool(t *testing.T) {
+	st, err := memory.Open(filepath.Join(t.TempDir(), "rem.db"), nil)
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	reg := NewRegistry()
+	RegisterActionTools(reg, ActionDeps{
+		Config:      config.Default(),
+		Memory:      st,
+		ProjectRoot: t.TempDir(),
+		NoNapCat:    false,
+	})
+	tc := ToolContext{ChatID: "P_REM_TEST", Mode: "master_private", IsMaster: true}
+
+	// 1. 绝对时间 + 每天循环
+	add1 := reg.Execute(context.Background(), tc, "set_reminder", `{"due_at":"明天 08:30","repeat":"daily","message":"记得吃早饭"}`)
+	if !add1.Success || !strings.Contains(add1.Content, "每天循环") || !strings.Contains(add1.Content, "#1") {
+		t.Fatalf("expected persistent daily reminder #1, got %+v", add1)
+	}
+	// 2. 相对延迟
+	add2 := reg.Execute(context.Background(), tc, "set_reminder", `{"delay_seconds":600,"message":"十分钟后看锅"}`)
+	if !add2.Success || !strings.Contains(add2.Content, "#2") {
+		t.Fatalf("expected persistent relative reminder #2, got %+v", add2)
+	}
+	// 3. 查询待触发列表
+	ls := reg.Execute(context.Background(), tc, "set_reminder", `{"action":"list"}`)
+	if !ls.Success || !strings.Contains(ls.Content, "记得吃早饭") || !strings.Contains(ls.Content, "十分钟后看锅") {
+		t.Fatalf("expected both reminders listed, got %+v", ls)
+	}
+	// 4. 取消 #2
+	cn := reg.Execute(context.Background(), tc, "set_reminder", `{"action":"cancel","reminder_id":2}`)
+	if !cn.Success {
+		t.Fatalf("expected cancel #2 ok, got %+v", cn)
+	}
+	ls2 := reg.Execute(context.Background(), tc, "set_reminder", `{"action":"list"}`)
+	if strings.Contains(ls2.Content, "十分钟后看锅") || !strings.Contains(ls2.Content, "记得吃早饭") {
+		t.Fatalf("expected #2 removed and #1 kept, got %+v", ls2)
+	}
+}

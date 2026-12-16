@@ -229,6 +229,25 @@ CREATE TABLE IF NOT EXISTS group_state (
 	active INTEGER NOT NULL DEFAULT 1,
 	updated_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS reminders (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	chat_id TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	message TEXT NOT NULL,
+	due_at INTEGER NOT NULL,
+	repeat_rule TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'pending',
+	created_at INTEGER NOT NULL,
+	last_fired_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);
+
+CREATE TABLE IF NOT EXISTS companion_kv (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL DEFAULT ''
+);
 `
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err

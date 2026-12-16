@@ -44,11 +44,17 @@ type Engine struct {
 	projectRoot string
 	testGroup   int64
 
-	mu          sync.Mutex
-	chats       map[string]*chatActivity
-	lastSignD   string
-	lastLikeD   string
-	lastPosterD string
+	mu               sync.Mutex
+	chats            map[string]*chatActivity
+	lastSignD        string
+	lastLikeD        string
+	lastPosterD      string
+	lastStatusPollAt time.Time
+	lastBdayCheckAt  time.Time
+	lastMasterSnap   tools.MasterStatusSnapshot
+	focusProcess     string
+	focusStreak      int
+	lifeGenInFlight  bool
 }
 
 // SetExtras 挂载可选的群黑话自动矿工与每日群报海报渲染依赖。
@@ -131,17 +137,35 @@ func (e *Engine) RecordTurn(chatID, mode string) {
 }
 
 func (e *Engine) Run(ctx context.Context) {
+	reminderTicker := time.NewTicker(10 * time.Second)
+	defer reminderTicker.Stop()
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
+
+	// 启动后稍等 8 秒静默初始化本时段小日子状态（不阻塞主流程）
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(8 * time.Second):
+			e.tickDailyLifeState(ctx, time.Now())
+		}
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case now := <-reminderTicker.C:
+			e.tickReminders(ctx, now)
 		case now := <-ticker.C:
 			e.tickAutoDiary(ctx, now)
 			e.tickIceBreak(ctx, now)
 			e.tickDailyJobs(ctx, now)
 			e.tickDailyPoster(ctx, now)
+			e.tickDailyLifeState(ctx, now)
+			e.tickMasterStatusCompanion(ctx, now)
+			e.tickBirthdayAndScheduleCare(ctx, now)
 			if e.jargonMiner != nil {
 				e.jargonMiner.Tick(ctx, now)
 			}

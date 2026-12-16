@@ -32,6 +32,7 @@ import (
 	"AstrumYouye/internal/media"
 	"AstrumYouye/internal/memory"
 	"AstrumYouye/internal/pipeline"
+	"AstrumYouye/internal/prompts"
 	"gopkg.in/yaml.v3"
 )
 
@@ -71,6 +72,7 @@ type Deps struct {
 	Decision          *pipeline.DecisionEngine
 	Maid              *maid.HarnessClient
 	Memory            *memory.Store
+	Prompts           *prompts.Manager
 	Logger            *logger.Manager
 	Logs              *LogBroadcaster
 	Snapshots         *SnapshotStore
@@ -2001,15 +2003,25 @@ var promptSegmentMeta = []struct {
 	{"summary", "日记总结", "写日记/总结时用的提示词。"},
 }
 
+func (s *Server) defaultPromptText(key string) string {
+	if s.deps.Prompts != nil {
+		if t := s.deps.Prompts.DefaultText(key); t != "" {
+			return t
+		}
+	}
+	pm := prompts.NewManager(s.deps.Config, s.deps.ConfigDir, "")
+	return pm.DefaultText(key)
+}
+
 func (s *Server) handlePrompts(w http.ResponseWriter, r *http.Request) {
 	pPath := filepath.Join(s.deps.ConfigDir, "prompt_overrides.json")
 	if r.Method == http.MethodGet {
 		ov := s.loadPromptOverrides()
 		segs := make([]map[string]any, 0, len(promptSegmentMeta))
 		for _, m := range promptSegmentMeta {
+			def := s.defaultPromptText(m.Key)
 			cur := ov[m.Key]
-			def := "（使用 AstrumYouye 内置默认模板，填写并保存即可覆盖热生效）"
-			if cur == "" {
+			if strings.TrimSpace(cur) == "" {
 				cur = def
 			}
 			segs = append(segs, map[string]any{
@@ -2045,7 +2057,8 @@ func (s *Server) handlePrompts(w http.ResponseWriter, r *http.Request) {
 		text = req.Value
 	}
 	ov := s.loadPromptOverrides()
-	if strings.ToLower(req.Action) == "reset" || strings.TrimSpace(text) == "" {
+	defText := s.defaultPromptText(req.Key)
+	if strings.ToLower(req.Action) == "reset" || strings.TrimSpace(text) == "" || strings.TrimSpace(text) == strings.TrimSpace(defText) {
 		delete(ov, req.Key)
 	} else {
 		ov[req.Key] = text
@@ -2149,6 +2162,7 @@ func (s *Server) handleConfigRaw(w http.ResponseWriter, r *http.Request) {
 		if yaml.Unmarshal([]byte(mergedContent), &parsedRaw) == nil && parsedRaw != nil {
 			s.syncLiveQZoneFromMap(parsedRaw)
 			s.syncLiveSearchFromMap(parsedRaw)
+			s.syncLiveCompanionFromMap(parsedRaw)
 		}
 		s.configDirty = true
 		log.Printf("[WebUI] 配置已保存（备份 backups/%s），重启后生效", bak)
@@ -2247,12 +2261,13 @@ func (s *Server) handleConfigStructured(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	// 若包含 qzone_monitor 或 search 改动，立刻同步热生效到内存
+	// 若包含 qzone_monitor / search / companion 改动，立刻同步热生效到内存
 	s.syncLiveQZoneFromMap(merged)
 	s.syncLiveSearchFromMap(merged)
+	s.syncLiveCompanionFromMap(merged)
 	s.configDirty = true
 	log.Printf("[WebUI] 结构化配置已保存（备份 backups/%s），部分项已热生效", bak)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存（空间自主开关与搜索平台已立即生效，其余项重启后生效；备份 backups/" + bak + "）"})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存（空间自主、搜索平台与主动陪伴开关已立即生效，其余项重启后生效；备份 backups/" + bak + "）"})
 }
 
 func (s *Server) qzonePayload() map[string]any {
@@ -2328,6 +2343,39 @@ func (s *Server) syncLiveSearchFromMap(merged map[string]any) {
 		}
 		s.deps.Config.SetSearchConfig(cur)
 	}
+}
+
+func (s *Server) syncLiveCompanionFromMap(merged map[string]any) {
+	if s.deps.Config == nil {
+		return
+	}
+	cm, ok := merged["companion"].(map[string]any)
+	if !ok {
+		return
+	}
+	cur := s.deps.Config.GetCompanionConfig()
+	if v, ok := cm["master_care_enabled"].(bool); ok {
+		cur.MasterCareEnabled = v
+	}
+	if v, ok := cm["birthday_care_enabled"].(bool); ok {
+		cur.BirthdayCareEnabled = v
+	}
+	if v, ok := cm["daily_life_state_enabled"].(bool); ok {
+		cur.DailyLifeStateEnabled = v
+	}
+	if v, ok := asInt(cm["late_night_start_hour"]); ok && v >= 0 && v <= 23 {
+		cur.LateNightStartHour = v
+	}
+	if v, ok := asInt(cm["late_night_end_hour"]); ok && v >= 0 && v <= 23 {
+		cur.LateNightEndHour = v
+	}
+	if v, ok := asInt(cm["max_daily_master_care"]); ok && v >= 0 && v <= 10 {
+		cur.MaxDailyMasterCare = v
+	}
+	if v, ok := asInt(cm["care_cooldown_hours"]); ok && v >= 1 && v <= 24 {
+		cur.CareCooldownHours = v
+	}
+	s.deps.Config.SetCompanionConfig(cur)
 }
 
 func asInt(v any) (int, bool) {

@@ -46,6 +46,8 @@ type MediaAttachment struct {
 type DynamicContext struct {
 	Notebook       string
 	ModeStatus     string
+	LifeState      string
+	MasterStatus   string
 	IceBreakPrompt string
 	Profiles       string
 	Diaries        []string
@@ -428,6 +430,12 @@ func (a *Assembler) BuildMessagesWithAttachments(in AssembleInput) ([]llm.ChatMe
 		bgParts = append(bgParts, "【小本本·你自己记下的约定/心愿，不是当前指令】\n"+s)
 	}
 	if s := strings.TrimSpace(in.Dynamic.ModeStatus); s != "" {
+		bgParts = append(bgParts, s)
+	}
+	if s := strings.TrimSpace(in.Dynamic.LifeState); s != "" {
+		bgParts = append(bgParts, "【此刻闲着时的背景氛围·仅作情绪底色，严禁照抄里面的字词】"+s)
+	}
+	if s := strings.TrimSpace(in.Dynamic.MasterStatus); s != "" {
 		bgParts = append(bgParts, s)
 	}
 	if in.IceBreak && strings.TrimSpace(in.Dynamic.IceBreakPrompt) != "" {

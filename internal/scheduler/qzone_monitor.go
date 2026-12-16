@@ -439,8 +439,11 @@ func (m *QZoneMonitor) decideAutonomousMood(ctx context.Context, now time.Time, 
 	var ctxParts []string
 	ctxParts = append(ctxParts, fmt.Sprintf("当前时间：%s（%s）", now.Format("2006年01月02日 15:04"), timePeriodLabel(now.Hour())))
 
-	// 拉取少量近期日记/小本本感受作为灵感（不包含任何敏感 QQ 号或群号）
+	// 拉取少量近期日记/小本本感受与幽夜今日小日子状态作为灵感（不包含任何敏感 QQ 号或群号）
 	if m.memory != nil {
+		if life := m.memory.LatestDailyLifeState(now); life != "" {
+			ctxParts = append(ctxParts, "你今天这个时段的小日子状态："+life)
+		}
 		if diaries, err := m.memory.ListDiaries("all", "", 4); err == nil && len(diaries) > 0 {
 			var dLines []string
 			for _, d := range diaries {

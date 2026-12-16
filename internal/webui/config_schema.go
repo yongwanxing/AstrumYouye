@@ -191,6 +191,18 @@ func buildConfigSections() []ConfigSectionSchema {
 				{Path: "search.amap_api_key", Label: "高德地图 Key", Type: "str", Default: "", Secret: true},
 			},
 		},
+		{
+			ID: "companion", Title: "主动陪伴与活人感生活线", Subtitle: "控制主人电脑状态轻陪伴（熬夜催睡/专注休息）、生日与小本本日程记挂、以及幽夜每日四时段小日子状态线（修改立即热生效）。", Icon: "🌙",
+			Fields: []ConfigFieldSchema{
+				{Path: "companion.master_care_enabled", Label: "主人电脑状态轻陪伴", Hint: "需同时开启 status_pull_enabled；支持熬夜催睡与连续专注歇息提醒", Type: "bool", Default: true},
+				{Path: "companion.late_night_start_hour", Label: "熬夜催睡起始小时", Type: "int", Default: 1, Unit: "点"},
+				{Path: "companion.late_night_end_hour", Label: "熬夜催睡结束小时", Type: "int", Default: 5, Unit: "点"},
+				{Path: "companion.max_daily_master_care", Label: "每日主动陪伴上限", Hint: "严格防打扰，默认每天最多 2 次", Type: "int", Default: 2, Unit: "次"},
+				{Path: "companion.care_cooldown_hours", Label: "两次陪伴最短冷却", Type: "int", Default: 4, Unit: "小时"},
+				{Path: "companion.birthday_care_enabled", Label: "生日与重要日程自动记挂", Hint: "自动记挂主人/幽夜/熟人生日与小本本当日约定", Type: "bool", Default: true},
+				{Path: "companion.daily_life_state_enabled", Label: "幽夜每日四时段小日子状态线", Hint: "早/午/晚/深夜生成简短心情底色，仅用于冷场破冰与 QQ 空间说说灵感（绝不污染日常连续聊天）", Type: "bool", Default: true},
+			},
+		},
 	}
 }
 

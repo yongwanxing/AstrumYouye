@@ -353,3 +353,54 @@ func TestWebUIStickerUploadAndMetadataUpdate(t *testing.T) {
 		t.Fatalf("sticker metadata update not persisted: %+v", rows2)
 	}
 }
+
+
+func TestWebUIPromptsReturnsRealDefaultTemplates(t *testing.T) {
+	tmp := t.TempDir()
+	_ = os.WriteFile(filepath.Join(tmp, "webui.json"), []byte(`{"username":"astrbot","password":"secret123","session_ttl":3600}`), 0o600)
+	cfg := config.Default()
+	cfg.RobotName = "幽夜"
+	cfg.MasterName = "测试主人"
+	srv := NewServer(Deps{
+		Config:      cfg,
+		ConfigDir:   tmp,
+		ProjectRoot: tmp,
+	})
+	cookie := loginCookie(t, srv)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/prompts", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/prompts status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var parsed struct {
+		OK       bool `json:"ok"`
+		Segments []struct {
+			Key           string `json:"key"`
+			Text          string `json:"text"`
+			Default       string `json:"default"`
+			DefaultLength int    `json:"default_length"`
+		} `json:"segments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil || !parsed.OK || len(parsed.Segments) != 6 {
+		t.Fatalf("unexpected prompts response: %s", rec.Body.String())
+	}
+	wantSub := map[string]string{
+		"base":                "核心设定",
+		"yuki_group":          "QQ群聊",
+		"yuki_private":        "当前场景：私聊",
+		"yuki_master_private": "当前场景：主人私聊",
+		"ice_break":           "破冰模式指令",
+		"summary":             "写一篇 200 字以内的日记",
+	}
+	for _, seg := range parsed.Segments {
+		if strings.Contains(seg.Text, "内置默认模板") || seg.DefaultLength < 100 {
+			t.Fatalf("prompt %q still placeholder or too short: len=%d text=%q", seg.Key, seg.DefaultLength, seg.Text)
+		}
+		if sub, ok := wantSub[seg.Key]; ok && !strings.Contains(seg.Default, sub) {
+			t.Fatalf("prompt %q missing expected content %q", seg.Key, sub)
+		}
+	}
+}
