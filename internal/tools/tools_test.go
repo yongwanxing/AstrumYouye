@@ -1228,3 +1228,51 @@ func TestPersistentSetReminderTool(t *testing.T) {
 		t.Fatalf("expected #2 removed and #1 kept, got %+v", ls2)
 	}
 }
+
+
+func TestRenderMarkdownMathFormulasAndOrderedList(t *testing.T) {
+	md := `### 一、标准形式
+$$y'' + py' + qy = 0$$
+
+### 二、解题两步走
+1. 写特征方程：把 $y'' \to r^2$，$y' \to r$，$y \to 1$，得到：
+
+$$r^2 + pr + q = 0$$
+
+2. 求特征根 $r_1, r_2$，直接套通解公式：
+
+| 特征根的情况 | 通解公式 |
+| --- | --- |
+| 两个不等实根 ($r_1 \neq r_2$) | $y = C_1 e^{r_1 x} + C_2 e^{r_2 x}$ |
+| 一对共轭复根 ($r = \alpha \pm \beta i$) | $y = e^{\alpha x}(C_1 \cos \beta x + C_2 \sin \beta x)$ |
+
+> 顺便测试积分与分式：$\int_0^\infty \frac{1}{\sqrt{1+x^2}} dx$，以及货币 $10 到 $20 和代码 ` + "`$HOME`" + `。`
+
+	rendered := RenderMarkdownToHTML(md)
+	for _, want := range []string{
+		`<div class="math-block">`,
+		`″`,
+		`<ol start="2">`,
+		`≠`,
+		`α`,
+		`±`,
+		`β`,
+		`<span class="m-fn">cos</span>`,
+		`<span class="m-fn">sin</span>`,
+		`<sup><var>r</var><sub><span class="m-num">1</span></sub><var>x</var></sup>`,
+		`<span class="m-frac">`,
+		`<span class="m-sqrt">`,
+		`∞`,
+		`<code>$HOME</code>`,
+		`$10 到 $20`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered markdown missing %q:\n%s", want, rendered)
+		}
+	}
+	for _, rawLeak := range []string{`$$`, `\to`, `\neq`, `\alpha`, `\beta`, `\cos`, `\frac`} {
+		if strings.Contains(rendered, rawLeak) {
+			t.Fatalf("raw LaTeX %q leaked into HTML:\n%s", rawLeak, rendered)
+		}
+	}
+}

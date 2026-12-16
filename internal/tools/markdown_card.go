@@ -24,7 +24,7 @@ var (
 	mdStrikeRe     = regexp.MustCompile(`~~(.+?)~~`)
 	mdItalicRe     = regexp.MustCompile(`\*([^*\n]+)\*`)
 	mdLinkRe       = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^\s)]+)\)`)
-	mdOrderedRe    = regexp.MustCompile(`^\d+\.\s+(.+)$`)
+	mdOrderedRe    = regexp.MustCompile(`^(\d+)\.\s+(.+)$`)
 )
 
 // RenderMarkdownToHTML 是零外部依赖纯 Go Markdown -> HTML 安全渲染器（支持标题/代码块/表格/引用/列表/行内样式）。
@@ -61,11 +61,36 @@ func RenderMarkdownToHTML(md string) string {
 		t := strings.TrimSpace(line)
 		t = strings.TrimPrefix(t, "|")
 		t = strings.TrimSuffix(t, "|")
-		raw := strings.Split(t, "|")
-		cells := make([]string, 0, len(raw))
-		for _, c := range raw {
-			cells = append(cells, strings.TrimSpace(c))
+		var cells []string
+		var cur strings.Builder
+		inCode := false
+		inMath := false
+		for j := 0; j < len(t); j++ {
+			ch := t[j]
+			if ch == '\\' && j+1 < len(t) {
+				cur.WriteByte(ch)
+				cur.WriteByte(t[j+1])
+				j++
+				continue
+			}
+			if ch == '`' && !inMath {
+				inCode = !inCode
+				cur.WriteByte(ch)
+				continue
+			}
+			if ch == '$' && !inCode {
+				inMath = !inMath
+				cur.WriteByte(ch)
+				continue
+			}
+			if ch == '|' && !inCode && !inMath {
+				cells = append(cells, strings.TrimSpace(cur.String()))
+				cur.Reset()
+				continue
+			}
+			cur.WriteByte(ch)
 		}
+		cells = append(cells, strings.TrimSpace(cur.String()))
 		return cells
 	}
 
@@ -99,6 +124,58 @@ func RenderMarkdownToHTML(md string) string {
 
 		if trimmed == "" {
 			closeLists()
+			continue
+		}
+
+		// 独立数学公式块（单行 $$...$$ / \[...\] 或多行 $$ ... $$）
+		if strings.HasPrefix(trimmed, "$$") {
+			closeLists()
+			if len(trimmed) > 4 && strings.HasSuffix(trimmed, "$$") {
+				expr := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
+				out.WriteString(RenderLaTeXMathToHTML(expr, true) + "\n")
+				continue
+			}
+			var mathLines []string
+			if rest := strings.TrimSpace(trimmed[2:]); rest != "" {
+				mathLines = append(mathLines, rest)
+			}
+			for i+1 < len(lines) {
+				i++
+				lt := strings.TrimSpace(lines[i])
+				if strings.HasSuffix(lt, "$$") {
+					if pre := strings.TrimSpace(strings.TrimSuffix(lt, "$$")); pre != "" {
+						mathLines = append(mathLines, pre)
+					}
+					break
+				}
+				mathLines = append(mathLines, lines[i])
+			}
+			out.WriteString(RenderLaTeXMathToHTML(strings.Join(mathLines, "\n"), true) + "\n")
+			continue
+		}
+		if strings.HasPrefix(trimmed, `\[`) {
+			closeLists()
+			if len(trimmed) > 4 && strings.HasSuffix(trimmed, `\]`) {
+				expr := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
+				out.WriteString(RenderLaTeXMathToHTML(expr, true) + "\n")
+				continue
+			}
+			var mathLines []string
+			if rest := strings.TrimSpace(trimmed[2:]); rest != "" {
+				mathLines = append(mathLines, rest)
+			}
+			for i+1 < len(lines) {
+				i++
+				lt := strings.TrimSpace(lines[i])
+				if strings.HasSuffix(lt, `\]`) {
+					if pre := strings.TrimSpace(strings.TrimSuffix(lt, `\]`)); pre != "" {
+						mathLines = append(mathLines, pre)
+					}
+					break
+				}
+				mathLines = append(mathLines, lines[i])
+			}
+			out.WriteString(RenderLaTeXMathToHTML(strings.Join(mathLines, "\n"), true) + "\n")
 			continue
 		}
 
@@ -203,17 +280,21 @@ func RenderMarkdownToHTML(md string) string {
 			continue
 		}
 
-		// 有序列表
-		if m := mdOrderedRe.FindStringSubmatch(trimmed); len(m) == 2 {
+		// 有序列表（保留原始起始编号，防止中间插入公式块后下一项重置为 1.）
+		if m := mdOrderedRe.FindStringSubmatch(trimmed); len(m) == 3 {
 			if inUL {
 				out.WriteString("</ul>\n")
 				inUL = false
 			}
 			if !inOL {
-				out.WriteString("<ol>\n")
+				if m[1] != "1" {
+					out.WriteString(`<ol start="` + m[1] + `">` + "\n")
+				} else {
+					out.WriteString("<ol>\n")
+				}
 				inOL = true
 			}
-			out.WriteString("<li>" + renderInlineMD(m[1]) + "</li>\n")
+			out.WriteString("<li>" + renderInlineMD(m[2]) + "</li>\n")
 			continue
 		}
 
@@ -230,7 +311,7 @@ func RenderMarkdownToHTML(md string) string {
 }
 
 func renderInlineMD(s string) string {
-	// 先提取行内代码占位，避免内部 * ~ 被误替换
+	// 1. 先提取行内代码占位，避免内部 * ~ $ 被误替换
 	var codes []string
 	masked := mdInlineCodeRe.ReplaceAllStringFunc(s, func(m string) string {
 		inner := strings.TrimSuffix(strings.TrimPrefix(m, "`"), "`")
@@ -238,11 +319,18 @@ func renderInlineMD(s string) string {
 		codes = append(codes, "<code>"+html.EscapeString(inner)+"</code>")
 		return fmt.Sprintf("\x00CODE%d\x00", idx)
 	})
+	// 2. 提取并渲染行内/嵌入式 LaTeX 数学公式（防止内部 * _ < > 被 Markdown 破坏）
+	var maths []string
+	masked = extractInlineMathTokens(masked, &maths)
+
 	esc := html.EscapeString(masked)
 	esc = mdLinkRe.ReplaceAllString(esc, `<span class="link">$1</span>`)
 	esc = mdBoldRe.ReplaceAllString(esc, `<strong>$1</strong>`)
 	esc = mdStrikeRe.ReplaceAllString(esc, `<del>$1</del>`)
 	esc = mdItalicRe.ReplaceAllString(esc, `<em>$1</em>`)
+	for i, m := range maths {
+		esc = strings.ReplaceAll(esc, fmt.Sprintf("\x00MATH%d\x00", i), m)
+	}
 	for i, c := range codes {
 		esc = strings.ReplaceAll(esc, fmt.Sprintf("\x00CODE%d\x00", i), c)
 	}
@@ -410,6 +498,101 @@ func BuildMarkdownCardHTML(title, subtitle, mdBody, theme, robotName string) str
   th { background: %s; color: %s; text-align: left; padding: 9px 12px; font-weight: 600; }
   td { padding: 8px 12px; border-top: 1px solid %s; }
   .link { color: %s; text-decoration: underline; }
+  /* LaTeX 数学公式印刷级离线排版 */
+  .math-inline, .math-block {
+    font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Times New Roman", "Noto Serif CJK SC", Georgia, serif;
+    letter-spacing: 0.2px;
+  }
+  .math-inline {
+    display: inline-block;
+    font-size: 1.06em;
+    padding: 0 3px;
+    vertical-align: baseline;
+  }
+  .math-block {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    margin: 12px 0;
+    padding: 12px 18px;
+    font-size: 19px;
+    line-height: 1.5;
+    background: %s;
+    border: 1px solid %s;
+    border-radius: 12px;
+    overflow-x: auto;
+  }
+  .math-inline var, .math-block var { font-style: italic; font-weight: 500; }
+  .math-inline .m-fn, .math-block .m-fn,
+  .math-inline .m-rm, .math-block .m-rm { font-style: normal; }
+  .math-inline .m-fn, .math-block .m-fn { margin: 0 2px; }
+  .math-inline .m-bf, .math-block .m-bf { font-weight: 700; font-style: normal; }
+  .math-inline .m-text, .math-block .m-text {
+    font-family: "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    font-style: normal;
+    font-size: 0.92em;
+    margin: 0 2px;
+  }
+  .math-inline .m-op, .math-block .m-op { margin: 0 3px; font-style: normal; }
+  .math-inline .m-punc, .math-block .m-punc { margin-right: 4px; font-style: normal; }
+  .math-inline .m-sp, .math-block .m-sp { display: inline-block; width: 4px; }
+  .math-inline .m-quad, .math-block .m-quad { display: inline-block; width: 14px; }
+  .math-inline .m-qquad, .math-block .m-qquad { display: inline-block; width: 26px; }
+  .math-inline sup, .math-block sup,
+  .math-inline sub, .math-block sub {
+    font-size: 0.72em;
+    line-height: 1;
+    position: relative;
+  }
+  .math-inline sup, .math-block sup { vertical-align: super; top: -0.15em; }
+  .math-inline sub, .math-block sub { vertical-align: sub; bottom: -0.08em; }
+  .m-subsup {
+    display: inline-flex;
+    flex-direction: column;
+    vertical-align: middle;
+    font-size: 0.72em;
+    line-height: 1.05;
+    margin-left: 1px;
+    text-align: left;
+  }
+  .m-frac {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    vertical-align: middle;
+    margin: 0 4px;
+    font-size: 0.92em;
+    line-height: 1.25;
+  }
+  .m-num-part { padding: 0 4px 2px; border-bottom: 1.2px solid currentColor; text-align: center; }
+  .m-den-part { padding: 2px 4px 0; text-align: center; }
+  .m-sqrt-wrap { display: inline-flex; align-items: baseline; }
+  .m-root-idx { font-size: 0.65em; margin-right: -3px; transform: translateY(-0.4em); }
+  .m-sqrt { display: inline-flex; align-items: stretch; margin: 0 2px; }
+  .m-rad { font-size: 1.12em; line-height: 1.1; margin-right: 1px; }
+  .m-rad-body { border-top: 1.2px solid currentColor; padding: 1px 4px 0 3px; }
+  .m-over { text-decoration: overline; padding: 0 1px; }
+  .m-under { text-decoration: underline; padding: 0 1px; }
+  .m-accent { display: inline-flex; flex-direction: column; align-items: center; line-height: 1; }
+  .m-acc-mark { font-size: 0.65em; line-height: 0.6; margin-bottom: 1px; font-style: normal; }
+  .m-bigop {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    vertical-align: middle;
+    margin: 0 4px;
+    line-height: 1.1;
+  }
+  .m-bigop .m-op-sym { font-size: 1.35em; font-style: normal; }
+  .m-bigop .m-lim-top, .m-bigop .m-lim-bot { font-size: 0.68em; }
+  .m-delim-lg { font-size: 1.15em; }
+  .m-env { display: inline-flex; align-items: center; vertical-align: middle; margin: 0 3px; }
+  .m-mat { display: inline-flex; flex-direction: column; gap: 3px; }
+  .m-mat-row { display: flex; gap: 12px; align-items: center; }
+  .m-mat-cell { text-align: left; }
+  .m-brace-l { font-size: 2.1em; font-weight: 300; line-height: 1; margin-right: 4px; }
+  .m-br-l, .m-br-r { font-size: 1.8em; font-weight: 300; line-height: 1; margin: 0 2px; }
   .footer {
     margin-top: 20px;
     padding-top: 12px;
@@ -454,6 +637,7 @@ func BuildMarkdownCardHTML(title, subtitle, mdBody, theme, robotName string) str
 		borderCol,
 		tableHeadBg, accentCol, borderCol,
 		accentCol,
+		quoteBg, codeBorder,
 		borderCol, mutedCol,
 		html.EscapeString(title),
 		html.EscapeString(subtitle),
