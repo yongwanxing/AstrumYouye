@@ -254,6 +254,7 @@ func RunLoopWithHooks(
 	sentThoughts := map[string]bool{}
 	toolsExecuted := false
 	drawForced := false
+	drawAckSent := false
 
 	sessionID := tc.SessionAffinityKey()
 
@@ -369,11 +370,37 @@ func RunLoopWithHooks(
 			}
 		}
 
+		// 画图/改图动笔前必先应一声：若本轮模型没顺带说话，优先用 generate_image.ack_text，否则用自然幽夜短句兜底秒发
+		assistantContent := res.Content
+		if thought != "" {
+			for _, call := range res.ToolCalls {
+				if call.Function.Name == "generate_image" || call.Function.Name == "generate_group_poster" {
+					drawAckSent = true
+					break
+				}
+			}
+		} else if !drawAckSent && hooks.OnToolThought != nil {
+			for _, call := range res.ToolCalls {
+				if call.Function.Name == "generate_image" || call.Function.Name == "generate_group_poster" {
+					ack := pickDrawingAck(call.Function.Name, call.Function.Arguments, tc)
+					if ack != "" && !sentThoughts[ack] {
+						sentThoughts[ack] = true
+						drawAckSent = true
+						hooks.OnToolThought(ack, ack)
+						if strings.TrimSpace(assistantContent) == "" {
+							assistantContent = ack
+						}
+					}
+					break
+				}
+			}
+		}
+
 		toolsExecuted = true
 
 		toolMsgs = append(toolMsgs, llm.ChatMessage{
 			Role:      "assistant",
-			Content:   res.Content,
+			Content:   assistantContent,
 			ToolCalls: res.ToolCalls,
 		})
 
@@ -439,4 +466,50 @@ func RunLoopWithHooks(
 		finalRes.Content = "弄好啦，快看看吧～"
 	}
 	return finalRes, toolsExecuted, nil
+}
+
+
+func pickDrawingAck(toolName, rawArgs string, tc ToolContext) string {
+	var parsed struct {
+		AckText    string   `json:"ack_text"`
+		ImagePaths []string `json:"image_paths"`
+	}
+	_ = json.Unmarshal([]byte(rawArgs), &parsed)
+	if custom := cleanLoopThought(parsed.AckText); custom != "" {
+		return custom
+	}
+	if toolName == "generate_group_poster" {
+		return "收到啦，幽夜这就去排今天的手账群报，稍等一下下哦 (๑•̀ㅂ•́)و✧"
+	}
+	isEdit := len(parsed.ImagePaths) > 0
+	var pool []string
+	switch {
+	case tc.IsMaster && isEdit:
+		pool = []string{
+			"好呀主人，这就按你说的改图，稍等幽夜一下下哦 (๑•̀ㅂ•́)و✧",
+			"收到啦主人，人家这就动笔给你改好，马上就好~ (｀・ω・´)",
+			"交给我吧主人，这就照着原图修一下，别着急哦 (￣▽￣)ノ",
+		}
+	case tc.IsMaster:
+		pool = []string{
+			"好呀主人，幽夜这就铺画板开工，稍等一下下哦 (๑•̀ㅂ•́)و✧",
+			"收到啦主人，人家这就提笔画给你看，马上就好~ (｀・ω・´)",
+			"哼，既然主人开口了，这就立刻动笔画啦，等我一会儿哦 (￣▽￣)ノ",
+		}
+	case isEdit:
+		pool = []string{
+			"好呀，这就按你说的改图，稍等一下下哦 (๑•̀ㅂ•́)و✧",
+			"收到啦，幽夜这就动笔修一下，马上就好~ (｀・ω・´)",
+		}
+	default:
+		pool = []string{
+			"好呀，这就铺画板开工，稍等幽夜一下下哦 (๑•̀ㅂ•́)و✧",
+			"收到啦，人家这就动笔画，马上就好~ (｀・ω・´)",
+		}
+	}
+	idx := int(time.Now().UnixNano()/1e6) % len(pool)
+	if idx < 0 {
+		idx = -idx
+	}
+	return pool[idx]
 }

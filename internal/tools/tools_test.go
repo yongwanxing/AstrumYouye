@@ -1276,3 +1276,97 @@ $$r^2 + pr + q = 0$$
 		}
 	}
 }
+
+
+func TestGenerateImageInstantAckBeforeExecution(t *testing.T) {
+	// 验证：当模型静默发起 generate_image（Content 为空）时，动笔前会立刻先通过 OnToolThought 发出应答
+	// 1) 模型传了 ack_text -> 优先使用 ack_text，且严格早于 generate_image 实际执行
+	// 2) 模型没传 ack_text -> 使用自然幽夜口吻兜底，且同样严格早于 generate_image 执行
+	for _, tcCase := range []struct {
+		name     string
+		toolArgs string
+		wantSub  string
+	}{
+		{
+			name:     "custom_ack_text",
+			toolArgs: `{"prompt":"edit text","ack_text":"好呀，只把「猫」换成「幽」这就改！","image_paths":["[img:001]"]}`,
+			wantSub:  "好呀，只把「猫」换成「幽」这就改！",
+		},
+		{
+			name:     "fallback_ack_text",
+			toolArgs: `{"prompt":"draw gothic girl","image_paths":["[img:002]"]}`,
+			wantSub:  "主人",
+		},
+	} {
+		t.Run(tcCase.name, func(t *testing.T) {
+			round := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				round++
+				w.Header().Set("Content-Type", "text/event-stream")
+				if round == 1 {
+					chunk, _ := json.Marshal(map[string]any{
+						"choices": []map[string]any{{
+							"delta": map[string]any{
+								"tool_calls": []map[string]any{{
+									"index": 0,
+									"id":    "call_draw_1",
+									"type":  "function",
+									"function": map[string]any{
+										"name":      "generate_image",
+										"arguments": tcCase.toolArgs,
+									},
+								}},
+							},
+						}},
+					})
+					fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
+					return
+				}
+				chunk, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{
+						"delta": map[string]any{"content": "画好啦，快看看满不满意~"},
+					}},
+				})
+				fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
+			}))
+			defer srv.Close()
+
+			cfg := config.Default()
+			cfg.API.LLMBaseURL = srv.URL + "/v1"
+			cfg.API.LLMAPIKey = "sk-test"
+			cfg.Model.LLM = "mock-llm"
+			client := llm.NewClient(cfg)
+
+			var events []string
+			reg := NewRegistry()
+			reg.Register(Spec{
+				Name: "generate_image",
+				Handler: func(_ context.Context, _ ToolContext, _ string) ToolResult {
+					events = append(events, "exec:generate_image")
+					return ToolResult{Success: true, Content: "图片已生成并发送"}
+				},
+			})
+
+			res, used, err := RunLoopWithHooks(
+				context.Background(), client, reg,
+				ToolContext{ChatID: "G_DRAW", Mode: "group", IsMaster: true},
+				[]llm.ChatMessage{{Role: "user", Content: "把图里的猫改成幽"}},
+				4, nil,
+				LoopHooks{
+					OnToolThought: func(toSend, _ string) {
+						events = append(events, "ack:"+toSend)
+					},
+				},
+			)
+			if err != nil || !used || res == nil {
+				t.Fatalf("unexpected run loop result: res=%+v used=%v err=%v", res, used, err)
+			}
+			if len(events) != 2 || !strings.HasPrefix(events[0], "ack:") || events[1] != "exec:generate_image" {
+				t.Fatalf("expected ack strictly before generate_image execution, got events=%v", events)
+			}
+			if !strings.Contains(events[0], tcCase.wantSub) {
+				t.Fatalf("expected ack containing %q, got %q", tcCase.wantSub, events[0])
+			}
+		})
+	}
+}

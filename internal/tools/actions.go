@@ -38,11 +38,12 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 	// 1. generate_image（1:1 复刻强制自设图 assets/youye/1.jpg、群友人设图、自动参考图与 /images/edits multipart 图生图）
 	reg.Register(Spec{
 		Name:        "generate_image",
-		Description: "根据画面描述生成或编辑图片，自动强制附带幽夜自设参考图/群友人设图走图生图，保存到 output 目录并自动发送到当前聊天。",
+		Description: "根据画面描述生成或编辑图片，自动强制附带幽夜自设参考图/群友人设图走图生图，保存到 output 目录并自动发送到当前聊天。动笔前请填 ack_text 先自然应一声让对方知道你开工了。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"prompt":      map[string]any{"type": "string", "description": "详细的画面描述（含风格、人物外貌、光线、构图）"},
+				"ack_text":    map[string]any{"type": "string", "description": "动笔前立刻发给聊天室的一句简短自然应答（8~28字，贴合幽夜口吻并点明正在画/改什么，如「好呀，只把「猫」换成「幽」这就改~」），不带[MEME:]"},
 				"size":        map[string]any{"type": "string", "description": "分辨率，默认 1024x1024"},
 				"image_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：参考图路径或 [img:XXX] 索引列表（最多 4 张）"},
 				"target_user": map[string]any{"type": "string", "description": "可选：要画某位群友的自设形象时传对方 QQ 号或昵称，自动附带其人设图"},

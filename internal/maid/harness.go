@@ -18,6 +18,7 @@ const (
 	defaultMaxAge      = 15 * time.Minute
 	pythonReportedFile = "reported.ok"
 	legacyReportedFile = "reported.flag"
+	cancelFlagFile     = "cancel.flag"
 )
 
 type TaskRequest struct {
@@ -168,8 +169,11 @@ func (h *HarnessClient) ListStatus(limit int) []TaskStatusSummary {
 		var res TaskResult
 		hasRes := readJSON(filepath.Join(dir, "result.json"), &res)
 		_, lockErr := os.Stat(filepath.Join(dir, "running.lock"))
+		_, cancelErr := os.Stat(filepath.Join(dir, cancelFlagFile))
 		status := "排队中"
-		if lockErr == nil && !hasRes {
+		if cancelErr == nil && !hasRes {
+			status = "正在取消"
+		} else if lockErr == nil && !hasRes {
 			status = "进行中"
 		} else if hasRes {
 			status = res.Status
@@ -194,6 +198,74 @@ func (h *HarnessClient) ListStatus(limit int) []TaskStatusSummary {
 		out = out[:limit]
 	}
 	return out
+}
+
+// Cancel 立即叫停指定或当前所有「进行中 / 排队中」的小女仆任务：
+// 1. 写入 cancel.flag 通知 AstrumMaidRunner 在 0.5 秒内终止整个子进程树；
+// 2. 提前写入 reported.ok 静音，避免叫停后重复补报刷屏；
+// 3. 尚未被 runner 认领的排队任务直接写 canceled 的 result.json。
+func (h *HarnessClient) Cancel(taskID string) ([]string, error) {
+	if h == nil || strings.TrimSpace(h.TasksDir) == "" {
+		return nil, fmt.Errorf("tasks dir not configured")
+	}
+	targetID := strings.TrimSpace(taskID)
+	var targets []string
+	if targetID != "" {
+		if strings.Contains(targetID, "/") || strings.Contains(targetID, "\\") || strings.Contains(targetID, "..") {
+			return nil, fmt.Errorf("invalid task_id")
+		}
+		dir := filepath.Join(h.TasksDir, targetID)
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			return nil, fmt.Errorf("未找到任务 %s", targetID)
+		}
+		targets = []string{targetID}
+	} else {
+		entries, err := os.ReadDir(h.TasksDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			dir := filepath.Join(h.TasksDir, ent.Name())
+			if _, err := os.Stat(filepath.Join(dir, "result.json")); err == nil {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(dir, "request.json")); err != nil {
+				continue
+			}
+			targets = append(targets, ent.Name())
+		}
+	}
+
+	now := time.Now()
+	nowStr := now.Format(time.RFC3339)
+	var canceled []string
+	for _, id := range targets {
+		dir := filepath.Join(h.TasksDir, id)
+		if _, err := os.Stat(filepath.Join(dir, "result.json")); err == nil {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, cancelFlagFile), []byte(nowStr+"\n"), 0o644); err != nil {
+			return canceled, err
+		}
+		// 提前静音，防止叫停后 WatchLoop 再次补报
+		_ = os.WriteFile(filepath.Join(dir, pythonReportedFile), []byte(nowStr), 0o644)
+		// 尚未启动的排队任务直接收尾
+		if _, lockErr := os.Stat(filepath.Join(dir, "running.lock")); lockErr != nil {
+			_ = writeJSONAtomic(filepath.Join(dir, "result.json"), TaskResult{
+				Status: "canceled",
+				Result: "任务已在排队阶段被主人叫停取消。",
+			})
+		}
+		canceled = append(canceled, id)
+	}
+	sort.Strings(canceled)
+	return canceled, nil
 }
 
 // ScanOptions 控制补报巡检的安全围栏：

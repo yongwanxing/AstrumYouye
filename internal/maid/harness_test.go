@@ -101,3 +101,42 @@ func TestMaidScanSafetyGuards(t *testing.T) {
 		t.Fatalf("unauthorized task directory should not be touched")
 	}
 }
+
+
+func TestHarnessCancelRunningAndQueuedTasks(t *testing.T) {
+	dir := t.TempDir()
+	h := NewHarnessClient(dir)
+
+	// 1. 创建一个排队中任务 + 一个运行中任务
+	idQueued, _, err := h.Delegate("G_TEST", "group", "排队中的测试任务")
+	if err != nil {
+		t.Fatalf("delegate queued: %v", err)
+	}
+	idRunning, _, err := h.Delegate("G_TEST", "group", "运行中的测试任务")
+	if err != nil {
+		t.Fatalf("delegate running: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, idRunning, "running.lock"), []byte("12345\n"), 0o644); err != nil {
+		t.Fatalf("write lock: %v", err)
+	}
+
+	canceled, err := h.Cancel("")
+	if err != nil {
+		t.Fatalf("cancel all failed: %v", err)
+	}
+	if len(canceled) != 2 {
+		t.Fatalf("expected 2 canceled tasks, got %v", canceled)
+	}
+	// 运行中任务应写入 cancel.flag + reported.ok
+	if _, err := os.Stat(filepath.Join(dir, idRunning, cancelFlagFile)); err != nil {
+		t.Fatalf("expected cancel.flag on running task: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, idRunning, pythonReportedFile)); err != nil {
+		t.Fatalf("expected reported.ok on canceled running task: %v", err)
+	}
+	// 排队中任务应直接收尾为 canceled 的 result.json
+	var qRes TaskResult
+	if !readJSON(filepath.Join(dir, idQueued, "result.json"), &qRes) || qRes.Status != "canceled" {
+		t.Fatalf("expected queued task marked canceled, got %+v", qRes)
+	}
+}

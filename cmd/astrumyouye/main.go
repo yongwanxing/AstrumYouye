@@ -1085,6 +1085,7 @@ func main() {
 		NoNapCat:    *noNapCat,
 	}
 	tools.RegisterActionTools(reg, actionDeps)
+	tools.RegisterMCSkinTool(reg, actionDeps)
 	tools.RegisterMusicTools(reg, actionDeps)
 	tools.RegisterQZoneAndLifeTools(reg, actionDeps)
 	browserCtrl := tools.RegisterBrowserTools(reg, actionDeps)
@@ -1402,13 +1403,14 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 
 	reg.Register(tools.Spec{
 		Name:        "maid",
-		Description: "宿主侧小女仆后台工程助手：action=delegate 派发重型多轮写代码/编译/大工程任务（仅主人可用，完成后自动汇报），action=status 查询最近任务进度与结果。",
+		Description: "宿主侧小女仆后台工程助手：action=delegate 派发重型多轮写代码/编译/大工程任务（仅主人可用；除非主人明确要求修改幽夜自身源码，否则严禁擅自派小女仆改动/重编译 /root/AstrumYouye 代码），action=status 查询最近任务进度与结果，action=cancel 立即紧急叫停正在运行或排队中的小女仆任务（仅主人可用）。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"action": map[string]any{"type": "string", "enum": []string{"delegate", "status"}, "description": "delegate(派单给小女仆) 或 status(查最近任务进度)"},
-				"goal":   map[string]any{"type": "string", "description": "action=delegate 时必填：任务目标与验收标准"},
-				"limit":  map[string]any{"type": "integer", "description": "action=status 时可选：返回最近几条，默认 5"},
+				"action":  map[string]any{"type": "string", "enum": []string{"delegate", "status", "cancel"}, "description": "delegate(派单给小女仆)、status(查最近任务进度) 或 cancel(立即叫停小女仆)"},
+				"goal":    map[string]any{"type": "string", "description": "action=delegate 时必填：任务目标与验收标准（严禁未经主人明确要求擅自修改幽夜自身项目源码）"},
+				"task_id": map[string]any{"type": "string", "description": "action=cancel 时可选：要叫停的任务 ID，留空自动叫停当前所有运行中/排队中的任务"},
+				"limit":   map[string]any{"type": "integer", "description": "action=status 时可选：返回最近几条，默认 5"},
 			},
 			"required": []string{"action"},
 		},
@@ -1416,6 +1418,7 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 			var args struct {
 				Action string `json:"action"`
 				Goal   string `json:"goal"`
+				TaskID string `json:"task_id"`
 				Limit  int    `json:"limit"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
@@ -1439,6 +1442,22 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 				}
 				return tools.ToolResult{Success: true, Content: "已交给小女仆后台处理（task_id=" + id + "）。"}
 
+			case "cancel":
+				if !tc.IsMaster {
+					return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能叫停小女仆的任务哦！"}
+				}
+				if noNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+					return tools.ToolResult{Success: false, Error: "sandbox_blocked", Content: "当前处于纯沙盒模式，不操作真实宿主小女仆进程。"}
+				}
+				canceled, err := maidClient.Cancel(args.TaskID)
+				if err != nil {
+					return tools.ToolResult{Success: false, Error: err.Error(), Content: "叫停小女仆失败：" + err.Error()}
+				}
+				if len(canceled) == 0 {
+					return tools.ToolResult{Success: true, Content: "目前没有正在运行或排队中的小女仆任务哦。"}
+				}
+				return tools.ToolResult{Success: true, Content: "已经拉下紧急刹车叫停小女仆啦！已终止任务：" + strings.Join(canceled, "、")}
+
 			case "status":
 				list := maidClient.ListStatus(args.Limit)
 				if len(list) == 0 {
@@ -1455,7 +1474,7 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 				return tools.ToolResult{Success: true, Content: strings.Join(lines, "\n")}
 
 			default:
-				return tools.ToolResult{Success: false, Error: "invalid_action", Content: "不支持的小女仆操作：" + args.Action + "（可选 delegate / status）"}
+				return tools.ToolResult{Success: false, Error: "invalid_action", Content: "不支持的小女仆操作：" + args.Action + "（可选 delegate / status / cancel）"}
 			}
 		},
 	})

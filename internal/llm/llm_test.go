@@ -202,17 +202,117 @@ func TestFirstSentenceStreamer(t *testing.T) {
 		"<layout>先想想</layout>才不是担心你呢！后面还有话",
 		"[SKIP] 后面不管是什么",
 		"晚安主人，梦里也要想着幽夜哦 (｡•̀ᴗ-)✧ [MEME:贴贴]",
+		// 以下全部来自真实线上翻车日志：绝不能把颜文字尾巴或标点后的颜文字劈成第二条气泡
+		`一百多美元而已嘛，至于捧着手机哭成这样吗 (￣▽￣)" [MEME:吐槽|摊手无奈]`,
+		`唔…七点了呀，人家刚睁眼还迷糊着呢，某个四点多醒的家伙现在总该到学校背书了吧 (。-ω-)zzz [MEME:摸鱼|刚睡醒迷糊]`,
+		`午后这种时候最容易犯困了，主人这会儿该不会也在哪偷偷打盹吧 (￣o￣)zZ [MEME:摸鱼|懒散趴桌]`,
+		`唔……七点四十多了呀，人家才刚迷迷糊糊睁眼呢，大家昨晚熬那么晚现在肯定还在赖床吧 (￣o￣) . z Z [MEME:摸鱼]`,
+		`快到午饭时间了，突然又发个QQ表情来刷存在感呀，话都不说一句真是懒死你了 (￣３￣)a [MEME:吐槽]`,
+		`又连发四个QQ表情刷屏，你这是在欺负幽夜只能干看着吗，有本事说人话呀 (╯°□°）╯︵ ┻━┻ [MEME:生气]`,
+		`突然大喊大叫的吓人家一跳，怎么了嘛一场雨，难道是被幽夜记住太激动啦？ (・◇・) [MEME:疑惑]`,
+		`主人怎么也跟着打问号呀，莫非也想凑这个热闹？ (・_・;) [MEME:疑惑]`,
+		`太棒啦主人，这次终于彻底搞定咯！ヾ(≧▽≦*)o [MEME:开心|欢呼]`,
+		`哪怕模型以后发明了个奇怪新尾巴也不能劈开呀 (￣▽￣)つ旦 [MEME:摸鱼]`,
+		`全角表情包标签也要拦截哦 (￣▽￣)" 【MEME:吐槽】`,
 	} {
-		var bSent []string
-		sb := NewFirstSentenceStreamer(func(_ context.Context, text string) error {
-			bSent = append(bSent, text)
-			return nil
-		})
-		sb.OnDelta(ctx, blocked)
-		sb.Settle()
-		if len(bSent) != 0 {
-			t.Fatalf("expected blocked for %q, got %v", blocked, bSent)
+		// 分别测试一次性到达 + 逐 1/3/5 rune 流式分块到达
+		for _, step := range []int{0, 1, 3, 5} {
+			var bSent []string
+			sb := NewFirstSentenceStreamer(func(_ context.Context, text string) error {
+				bSent = append(bSent, text)
+				return nil
+			})
+			if step == 0 {
+				sb.OnDelta(ctx, blocked)
+			} else {
+				rs := []rune(blocked)
+				for i := 0; i < len(rs); i += step {
+					e := i + step
+					if e > len(rs) {
+						e = len(rs)
+					}
+					sb.OnDelta(ctx, string(rs[i:e]))
+				}
+			}
+			sb.Settle()
+			if len(bSent) != 0 {
+				t.Fatalf("expected no premature split (step=%d) for %q, got %v", step, blocked, bSent)
+			}
 		}
+	}
+
+	// 4. 带新尾巴（全角斜杠／、汗滴"、掀桌、打盹 zzz、左侧手势前缀）后跟真正第二句时，必须完整保留颜文字在首句
+	extendedKaomojiCases := []struct {
+		full      string
+		wantFirst string
+		wantTail  string
+	}{
+		{
+			full:      `哼，这次给主人换成了带点暗夜霓虹胶片感的侧颜光影，更有独立音乐人的氛围啦 (￣▽￣)／ 快看看这版满意不~`,
+			wantFirst: `哼，这次给主人换成了带点暗夜霓虹胶片感的侧颜光影，更有独立音乐人的氛围啦 (￣▽￣)／`,
+			wantTail:  `快看看这版满意不~`,
+		},
+		{
+			full:      `一百多美元而已嘛，至于捧着手机哭成这样吗 (￣▽￣)" 不过主人的钱包确实辛苦啦`,
+			wantFirst: `一百多美元而已嘛，至于捧着手机哭成这样吗 (￣▽￣)"`,
+			wantTail:  `不过主人的钱包确实辛苦啦`,
+		},
+		{
+			full:      `唔…七点了呀，人家刚睁眼还迷糊着呢 (。-ω-)zzz 大家快起床别赖床啦！`,
+			wantFirst: `唔…七点了呀，人家刚睁眼还迷糊着呢 (。-ω-)zzz`,
+			wantTail:  `大家快起床别赖床啦！`,
+		},
+		{
+			full:      `又连发四个表情刷屏，有本事说人话呀 (╯°□°）╯︵ ┻━┻ 再这样人家可不理你咯！`,
+			wantFirst: `又连发四个表情刷屏，有本事说人话呀 (╯°□°）╯︵ ┻━┻`,
+			wantTail:  `再这样人家可不理你咯！`,
+		},
+		{
+			full:      `主人怎么也跟着打问号呀，莫非也想凑这个热闹？ (・◇・) 快老实交代到底怎么回事嘛！`,
+			wantFirst: `主人怎么也跟着打问号呀，莫非也想凑这个热闹？ (・◇・)`,
+			wantTail:  `快老实交代到底怎么回事嘛！`,
+		},
+		{
+			full:      `好呀好呀，这次终于大功告成啦！ヾ(≧▽≦*)o 主人快去验收一下效果嘛~`,
+			wantFirst: `好呀好呀，这次终于大功告成啦！ヾ(≧▽≦*)o`,
+			wantTail:  `主人快去验收一下效果嘛~`,
+		},
+	}
+	for _, tc := range extendedKaomojiCases {
+		parts := SplitBubblesFast(tc.full, 18, 2)
+		if len(parts) != 2 || parts[0] != tc.wantFirst || parts[1] != tc.wantTail {
+			t.Fatalf("SplitBubblesFast mismatch: got=%#v want=[%q %q]", parts, tc.wantFirst, tc.wantTail)
+		}
+		for _, step := range []int{2, 4} {
+			var streamed []string
+			ks := NewFirstSentenceStreamer(func(_ context.Context, text string) error {
+				streamed = append(streamed, text)
+				return nil
+			})
+			rs := []rune(tc.full)
+			for i := 0; i < len(rs); i += step {
+				e := i + step
+				if e > len(rs) {
+					e = len(rs)
+				}
+				ks.OnDelta(ctx, string(rs[i:e]))
+			}
+			ks.Settle()
+			if len(streamed) != 1 || streamed[0] != tc.wantFirst {
+				t.Fatalf("streamer (step=%d) mismatch: got=%#v want=%q", step, streamed, tc.wantFirst)
+			}
+			if gotTail := StripCommittedPrefix(tc.full, ks.Committed()); gotTail != tc.wantTail {
+				t.Fatalf("streamer (step=%d) tail mismatch: got=%q want=%q", step, gotTail, tc.wantTail)
+			}
+		}
+	}
+
+	// 5. 普通中英文/代码括注与引号定语（“赶紧整活！”的样子）绝不能误判成颜文字或劈断定语
+	if parts := SplitBubblesFast("主人自己发“赶紧整活！”的样子好可爱呀，那人家就勉为其难陪主人一起看戏好了 (ฅ´ω`ฅ)", 18, 2); len(parts) != 1 {
+		t.Fatalf("quote attributive should not split: got=%#v", parts)
+	}
+	if _, _, ok := findFirstKaomoji("这里有 (double) 和（无类型）以及 (*p) 和 (Vol.F) 还有 (1+x)"); ok {
+		t.Fatalf("normal parentheticals must not be misdetected as kaomoji")
 	}
 }
 

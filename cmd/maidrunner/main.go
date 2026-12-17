@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -354,7 +355,18 @@ func scanOnce(ctx context.Context, cfg runnerConfig) bool {
 		taskDir := filepath.Join(cfg.TasksDir, name)
 		resPath := filepath.Join(taskDir, "result.json")
 		lockPath := filepath.Join(taskDir, "running.lock")
+		cancelPath := filepath.Join(taskDir, "cancel.flag")
 		if _, err := os.Stat(resPath); err == nil {
+			continue
+		}
+		if _, err := os.Stat(cancelPath); err == nil {
+			_ = writeJSONAtomic(resPath, taskResult{
+				Status:     "canceled",
+				Result:     "任务在启动前已被主人叫停取消。",
+				TaskID:     name,
+				FinishedAt: time.Now().Format("2006-01-02T15:04:05"),
+			})
+			logf(cfg.LogFile, "[%s] 检测到 cancel.flag，已跳过启动", name)
 			continue
 		}
 		if _, err := os.Stat(lockPath); err == nil {
@@ -570,15 +582,30 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 		return
 	}
 
-	// 超时/取消时干掉整个进程组
+	// 超时或收到 cancel.flag 紧急叫停信号时，立即干掉整个子进程组
 	watchDone := make(chan struct{})
-	timedOut := false
+	cancelPath := filepath.Join(taskDir, "cancel.flag")
+	var timedOut atomic.Bool
+	var canceledByUser atomic.Bool
 	go func() {
-		select {
-		case <-runCtx.Done():
-			timedOut = true
-			killProcessTree(cmd)
-		case <-watchDone:
+		ct := time.NewTicker(500 * time.Millisecond)
+		defer ct.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				timedOut.Store(true)
+				killProcessTree(cmd)
+				return
+			case <-ct.C:
+				if _, err := os.Stat(cancelPath); err == nil {
+					canceledByUser.Store(true)
+					logf(cfg.LogFile, "[%s] 收到 cancel.flag 紧急叫停信号，立即终止进程组", taskID)
+					killProcessTree(cmd)
+					return
+				}
+			case <-watchDone:
+				return
+			}
 		}
 	}()
 
@@ -647,7 +674,11 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 	waitErr := cmd.Wait()
 	close(watchDone)
 
-	if timedOut {
+	if canceledByUser.Load() {
+		finish("canceled", fmt.Sprintf("任务已被主人主动叫停终止（已执行 %d 步）", steps))
+		return
+	}
+	if timedOut.Load() {
 		finish("timeout", fmt.Sprintf("超过 %ds 上限，已终止（进度：%d 步）", timeoutS, steps))
 		return
 	}
