@@ -2624,6 +2624,7 @@ async function loadProfiles(silent=false,seq=state.navSeq){
   state.profiles.config=d.config||{};
 
   el("pageActions").innerHTML=`
+    <button class="mini" onclick="openSyncGroupMembersModal()">同步群成员 QQ</button>
     <button class="mini" onclick="doCleanupProfiles()">整理去重</button>
     <button class="mini" onclick="openRagMigrateModal()">从旧记忆库迁移(RAG)</button>
     <button class="mini" onclick="doBackfillProfiles()">从历史消息补充档案</button>
@@ -2789,6 +2790,8 @@ function openProfileModal(key){
   const isNew=!existing;
   const p=existing||{scope:(state.profiles.scope||""),user_id:"",primary_name:"",aliases:[],birthday:"",birthday_note:""};
   const scopeOptions=(state.profiles.scopes||[]).map(s=>`<option value="${esc(s.scope)}">${esc(s.label)}</option>`).join("");
+  const origScope=isNew?"":(p.scope||"");
+  const origUid=isNew?"":(p.user_id||"");
   el("modalHost").innerHTML=`<div class="modal-mask" onclick="if(event.target===this)closeModal()">
     <div class="modal-box" style="width:min(720px,100%);max-height:90vh;overflow:auto" role="dialog" aria-modal="true" aria-label="${isNew?"新增群友档案":"编辑群友档案"}">
       <div class="card-head">
@@ -2796,15 +2799,19 @@ function openProfileModal(key){
         <button class="mini" onclick="closeModal()">关闭</button>
       </div>
       <div class="kv-list">
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
           <label class="small"><span class="muted">作用域（group:群号 或 private:QQ号）</span>
-            <input id="profEditScope" list="profScopeDatalist" placeholder="group:123456" value="${esc(p.scope||"")}" ${isNew?"":"readonly"} style="width:100%;margin-top:4px" />
+            <input id="profEditScope" data-orig="${esc(origScope)}" list="profScopeDatalist" placeholder="group:123456" value="${esc(p.scope||"")}" ${isNew?"":"readonly"} style="width:100%;margin-top:4px" />
             <datalist id="profScopeDatalist">${scopeOptions}</datalist>
           </label>
-          <label class="small"><span class="muted">QQ 号（唯一标识）</span>
-            <input id="profEditUid" inputmode="numeric" placeholder="例如 10001" value="${esc(p.user_id||"")}" ${isNew?"":"readonly"} style="width:100%;margin-top:4px" />
+          <label class="small"><span class="muted">QQ 号（唯一标识，可直接修改并自动合并迁移）</span>
+            <div style="display:flex;gap:6px;margin-top:4px">
+              <input id="profEditUid" data-orig="${esc(origUid)}" inputmode="numeric" placeholder="例如 10001" value="${esc(p.user_id||"")}" style="flex:1;min-width:0" />
+              <button type="button" class="mini" id="profPickMemberBtn" onclick="loadGroupMembersIntoModal()" title="从当前群成员列表查找并填入真实 QQ 号">查群成员</button>
+            </div>
           </label>
         </div>
+        <div id="profMemberPickerHost" style="display:none;padding:10px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,0.02)"></div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
           <label class="small"><span class="muted">主昵称 / 常叫名字</span>
             <input id="profEditName" placeholder="群里常用昵称" value="${esc(p.primary_name||"")}" style="width:100%;margin-top:4px" />
@@ -2828,7 +2835,7 @@ function openProfileModal(key){
             </label>`).join("")}
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:6px;flex-wrap:wrap">
-          <span id="profModalMsg" class="small muted">提示：保存只修改客观档案，支持随时增删改。</span>
+          <span id="profModalMsg" class="small muted">提示：可直接修改 QQ 号（若目标 QQ 已有档案将自动无损合并，保留所有人设图）。</span>
           <div style="display:flex;gap:8px">
             <button onclick="closeModal()">取消</button>
             <button class="primary" onclick="saveProfileModal()">保存档案</button>
@@ -2839,12 +2846,137 @@ function openProfileModal(key){
   </div>`;
 }
 
+let _modalGroupMembers=[];
+async function loadGroupMembersIntoModal(forceRefresh=false){
+  const scope=(el("profEditScope")?el("profEditScope").value:"").trim();
+  const host=el("profMemberPickerHost");
+  if(!host)return;
+  if(!scope.startsWith("group:")){
+    toast("请先填写 group:群号 作用域后再查询群成员","err");
+    return;
+  }
+  host.style.display="block";
+  host.innerHTML='<span class="small muted">正在从 OneBot 拉取群成员列表…</span>';
+  const d=await api(`/api/profiles/group_members?scope=${encodeURIComponent(scope)}${forceRefresh?"&refresh=1":""}`);
+  if(!d||!d.ok){
+    host.innerHTML=`<div class="small" style="color:var(--danger)">${esc((d&&d.error)||"拉取群成员失败")}</div>`;
+    return;
+  }
+  _modalGroupMembers=d.members||[];
+  const curName=(el("profEditName")?el("profEditName").value:"").trim();
+  host.innerHTML=`
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+      <input id="profMemberFilter" placeholder="搜索群名片 / QQ 昵称 / QQ 号…" value="${esc(curName)}" oninput="renderModalGroupMembers()" style="flex:1;min-width:160px" />
+      <span class="small muted">共 ${_modalGroupMembers.length} 人</span>
+      <button type="button" class="mini" onclick="loadGroupMembersIntoModal(true)">刷新</button>
+      <button type="button" class="mini" onclick="el('profMemberPickerHost').style.display='none'">收起</button>
+    </div>
+    <div id="profMemberPickerList" style="max-height:180px;overflow:auto;display:flex;flex-direction:column;gap:4px"></div>`;
+  renderModalGroupMembers();
+}
+
+function renderModalGroupMembers(){
+  const listEl=el("profMemberPickerList");
+  if(!listEl)return;
+  const kw=((el("profMemberFilter")?el("profMemberFilter").value:"")||"").trim().toLowerCase();
+  const rows=_modalGroupMembers.filter(m=>{
+    if(!kw)return true;
+    const hay=`${m.user_id||""} ${m.card||""} ${m.nickname||""} ${m.display_name||""}`.toLowerCase();
+    return hay.includes(kw);
+  }).slice(0,40);
+  if(!rows.length){
+    listEl.innerHTML='<span class="small muted">未找到匹配的群成员（可清空搜索框浏览全部成员）</span>';
+    return;
+  }
+  listEl.innerHTML=rows.map(m=>`
+    <button type="button" class="mini" style="justify-content:space-between;display:flex;width:100%;text-align:left;padding:6px 10px" data-uid="${esc(m.user_id||"")}" data-name="${esc(m.display_name||m.nickname||"")}" data-nick="${esc(m.nickname||"")}" onclick="pickGroupMemberForProfile(this.dataset.uid,this.dataset.name,this.dataset.nick)">
+      <span><b>${esc(m.display_name||m.user_id)}</b>${m.nickname&&m.nickname!==m.display_name?` <span class="muted">(${esc(m.nickname)})</span>`:""}</span>
+      <span class="badge dim">QQ ${esc(m.user_id||"")}</span>
+    </button>`).join("");
+}
+
+function pickGroupMemberForProfile(uid,dispName,nick){
+  if(el("profEditUid"))el("profEditUid").value=uid;
+  if(el("profEditName")&&!el("profEditName").value.trim()&&dispName)el("profEditName").value=dispName;
+  if(el("profMemberPickerHost"))el("profMemberPickerHost").style.display="none";
+  const msg=el("profModalMsg");
+  if(msg){msg.style.color="var(--ok)";msg.textContent=`已填入群友 ${dispName||nick||uid} 的 QQ 号：${uid}，点击「保存档案」生效`}
+}
+
+function openSyncGroupMembersModal(){
+  const curScope=state.profiles.scope||"";
+  const isGroupScope=curScope.startsWith("group:");
+  el("modalHost").innerHTML=`<div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal-box" style="width:min(540px,100%)" role="dialog" aria-modal="true" aria-label="同步群成员 QQ 到档案">
+      <div class="card-head">
+        <h2>同步群成员 QQ 号写入档案</h2>
+        <button class="mini" onclick="closeModal()">关闭</button>
+      </div>
+      <div class="kv-list">
+        <p class="small muted">通过 OneBot 实时拉取群成员列表，自动将 <code>alias:</code> / <code>name:</code> 等未绑 QQ 的历史档案匹配合并为真实数字 QQ 号，并同步最新群名片与成员 QQ 号。</p>
+        <label class="small"><span class="muted">同步范围</span>
+          <select id="syncGrpScope" style="width:100%;margin-top:4px">
+            ${isGroupScope?`<option value="${esc(curScope)}" selected>仅当前选中群（${esc(curScope)}）</option>`:""}
+            <option value="" ${isGroupScope?"":"selected"}>全部已启用群 / 已有档案群</option>
+          </select>
+        </label>
+        <label class="small" style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:4px">
+          <input type="checkbox" id="syncGrpCreateMissing" checked />
+          <span>同时为群里尚未建档的成员写入基础 QQ 档案（含真实 QQ 号与群名片）</span>
+        </label>
+        <div id="syncGrpResult" class="small muted" style="max-height:220px;overflow:auto"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
+          <button onclick="closeModal()">关闭</button>
+          <button class="primary" id="syncGrpSubmitBtn" onclick="doSyncGroupMembers()">开始获取并写入</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function doSyncGroupMembers(){
+  const btn=el("syncGrpSubmitBtn");
+  const out=el("syncGrpResult");
+  const scope=el("syncGrpScope")?el("syncGrpScope").value:"";
+  const create_missing=el("syncGrpCreateMissing")?el("syncGrpCreateMissing").checked:true;
+  if(btn){btn.disabled=true;btn.textContent="拉取同步中…"}
+  if(out){out.style.color="";out.textContent="正在向 OneBot 请求群成员列表并匹配写入 SQLite 档案…"}
+  const d=await postProfiles({action:"sync_group_members",scope,create_missing});
+  if(btn){btn.disabled=false;btn.textContent="再次同步"}
+  if(!d)return;
+  if(!d.ok){
+    if(out){out.style.color="var(--danger)";out.textContent=d.error||"同步失败"}
+    toast(d.error||"同步失败","err");
+    return;
+  }
+  toast(d.message||"同步完成","ok");
+  const details=[];
+  (d.results||[]).forEach(r=>{
+    details.push(`<div><b>${esc(r.scope)}</b>（成员 ${r.total_members} 人）：自动绑QQ/合并 <b>${r.matched_count}</b> 条，更新昵称 <b>${r.updated_count}</b> 条，新建 QQ 档案 <b>${r.created_count}</b> 条</div>`);
+    if(r.details&&r.details.length){
+      details.push(`<div class="muted" style="margin:2px 0 4px 10px">${r.details.map(x=>esc(x)).join("<br/>")}</div>`);
+    }
+    if(r.unmatched&&r.unmatched.length){
+      details.push(`<div class="muted" style="margin:2px 0 6px 10px">暂未自动匹配（可能已退群或改名，可在编辑弹窗手动改 QQ）：${r.unmatched.map(x=>esc(x)).join("、")}</div>`);
+    }
+  });
+  if(d.failed&&d.failed.length){
+    details.push(`<div style="color:var(--danger)">失败：${d.failed.map(x=>esc(x)).join("；")}</div>`);
+  }
+  if(out){out.style.color="";out.innerHTML=`<div style="color:var(--ok);margin-bottom:6px">${esc(d.message||"同步完成")}</div>${details.join("")}`}
+  loadProfiles();
+}
+
 async function saveProfileModal(){
+  const scopeInput=el("profEditScope");
+  const uidInput=el("profEditUid");
   const body={
     action:"upsert",
     replace:true,
-    scope:(el("profEditScope")?el("profEditScope").value:"").trim(),
-    user_id:(el("profEditUid")?el("profEditUid").value:"").trim(),
+    orig_scope:scopeInput?(scopeInput.dataset.orig||"").trim():"",
+    orig_user_id:uidInput?(uidInput.dataset.orig||"").trim():"",
+    scope:(scopeInput?scopeInput.value:"").trim(),
+    user_id:(uidInput?uidInput.value:"").trim(),
     primary_name:(el("profEditName")?el("profEditName").value:"").trim(),
     aliases:(el("profEditAliases")?el("profEditAliases").value:""),
     birthday:(el("profEditBday")?el("profEditBday").value:"").trim(),

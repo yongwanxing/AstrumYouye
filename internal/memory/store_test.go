@@ -256,3 +256,80 @@ func TestBackfillPersonaImagesFromLegacy(t *testing.T) {
 		t.Fatalf("expected deleted legacy image to stay deleted, got %+v", prof2.PersonaImages)
 	}
 }
+
+func TestProfileMergeAndSyncGroupMembers(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "test.db"), embed.NewHashedNgramEmbedder(64), "幽夜")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. 准备 alias:卡咔（带人设图与喜好）和同群已有数字 QQ 档案（带生日）
+	_ = st.UpsertProfile(UserProfile{
+		ProfileKey:       "group:888001:alias:卡咔",
+		UserID:           "alias:卡咔",
+		Scope:            "group:888001",
+		PrimaryName:      "卡咔",
+		Preferences:      []string{"喝冰美式"},
+		PersonaImages:    []PersonaImage{{ID: "pi1", Path: "data/user_personas/kaka.png", Note: "立绘"}},
+		InteractionCount: 3,
+	})
+	_ = st.UpsertProfile(UserProfile{
+		ProfileKey:       "group:888001:12345678",
+		UserID:           "12345678",
+		Scope:            "group:888001",
+		PrimaryName:      "卡咔同学",
+		Birthday:         "05-12",
+		InteractionCount: 5,
+	})
+
+	// 2. SyncGroupMembersToProfiles 应自动把 alias:卡咔 合并进 12345678，并为新群友 87654321 建档
+	res, err := st.SyncGroupMembersToProfiles("888001", []GroupMemberSeed{
+		{UserID: "12345678", Card: "卡咔", Nickname: "KakaChan"},
+		{UserID: "87654321", Card: "新群友小桃", Nickname: "Peach"},
+	}, true)
+	if err != nil {
+		t.Fatalf("SyncGroupMembersToProfiles err: %v", err)
+	}
+	if res.MatchedCount != 1 || res.CreatedCount != 1 {
+		t.Fatalf("unexpected sync result: %+v", res)
+	}
+	if _, exists := st.FindProfile("group:888001", "alias:卡咔"); exists {
+		t.Fatalf("old alias profile should be removed after merge")
+	}
+	merged, ok := st.FindProfile("group:888001", "12345678")
+	if !ok {
+		t.Fatalf("expected merged numeric profile")
+	}
+	if merged.Birthday != "05-12" || len(merged.Preferences) != 1 || len(merged.PersonaImages) != 1 || merged.InteractionCount != 8 {
+		t.Fatalf("merged profile lost fields: %+v", merged)
+	}
+	created, ok := st.FindProfile("group:888001", "87654321")
+	if !ok || created.PrimaryName != "新群友小桃" {
+		t.Fatalf("expected newly created member profile, got %+v", created)
+	}
+
+	// 3. 测试 WebUI 编辑弹窗修改 QQ 号（override != nil）迁移并保留人设图
+	_ = st.UpsertProfile(UserProfile{
+		ProfileKey:       "group:888001:alias:阿明",
+		UserID:           "alias:阿明",
+		Scope:            "group:888001",
+		PrimaryName:      "阿明",
+		PersonaImages:    []PersonaImage{{ID: "pi2", Path: "data/user_personas/aming.png", Note: "自设"}},
+		InteractionCount: 2,
+	})
+	mig, _, err := st.MergeOrMigrateProfile("group:888001", "alias:阿明", "group:888001", "55566677", &UserProfile{
+		PrimaryName: "阿明",
+		Preferences: []string{"打音游"},
+	})
+	if err != nil {
+		t.Fatalf("MergeOrMigrateProfile override err: %v", err)
+	}
+	if mig.UserID != "55566677" || len(mig.PersonaImages) != 1 || mig.InteractionCount != 2 {
+		t.Fatalf("migrated profile unexpected: %+v", mig)
+	}
+	if _, exists := st.FindProfile("group:888001", "alias:阿明"); exists {
+		t.Fatalf("old alias:阿明 should be removed after migrate")
+	}
+}

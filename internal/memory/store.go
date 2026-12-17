@@ -952,6 +952,495 @@ func (s *Store) FindProfile(scope, userID string) (*UserProfile, bool) {
 	return &ps[0], true
 }
 
+// IsNumericQQ 判断 user_id 是否为有效的纯数字 QQ 号（至少 5 位数字）。
+func IsNumericQQ(uid string) bool {
+	s := strings.TrimSpace(uid)
+	if len(s) < 5 || len(s) > 15 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// GroupMemberSeed 表示从 OneBot 群成员接口拉取的一名群成员基础身份信息。
+type GroupMemberSeed struct {
+	UserID   string `json:"user_id"`
+	Nickname string `json:"nickname"`
+	Card     string `json:"card"`
+	Role     string `json:"role,omitempty"`
+}
+
+// DisplayName 返回该成员优先使用的群名片（无群名片时回退 QQ 昵称）。
+func (m GroupMemberSeed) DisplayName() string {
+	if c := strings.TrimSpace(m.Card); c != "" {
+		return c
+	}
+	return strings.TrimSpace(m.Nickname)
+}
+
+// SyncGroupMembersResult 汇总一次群成员 QQ 同步写入档案的统计结果。
+type SyncGroupMembersResult struct {
+	Scope        string   `json:"scope"`
+	TotalMembers int      `json:"total_members"`
+	MatchedCount int      `json:"matched_count"`
+	UpdatedCount int      `json:"updated_count"`
+	CreatedCount int      `json:"created_count"`
+	Details      []string `json:"details,omitempty"`
+	Unmatched    []string `json:"unmatched,omitempty"`
+}
+
+func mergeUniqueStrings(lists ...[]string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0)
+	for _, list := range lists {
+		for _, item := range list {
+			s := strings.TrimSpace(item)
+			if s == "" {
+				continue
+			}
+			key := strings.ToLower(s)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func mergePersonaImages(lists ...[]PersonaImage) []PersonaImage {
+	seen := map[string]bool{}
+	out := make([]PersonaImage, 0)
+	for _, list := range lists {
+		for _, img := range list {
+			key := strings.TrimSpace(img.Path)
+			if key == "" {
+				key = strings.TrimSpace(img.ID)
+			}
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, img)
+		}
+	}
+	return out
+}
+
+func stripAliasPrefix(uid string) string {
+	s := strings.TrimSpace(uid)
+	for _, p := range []string{"alias:", "name:", "ALIAS:", "NAME:"} {
+		if strings.HasPrefix(s, p) {
+			return strings.TrimSpace(s[len(p):])
+		}
+	}
+	if !IsNumericQQ(s) {
+		return s
+	}
+	return ""
+}
+
+// MatchMemberByNames 在群成员列表中按候选昵称/别名查找唯一匹配的真实群成员。
+// 优先精确匹配（忽略大小写），若无则仅在全群唯一命中时采用 >=2 字的包含匹配，防止重名误配。
+func MatchMemberByNames(members []GroupMemberSeed, names ...string) (GroupMemberSeed, bool) {
+	cands := make([]string, 0, len(names))
+	seen := map[string]bool{}
+	for _, raw := range names {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		cands = append(cands, s)
+	}
+	if len(cands) == 0 || len(members) == 0 {
+		return GroupMemberSeed{}, false
+	}
+
+	// 1. 精确匹配 Card 或 Nickname
+	var exact []GroupMemberSeed
+	exactSeen := map[string]bool{}
+	for _, m := range members {
+		if !IsNumericQQ(m.UserID) {
+			continue
+		}
+		card := strings.ToLower(strings.TrimSpace(m.Card))
+		nick := strings.ToLower(strings.TrimSpace(m.Nickname))
+		for _, c := range cands {
+			if (card != "" && card == c) || (nick != "" && nick == c) {
+				if !exactSeen[m.UserID] {
+					exactSeen[m.UserID] = true
+					exact = append(exact, m)
+				}
+				break
+			}
+		}
+	}
+	if len(exact) == 1 {
+		return exact[0], true
+	}
+
+	// 2. 唯一包含匹配（要求关键词至少 2 个字符，且全群仅唯一 1 人命中）
+	var partial []GroupMemberSeed
+	partialSeen := map[string]bool{}
+	for _, m := range members {
+		if !IsNumericQQ(m.UserID) {
+			continue
+		}
+		card := strings.ToLower(strings.TrimSpace(m.Card))
+		nick := strings.ToLower(strings.TrimSpace(m.Nickname))
+		for _, c := range cands {
+			if len([]rune(c)) < 2 {
+				continue
+			}
+			hit := (card != "" && (strings.Contains(card, c) || (len([]rune(card)) >= 2 && strings.Contains(c, card)))) ||
+				(nick != "" && (strings.Contains(nick, c) || (len([]rune(nick)) >= 2 && strings.Contains(c, nick))))
+			if hit {
+				if !partialSeen[m.UserID] {
+					partialSeen[m.UserID] = true
+					partial = append(partial, m)
+				}
+				break
+			}
+		}
+	}
+	if len(partial) == 1 {
+		return partial[0], true
+	}
+	return GroupMemberSeed{}, false
+}
+
+// MergeOrMigrateProfile 将 (srcScope, srcUserID) 无损迁移或合并到 (dstScope, dstUserID)。
+// 若 override != nil（如 WebUI 编辑表单保存），以表单显式字段为主，同时保留目标已有的人设图与互动数；
+// 若 override == nil（如绑定真实 QQ 或群成员同步），将源档案所有字段无损合并进目标档案并删除源旧行。
+func (s *Store) MergeOrMigrateProfile(srcScope, srcUserID, dstScope, dstUserID string, override *UserProfile) (*UserProfile, bool, error) {
+	srcScope = strings.TrimSpace(srcScope)
+	srcUserID = strings.TrimSpace(srcUserID)
+	dstScope = strings.TrimSpace(dstScope)
+	dstUserID = strings.TrimSpace(dstUserID)
+	if dstScope == "" {
+		dstScope = srcScope
+	}
+	if dstScope == "" {
+		dstScope = "global"
+	}
+	if dstUserID == "" {
+		return nil, false, fmt.Errorf("目标 QQ 号不能为空")
+	}
+
+	var src *UserProfile
+	if srcUserID != "" {
+		if old, ok := s.FindProfile(srcScope, srcUserID); ok {
+			src = old
+		}
+	}
+	dst, dstExists := s.FindProfile(dstScope, dstUserID)
+	sameKey := srcScope == dstScope && srcUserID == dstUserID
+
+	var result UserProfile
+	merged := false
+	nowStr := time.Now().Format("2006-01-02 15:04")
+
+	if override != nil {
+		result = *override
+		result.Scope = dstScope
+		result.UserID = dstUserID
+		if dstExists {
+			result.ProfileKey = dst.ProfileKey
+		} else if sameKey && src != nil {
+			result.ProfileKey = src.ProfileKey
+		} else {
+			result.ProfileKey = dstScope + ":" + dstUserID
+		}
+		// 保留原档案与目标已有档案的自设参考图与互动计数，防止编辑改 QQ 号时丢图
+		var srcImgs, dstImgs []PersonaImage
+		var srcCount, dstCount int
+		if src != nil {
+			srcImgs = src.PersonaImages
+			srcCount = src.InteractionCount
+		}
+		if dstExists && !sameKey {
+			merged = true
+			dstImgs = dst.PersonaImages
+			dstCount = dst.InteractionCount
+			if result.PrimaryName == "" {
+				result.PrimaryName = dst.PrimaryName
+			}
+			if result.Birthday == "" {
+				result.Birthday = dst.Birthday
+			}
+			result.Aliases = mergeUniqueStrings(result.Aliases, dst.Aliases)
+			if dst.PrimaryName != "" && dst.PrimaryName != result.PrimaryName {
+				result.Aliases = mergeUniqueStrings(result.Aliases, []string{dst.PrimaryName})
+			}
+			result.Preferences = mergeUniqueStrings(result.Preferences, dst.Preferences)
+			result.Dislikes = mergeUniqueStrings(result.Dislikes, dst.Dislikes)
+			result.Habits = mergeUniqueStrings(result.Habits, dst.Habits)
+			result.Traits = mergeUniqueStrings(result.Traits, dst.Traits)
+			result.Facts = mergeUniqueStrings(result.Facts, dst.Facts)
+			result.Notes = mergeUniqueStrings(result.Notes, dst.Notes)
+		} else if dstExists && sameKey {
+			dstImgs = dst.PersonaImages
+			dstCount = dst.InteractionCount
+		}
+		result.PersonaImages = mergePersonaImages(result.PersonaImages, srcImgs, dstImgs)
+		if sameKey {
+			if result.InteractionCount < srcCount {
+				result.InteractionCount = srcCount
+			}
+			if result.InteractionCount < dstCount {
+				result.InteractionCount = dstCount
+			}
+		} else {
+			result.InteractionCount = srcCount + dstCount
+		}
+		if result.LastSeen == "" {
+			result.LastSeen = nowStr
+		}
+	} else {
+		if src == nil && !dstExists {
+			return nil, false, fmt.Errorf("未找到源档案")
+		}
+		if dstExists && !sameKey {
+			merged = true
+			result = *dst
+		} else if src != nil {
+			result = *src
+			result.ProfileKey = dstScope + ":" + dstUserID
+			result.Scope = dstScope
+			result.UserID = dstUserID
+		}
+		if src != nil && (!sameKey) {
+			if result.PrimaryName == "" {
+				result.PrimaryName = src.PrimaryName
+			}
+			var extraAliases []string
+			if src.PrimaryName != "" && src.PrimaryName != result.PrimaryName {
+				extraAliases = append(extraAliases, src.PrimaryName)
+			}
+			if rawAlias := stripAliasPrefix(src.UserID); rawAlias != "" && rawAlias != result.PrimaryName {
+				extraAliases = append(extraAliases, rawAlias)
+			}
+			result.Aliases = mergeUniqueStrings(result.Aliases, src.Aliases, extraAliases)
+			if result.Birthday == "" {
+				result.Birthday = src.Birthday
+			}
+			result.Preferences = mergeUniqueStrings(result.Preferences, src.Preferences)
+			result.Dislikes = mergeUniqueStrings(result.Dislikes, src.Dislikes)
+			result.Habits = mergeUniqueStrings(result.Habits, src.Habits)
+			result.Traits = mergeUniqueStrings(result.Traits, src.Traits)
+			result.Facts = mergeUniqueStrings(result.Facts, src.Facts)
+			result.Notes = mergeUniqueStrings(result.Notes, src.Notes)
+			result.PersonaImages = mergePersonaImages(result.PersonaImages, src.PersonaImages)
+			if dstExists {
+				result.InteractionCount = dst.InteractionCount + src.InteractionCount
+			} else {
+				result.InteractionCount = src.InteractionCount
+			}
+			if src.LastSeen > result.LastSeen {
+				result.LastSeen = src.LastSeen
+			}
+		}
+		if result.LastSeen == "" {
+			result.LastSeen = nowStr
+		}
+	}
+
+	if err := s.UpsertProfile(result); err != nil {
+		return nil, merged, err
+	}
+	if !sameKey && src != nil {
+		_, _ = s.db.Exec(`DELETE FROM user_profiles WHERE profile_key = ?`, src.ProfileKey)
+	}
+	return &result, merged, nil
+}
+
+// SyncGroupMembersToProfiles 将从 OneBot 拉取的群成员列表同步到指定群的档案中：
+// 1. 自动为已有非数字 QQ（alias:/name:/纯昵称）档案匹配真实 QQ 号并无损迁移合并；
+// 2. 刷新已有数字 QQ 档案的最新群名片/昵称（旧昵称保留进别名）；
+// 3. 当 createMissing=true 时，为群内尚未建档的成员写入带真实 QQ 号的基础档案。
+func (s *Store) SyncGroupMembersToProfiles(groupID string, members []GroupMemberSeed, createMissing bool) (SyncGroupMembersResult, error) {
+	gid := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(groupID), "group:"))
+	scope := "group:" + gid
+	res := SyncGroupMembersResult{Scope: scope, TotalMembers: len(members)}
+	if gid == "" {
+		return res, fmt.Errorf("缺少群号")
+	}
+
+	existing, err := s.ListProfiles(scope, 1000)
+	if err != nil {
+		return res, err
+	}
+
+	// Step 1: 尝试把所有非纯数字 user_id 的残缺档案匹配到真实 QQ 号并无损合并
+	for _, p := range existing {
+		if IsNumericQQ(p.UserID) {
+			continue
+		}
+		names := append([]string{p.PrimaryName, stripAliasPrefix(p.UserID)}, p.Aliases...)
+		m, ok := MatchMemberByNames(members, names...)
+		if !ok {
+			label := p.PrimaryName
+			if label == "" {
+				label = p.UserID
+			}
+			res.Unmatched = append(res.Unmatched, label)
+			continue
+		}
+		migrated, merged, mErr := s.MergeOrMigrateProfile(scope, p.UserID, scope, m.UserID, nil)
+		if mErr != nil {
+			continue
+		}
+		// 顺手补齐群名片/昵称
+		disp := m.DisplayName()
+		nick := strings.TrimSpace(m.Nickname)
+		needSave := false
+		if migrated.PrimaryName == "" && disp != "" {
+			migrated.PrimaryName = disp
+			needSave = true
+		}
+		if disp != "" && disp != migrated.PrimaryName {
+			migrated.Aliases = mergeUniqueStrings(migrated.Aliases, []string{disp})
+			needSave = true
+		}
+		if nick != "" && nick != migrated.PrimaryName {
+			migrated.Aliases = mergeUniqueStrings(migrated.Aliases, []string{nick})
+			needSave = true
+		}
+		if needSave {
+			_ = s.UpsertProfile(*migrated)
+		}
+		res.MatchedCount++
+		verb := "绑定"
+		if merged {
+			verb = "合并"
+		}
+		res.Details = append(res.Details, fmt.Sprintf("%s（%s）→ %s QQ:%s", p.PrimaryName, p.UserID, verb, m.UserID))
+	}
+
+	// 重新加载最新档案索引
+	existing, err = s.ListProfiles(scope, 1000)
+	if err != nil {
+		return res, err
+	}
+	byUID := make(map[string]UserProfile, len(existing))
+	for _, p := range existing {
+		byUID[p.UserID] = p
+	}
+
+	nowStr := time.Now().Format("2006-01-02 15:04")
+	// Step 2 & 3: 更新已有数字 QQ 档案昵称 + 可选为未建档成员写入基础档案
+	for _, m := range members {
+		uid := strings.TrimSpace(m.UserID)
+		if !IsNumericQQ(uid) {
+			continue
+		}
+		disp := m.DisplayName()
+		nick := strings.TrimSpace(m.Nickname)
+		if disp == "" {
+			disp = uid
+		}
+		if cur, ok := byUID[uid]; ok {
+			changed := false
+			if cur.PrimaryName == "" && disp != "" {
+				cur.PrimaryName = disp
+				changed = true
+			} else if disp != "" && cur.PrimaryName != disp {
+				cur.Aliases = mergeUniqueStrings(cur.Aliases, []string{cur.PrimaryName})
+				cur.PrimaryName = disp
+				changed = true
+			}
+			if nick != "" && nick != cur.PrimaryName {
+				before := len(cur.Aliases)
+				cur.Aliases = mergeUniqueStrings(cur.Aliases, []string{nick})
+				if len(cur.Aliases) != before {
+					changed = true
+				}
+			}
+			if changed {
+				if err := s.UpsertProfile(cur); err == nil {
+					res.UpdatedCount++
+				}
+			}
+			continue
+		}
+		if !createMissing {
+			continue
+		}
+		var aliases []string
+		if nick != "" && nick != disp {
+			aliases = []string{nick}
+		}
+		newProf := UserProfile{
+			ProfileKey:       scope + ":" + uid,
+			UserID:           uid,
+			Scope:            scope,
+			PrimaryName:      disp,
+			Aliases:          aliases,
+			InteractionCount: 0,
+			LastSeen:         nowStr,
+		}
+		if err := s.UpsertProfile(newProf); err == nil {
+			res.CreatedCount++
+			byUID[uid] = newProf
+		}
+	}
+	return res, nil
+}
+
+// CleanupDuplicateProfiles 在指定作用域（为空则全库）下将能唯一匹配已有真实数字 QQ 档案的 alias:/name: 残缺档案自动无损合并。
+func (s *Store) CleanupDuplicateProfiles(scope string) (int, error) {
+	all, err := s.ListProfiles(scope, 1000)
+	if err != nil {
+		return 0, err
+	}
+	byScope := map[string][]UserProfile{}
+	for _, p := range all {
+		byScope[p.Scope] = append(byScope[p.Scope], p)
+	}
+	mergedCount := 0
+	for sc, list := range byScope {
+		var seeds []GroupMemberSeed
+		for _, p := range list {
+			if IsNumericQQ(p.UserID) {
+				seeds = append(seeds, GroupMemberSeed{
+					UserID:   p.UserID,
+					Card:     p.PrimaryName,
+					Nickname: strings.Join(p.Aliases, " "),
+				})
+				// 每个别名也作为独立匹配项便于精准命中
+				for _, al := range p.Aliases {
+					seeds = append(seeds, GroupMemberSeed{
+						UserID:   p.UserID,
+						Card:     al,
+						Nickname: p.PrimaryName,
+					})
+				}
+			}
+		}
+		if len(seeds) == 0 {
+			continue
+		}
+		for _, p := range list {
+			if IsNumericQQ(p.UserID) {
+				continue
+			}
+			names := append([]string{p.PrimaryName, stripAliasPrefix(p.UserID)}, p.Aliases...)
+			if target, ok := MatchMemberByNames(seeds, names...); ok {
+				if _, _, err := s.MergeOrMigrateProfile(sc, p.UserID, sc, target.UserID, nil); err == nil {
+					mergedCount++
+				}
+			}
+		}
+	}
+	return mergedCount, nil
+}
+
 // AddPersonaImage 将一张自设/人设参考图正式写入指定用户的 SQLite 档案（按路径去重，不存在档案时自动建档）。
 func (s *Store) AddPersonaImage(scope, userID, primaryName string, img PersonaImage) (*UserProfile, error) {
 	uid := strings.TrimSpace(userID)

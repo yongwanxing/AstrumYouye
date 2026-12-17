@@ -404,3 +404,100 @@ func TestWebUIPromptsReturnsRealDefaultTemplates(t *testing.T) {
 		}
 	}
 }
+
+func TestProfileEditQQAndSyncGroupMembers(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "configs")
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.WriteFile(filepath.Join(cfgDir, "webui.json"), []byte(`{"username":"astrbot","password":"secret123","session_ttl":3600}`), 0o600)
+
+	mem, err := memory.Open(filepath.Join(tmp, "memory.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+
+	_ = mem.UpsertProfile(memory.UserProfile{
+		ProfileKey:  "group:999001:alias:卡咔",
+		UserID:      "alias:卡咔",
+		Scope:       "group:999001",
+		PrimaryName: "卡咔",
+		Preferences: []string{"喝拿铁"},
+	})
+	_ = mem.UpsertProfile(memory.UserProfile{
+		ProfileKey:  "group:999001:alias:小雪",
+		UserID:      "alias:小雪",
+		Scope:       "group:999001",
+		PrimaryName: "小雪",
+	})
+
+	cfg := config.Default()
+	cfg.Target.Groups = []int64{999001}
+	srv := NewServer(Deps{
+		Config:      cfg,
+		ConfigDir:   cfgDir,
+		ProjectRoot: tmp,
+		Memory:      mem,
+		GetGroupMembers: func(_ context.Context, groupID int64, _ bool) ([]memory.GroupMemberSeed, error) {
+			if groupID != 999001 {
+				return nil, nil
+			}
+			return []memory.GroupMemberSeed{
+				{UserID: "10086001", Card: "卡咔", Nickname: "Kaka"},
+				{UserID: "10086002", Card: "小雪", Nickname: "Snow"},
+				{UserID: "10086003", Card: "新成员阿喵", Nickname: "Meow"},
+			}, nil
+		},
+	})
+	cookie := loginCookie(t, srv)
+
+	// 1. GET /api/profiles 应把 alias: 识别为 pending_qq=true
+	reqList := httptest.NewRequest(http.MethodGet, "/api/profiles?scope=group:999001", nil)
+	reqList.AddCookie(cookie)
+	recList := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), `"pending_qq":true`) {
+		t.Fatalf("expected pending_qq=true for alias profile, got %d %s", recList.Code, recList.Body.String())
+	}
+
+	// 2. 通过 upsert 编辑弹窗把 alias:卡咔 改成真实 QQ 10086001
+	editBody := `{"action":"upsert","orig_scope":"group:999001","orig_user_id":"alias:卡咔","scope":"group:999001","user_id":"10086001","primary_name":"卡咔","preferences":"喝拿铁\n爱听歌"}`
+	reqEdit := httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(editBody))
+	reqEdit.AddCookie(cookie)
+	recEdit := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recEdit, reqEdit)
+	if recEdit.Code != http.StatusOK || !strings.Contains(recEdit.Body.String(), `"ok":true`) {
+		t.Fatalf("upsert migrate failed: %d %s", recEdit.Code, recEdit.Body.String())
+	}
+	if _, stillOld := mem.FindProfile("group:999001", "alias:卡咔"); stillOld {
+		t.Fatalf("old alias:卡咔 should be deleted after QQ update")
+	}
+	if p, ok := mem.FindProfile("group:999001", "10086001"); !ok || len(p.Preferences) != 2 {
+		t.Fatalf("expected migrated profile 10086001 with 2 preferences, got %+v", p)
+	}
+
+	// 3. GET /api/profiles/group_members 拉取群成员
+	reqMem := httptest.NewRequest(http.MethodGet, "/api/profiles/group_members?scope=group:999001", nil)
+	reqMem.AddCookie(cookie)
+	recMem := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recMem, reqMem)
+	if recMem.Code != http.StatusOK || !strings.Contains(recMem.Body.String(), "10086003") {
+		t.Fatalf("group_members failed: %d %s", recMem.Code, recMem.Body.String())
+	}
+
+	// 4. POST action=sync_group_members 应自动把 alias:小雪 绑定为 10086002，并新建 10086003
+	syncBody := `{"action":"sync_group_members","scope":"group:999001","create_missing":true}`
+	reqSync := httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(syncBody))
+	reqSync.AddCookie(cookie)
+	recSync := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSync, reqSync)
+	if recSync.Code != http.StatusOK || !strings.Contains(recSync.Body.String(), `"matched_count":1`) || !strings.Contains(recSync.Body.String(), `"created_count":1`) {
+		t.Fatalf("sync_group_members unexpected response: %d %s", recSync.Code, recSync.Body.String())
+	}
+	if _, ok := mem.FindProfile("group:999001", "10086002"); !ok {
+		t.Fatalf("expected alias:小雪 synced to 10086002")
+	}
+	if p3, ok := mem.FindProfile("group:999001", "10086003"); !ok || p3.PrimaryName != "新成员阿喵" {
+		t.Fatalf("expected new member 10086003 created, got %+v", p3)
+	}
+}

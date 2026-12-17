@@ -297,39 +297,82 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 	// 3d. send_markdown_card（幽夜专属 Markdown 手账卡片渲染发图）
 	registerMarkdownCardTool(reg, deps)
 
-	// 4. remember_user_profile（实时沉淀群友/主人喜好、忌口、生日、特征及自设/人设参考图进 SQLite）
+	// 4. remember_user_profile（实时沉淀群友/主人喜好、忌口、生日、特征及自设/人设参考图进 SQLite，并支持自动查群补全/同步真实 QQ）
 	reg.Register(Spec{
 		Name:        "remember_user_profile",
-		Description: "把群友或主人的重要信息（生日、喜好、忌口、特点、事实，以及自设/人设参考图 [img:XXX]）长期记入 SQLite 档案与自设图库（供画图自动图生图联动）。",
+		Description: "把群友或主人的重要信息（生日、喜好、忌口、特点、事实，以及自设/人设参考图 [img:XXX]）长期记入 SQLite 档案与自设图库；在群聊中会自动根据群成员列表匹配补全真实 QQ 号。传 sync_group_members=true 时，可一键拉取当前群全部群成员真实 QQ 号写入档案并自动合并旧的未绑 QQ 档案。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"user_id":       map[string]any{"type": "string", "description": "对方 QQ 号（如只知道昵称也可先填昵称，自动匹配本群档案）"},
-				"name":          map[string]any{"type": "string", "description": "对方昵称"},
-				"birthday":      map[string]any{"type": "string", "description": "可选：生日 MM-DD"},
-				"preference":    map[string]any{"type": "string", "description": "可选：新增一条喜好"},
-				"dislike":       map[string]any{"type": "string", "description": "可选：新增一条忌口/雷点"},
-				"fact":          map[string]any{"type": "string", "description": "可选：新增一条印象或事实"},
-				"persona_image": map[string]any{"type": "string", "description": "可选：要存入该用户「自设/人设参考图库」的图片索引（如 [img:007]）或本地路径"},
-				"persona_note":  map[string]any{"type": "string", "description": "可选：自设参考图备注/外貌标签（如 黑发红瞳三视图）"},
+				"user_id":            map[string]any{"type": "string", "description": "对方 QQ 号（如只知道昵称也可先填昵称，群聊中会自动查群成员补全真实 QQ）"},
+				"name":               map[string]any{"type": "string", "description": "对方昵称"},
+				"birthday":           map[string]any{"type": "string", "description": "可选：生日 MM-DD"},
+				"preference":         map[string]any{"type": "string", "description": "可选：新增一条喜好"},
+				"dislike":            map[string]any{"type": "string", "description": "可选：新增一条忌口/雷点"},
+				"fact":               map[string]any{"type": "string", "description": "可选：新增一条印象或事实"},
+				"persona_image":      map[string]any{"type": "string", "description": "可选：要存入该用户「自设/人设参考图库」的图片索引（如 [img:007]）或本地路径"},
+				"persona_note":       map[string]any{"type": "string", "description": "可选：自设参考图备注/外貌标签（如 黑发红瞳三视图）"},
+				"sync_group_members": map[string]any{"type": "boolean", "description": "可选：设为 true 时直接拉取当前群全部成员 QQ 号并写入/补全本群档案（此时无需填 user_id）"},
 			},
-			"required": []string{"user_id"},
 		},
-		Handler: func(_ context.Context, tc ToolContext, rawArgs string) ToolResult {
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
 			if deps.Memory == nil {
 				return ToolResult{Success: false, Error: "no_memory", Content: "记忆库未就绪"}
 			}
 			var args struct {
-				UserID       string `json:"user_id"`
-				Name         string `json:"name"`
-				Birthday     string `json:"birthday"`
-				Preference   string `json:"preference"`
-				Dislike      string `json:"dislike"`
-				Fact         string `json:"fact"`
-				PersonaImage string `json:"persona_image"`
-				PersonaNote  string `json:"persona_note"`
+				UserID           string `json:"user_id"`
+				Name             string `json:"name"`
+				Birthday         string `json:"birthday"`
+				Preference       string `json:"preference"`
+				Dislike          string `json:"dislike"`
+				Fact             string `json:"fact"`
+				PersonaImage     string `json:"persona_image"`
+				PersonaNote      string `json:"persona_note"`
+				SyncGroupMembers bool   `json:"sync_group_members"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
+
+			// 模式 A：一键同步当前群所有群成员真实 QQ 号并写入/补全本群档案
+			if args.SyncGroupMembers {
+				if tc.Mode != "group" {
+					return ToolResult{Success: false, Error: "not_group", Content: "同步群成员 QQ 号只能在群聊里使用哦。"}
+				}
+				if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+					return ToolResult{Success: false, Error: "no_gateway", Content: "当前未连接 NapCat 网关，暂时拉取不到群成员列表。"}
+				}
+				gid, err := strconv.ParseInt(strings.TrimSpace(tc.ChatID), 10, 64)
+				if err != nil || gid <= 0 {
+					return ToolResult{Success: false, Error: "invalid_group_id", Content: "无效的群号。"}
+				}
+				members, err := deps.Gateway.GetGroupMemberList(ctx, gid, true)
+				if err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "拉取群成员列表失败：" + err.Error()}
+				}
+				seeds := make([]memory.GroupMemberSeed, 0, len(members))
+				for _, m := range members {
+					seeds = append(seeds, memory.GroupMemberSeed{
+						UserID:   strconv.FormatInt(m.UserID, 10),
+						Nickname: m.Nickname,
+						Card:     m.Card,
+						Role:     m.Role,
+					})
+				}
+				syncRes, err := deps.Memory.SyncGroupMembersToProfiles(tc.ChatID, seeds, true)
+				if err != nil {
+					return ToolResult{Success: false, Error: err.Error(), Content: "同步群成员档案失败：" + err.Error()}
+				}
+				msg := fmt.Sprintf("已同步本群 %d 名成员的 QQ 号到档案：自动补全/合并旧未绑QQ档案 %d 条，刷新昵称 %d 条，新写入群友 QQ 档案 %d 条。",
+					syncRes.TotalMembers, syncRes.MatchedCount, syncRes.UpdatedCount, syncRes.CreatedCount)
+				if len(syncRes.Details) > 0 {
+					show := syncRes.Details
+					if len(show) > 8 {
+						show = show[:8]
+					}
+					msg += " 匹配明细：" + strings.Join(show, "；")
+				}
+				return ToolResult{Success: true, Content: msg}
+			}
+
 			uid := strings.TrimSpace(args.UserID)
 			name := strings.TrimSpace(args.Name)
 			if uid == "" && name == "" {
@@ -379,6 +422,50 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 					}
 				}
 			}
+
+			// 群聊中若 uid 还不是纯数字 QQ（含历史 alias:/name: 残缺档案或仅提供昵称），自动查群成员列表补全真实 QQ 号
+			qqResolvedNote := ""
+			if tc.Mode == "group" && !memory.IsNumericQQ(uid) && deps.Gateway != nil && !deps.NoNapCat && !strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				if gid, gErr := strconv.ParseInt(strings.TrimSpace(tc.ChatID), 10, 64); gErr == nil && gid > 0 {
+					if members, mErr := deps.Gateway.GetGroupMemberList(ctx, gid, false); mErr == nil && len(members) > 0 {
+						seeds := make([]memory.GroupMemberSeed, 0, len(members))
+						for _, m := range members {
+							seeds = append(seeds, memory.GroupMemberSeed{
+								UserID:   strconv.FormatInt(m.UserID, 10),
+								Nickname: m.Nickname,
+								Card:     m.Card,
+								Role:     m.Role,
+							})
+						}
+						cands := []string{name, uid}
+						if foundOld {
+							cands = append(cands, p.PrimaryName)
+							cands = append(cands, p.Aliases...)
+						}
+						if matched, ok := memory.MatchMemberByNames(seeds, cands...); ok {
+							realQQ := matched.UserID
+							if foundOld && p.UserID != realQQ {
+								if mig, _, migErr := deps.Memory.MergeOrMigrateProfile(scope, p.UserID, scope, realQQ, nil); migErr == nil && mig != nil {
+									p = *mig
+									uid = realQQ
+									qqResolvedNote = fmt.Sprintf("（已自动查群绑定真实 QQ:%s）", realQQ)
+								}
+							} else {
+								uid = realQQ
+								if existingReal, okReal := deps.Memory.FindProfile(scope, realQQ); okReal {
+									p = *existingReal
+									foundOld = true
+								}
+								if name == "" {
+									name = matched.DisplayName()
+								}
+								qqResolvedNote = fmt.Sprintf("（已自动查群匹配真实 QQ:%s）", realQQ)
+							}
+						}
+					}
+				}
+			}
+
 			if !foundOld {
 				if uid == "" {
 					uid = "name:" + name
@@ -494,7 +581,7 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 			if err := deps.Memory.UpsertProfile(p); err != nil {
 				return ToolResult{Success: false, Error: err.Error(), Content: "更新档案失败：" + err.Error()}
 			}
-			return ToolResult{Success: true, Content: "已经认真记进档案本里啦！" + personaSavedNote}
+			return ToolResult{Success: true, Content: "已经认真记进档案本里啦！" + qqResolvedNote + personaSavedNote}
 		},
 	})
 

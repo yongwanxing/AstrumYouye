@@ -1138,6 +1138,25 @@ func main() {
 			TriggerJargonInfer: func(iCtx context.Context) (int, error) {
 				return jargonMiner.InferPending(iCtx, 8)
 			},
+			GetGroupMembers: func(gCtx context.Context, groupID int64, forceRefresh bool) ([]memory.GroupMemberSeed, error) {
+				if *noNapCat || gw == nil {
+					return nil, fmt.Errorf("NapCat 网关未连接")
+				}
+				members, err := gw.GetGroupMemberList(gCtx, groupID, forceRefresh)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]memory.GroupMemberSeed, 0, len(members))
+				for _, m := range members {
+					out = append(out, memory.GroupMemberSeed{
+						UserID:   strconv.FormatInt(m.UserID, 10),
+						Nickname: m.Nickname,
+						Card:     m.Card,
+						Role:     m.Role,
+					})
+				}
+				return out, nil
+			},
 			OnRestart: func() {
 				stop()
 				browserCtrl.Close()

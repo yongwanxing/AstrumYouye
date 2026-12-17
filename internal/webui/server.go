@@ -86,6 +86,7 @@ type Deps struct {
 	OnRestart          func()
 	QZoneStatus        func() map[string]any
 	TriggerJargonInfer func(ctx context.Context) (int, error)
+	GetGroupMembers    func(ctx context.Context, groupID int64, forceRefresh bool) ([]memory.GroupMemberSeed, error)
 	TestGroup          int64
 	NoNapCat          bool
 }
@@ -189,6 +190,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/diaries", s.requireAuth(s.handleDiaries))
 	s.mux.HandleFunc("/api/profiles", s.requireAuth(s.handleProfiles))
 	s.mux.HandleFunc("/api/profiles/persona_upload", s.requireAuth(s.handlePersonaUpload))
+	s.mux.HandleFunc("/api/profiles/group_members", s.requireAuth(s.handleProfileGroupMembers))
 	s.mux.HandleFunc("/api/stickers", s.requireAuth(s.handleStickers))
 	s.mux.HandleFunc("/api/stickers/emotions", s.requireAuth(s.handleStickerEmotions))
 	s.mux.HandleFunc("/api/stickers/update", s.requireAuth(s.handleStickerUpdate))
@@ -1118,6 +1120,14 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 		case "upsert", "save", "add":
 			sc := strings.TrimSpace(fmt.Sprint(req["scope"]))
 			uid := strings.TrimSpace(fmt.Sprint(req["user_id"]))
+			origScope := strings.TrimSpace(fmt.Sprint(req["orig_scope"]))
+			origUID := strings.TrimSpace(fmt.Sprint(req["orig_user_id"]))
+			if origScope == "<nil>" {
+				origScope = ""
+			}
+			if origUID == "<nil>" {
+				origUID = ""
+			}
 			if uid == "" || uid == "<nil>" {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "user_id 不能为空"})
 				return
@@ -1125,30 +1135,25 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 			if sc == "" || sc == "<nil>" {
 				sc = "global"
 			}
-			pKey := sc + ":" + uid
-			var oldPersonas []memory.PersonaImage
-			var oldCount int
-			if old, ok := s.deps.Memory.FindProfile(sc, uid); ok {
-				pKey = old.ProfileKey
-				oldPersonas = old.PersonaImages
-				oldCount = old.InteractionCount
+			if origScope == "" {
+				origScope = sc
+			}
+			if origUID == "" {
+				origUID = uid
 			}
 			p := memory.UserProfile{
-				ProfileKey:       pKey,
-				UserID:           uid,
-				Scope:            sc,
-				PrimaryName:      strings.TrimSpace(fmt.Sprint(req["primary_name"])),
-				Aliases:          toStringSlice(req["aliases"]),
-				Birthday:         strings.TrimSpace(fmt.Sprint(req["birthday"])),
-				Preferences:      toStringSlice(req["preferences"]),
-				Dislikes:         toStringSlice(req["dislikes"]),
-				Habits:           toStringSlice(req["habits"]),
-				Traits:           toStringSlice(req["traits"]),
-				Facts:            toStringSlice(req["facts"]),
-				Notes:            toStringSlice(req["notes"]),
-				PersonaImages:    oldPersonas,
-				InteractionCount: oldCount,
-				LastSeen:         time.Now().Format("2006-01-02 15:04"),
+				UserID:      uid,
+				Scope:       sc,
+				PrimaryName: strings.TrimSpace(fmt.Sprint(req["primary_name"])),
+				Aliases:     toStringSlice(req["aliases"]),
+				Birthday:    strings.TrimSpace(fmt.Sprint(req["birthday"])),
+				Preferences: toStringSlice(req["preferences"]),
+				Dislikes:    toStringSlice(req["dislikes"]),
+				Habits:      toStringSlice(req["habits"]),
+				Traits:      toStringSlice(req["traits"]),
+				Facts:       toStringSlice(req["facts"]),
+				Notes:       toStringSlice(req["notes"]),
+				LastSeen:    time.Now().Format("2006-01-02 15:04"),
 			}
 			if p.PrimaryName == "<nil>" {
 				p.PrimaryName = ""
@@ -1156,11 +1161,126 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 			if p.Birthday == "<nil>" {
 				p.Birthday = ""
 			}
-			if err := s.deps.Memory.UpsertProfile(p); err != nil {
+			saved, merged, err := s.deps.Memory.MergeOrMigrateProfile(origScope, origUID, sc, uid, &p)
+			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "档案已保存"})
+			msg := "档案已保存"
+			if origUID != uid || origScope != sc {
+				if merged {
+					msg = fmt.Sprintf("已将原档案迁移并无损合并至 QQ %s（保留原有记录与人设图）", uid)
+				} else {
+					msg = fmt.Sprintf("已将 QQ 号更新为 %s 并迁移原档案", uid)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "profile": saved, "merged": merged})
+		case "bind_qq":
+			sc := strings.TrimSpace(fmt.Sprint(req["scope"]))
+			srcUID := strings.TrimSpace(fmt.Sprint(req["user_id"]))
+			targetQQ := strings.TrimSpace(fmt.Sprint(req["target_qq"]))
+			if srcUID == "" || srcUID == "<nil>" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少原档案标识 user_id"})
+				return
+			}
+			if !memory.IsNumericQQ(targetQQ) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请输入有效的纯数字 QQ 号（至少 5 位数字）"})
+				return
+			}
+			if sc == "" || sc == "<nil>" {
+				sc = "global"
+			}
+			saved, merged, err := s.deps.Memory.MergeOrMigrateProfile(sc, srcUID, sc, targetQQ, nil)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			msg := fmt.Sprintf("已绑定到真实 QQ %s", targetQQ)
+			if merged {
+				msg = fmt.Sprintf("已无损合并到已有 QQ %s 档案（保留全部记录与人设图）", targetQQ)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "profile": saved, "merged": merged})
+		case "sync_group_members":
+			if s.deps.GetGroupMembers == nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "当前未接入 OneBot 群成员接口（可能处于离线/无 NapCat 模式）"})
+				return
+			}
+			sc := strings.TrimSpace(fmt.Sprint(req["scope"]))
+			if sc == "<nil>" {
+				sc = ""
+			}
+			createMissing := true
+			if rawCM, hasCM := req["create_missing"]; hasCM {
+				if b, ok := rawCM.(bool); ok {
+					createMissing = b
+				} else {
+					sVal := strings.ToLower(strings.TrimSpace(fmt.Sprint(rawCM)))
+					if sVal == "false" || sVal == "0" || sVal == "no" {
+						createMissing = false
+					}
+				}
+			}
+			targetGroups := s.resolveSyncGroupIDs(sc)
+			if len(targetGroups) == 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未找到可同步的群号（请先选择一个群作用域，或在配置中启用目标群）"})
+				return
+			}
+			var results []memory.SyncGroupMembersResult
+			var failed []string
+			totalMembers, totalMatched, totalUpdated, totalCreated := 0, 0, 0, 0
+			for _, gid := range targetGroups {
+				gCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+				members, err := s.deps.GetGroupMembers(gCtx, gid, true)
+				cancel()
+				if err != nil {
+					failed = append(failed, fmt.Sprintf("群 %d: %v", gid, err))
+					continue
+				}
+				sr, err := s.deps.Memory.SyncGroupMembersToProfiles(strconv.FormatInt(gid, 10), members, createMissing)
+				if err != nil {
+					failed = append(failed, fmt.Sprintf("群 %d: %v", gid, err))
+					continue
+				}
+				results = append(results, sr)
+				totalMembers += sr.TotalMembers
+				totalMatched += sr.MatchedCount
+				totalUpdated += sr.UpdatedCount
+				totalCreated += sr.CreatedCount
+			}
+			if len(results) == 0 && len(failed) > 0 {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "同步群成员失败：" + strings.Join(failed, "；")})
+				return
+			}
+			msg := fmt.Sprintf("已同步 %d 个群（共 %d 名成员）：自动绑定/合并未绑QQ档案 %d 条，更新群昵称 %d 条，新建 QQ 档案 %d 条",
+				len(results), totalMembers, totalMatched, totalUpdated, totalCreated)
+			if len(failed) > 0 {
+				msg += fmt.Sprintf("（另有 %d 个群拉取失败）", len(failed))
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":            true,
+				"message":       msg,
+				"results":       results,
+				"failed":        failed,
+				"total_members": totalMembers,
+				"matched_count": totalMatched,
+				"updated_count": totalUpdated,
+				"created_count": totalCreated,
+			})
+		case "cleanup":
+			sc := strings.TrimSpace(fmt.Sprint(req["scope"]))
+			if sc == "<nil>" {
+				sc = ""
+			}
+			mergedCnt, err := s.deps.Memory.CleanupDuplicateProfiles(sc)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			msg := fmt.Sprintf("整理完成：自动合并了 %d 条重复/未绑QQ档案", mergedCnt)
+			if mergedCnt == 0 {
+				msg = "整理完成：没有发现可自动合并的重复档案（若仍有待绑QQ，可点击「同步群成员 QQ」自动匹配）"
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "merged": mergedCnt})
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "操作已完成"})
 		}
@@ -1237,7 +1357,7 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 			"detail_count":      detailCount,
 			"interaction_count": p.InteractionCount,
 			"last_seen":         p.LastSeen,
-			"pending_qq":        strings.HasPrefix(p.UserID, "name:"),
+			"pending_qq":        !memory.IsNumericQQ(p.UserID),
 		})
 	}
 
@@ -1258,6 +1378,91 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 			"max_items_per_user":      10,
 			"birthday_lookahead_days": 3,
 		},
+	})
+}
+
+func (s *Server) resolveSyncGroupIDs(scope string) []int64 {
+	scope = strings.TrimSpace(scope)
+	seen := map[int64]bool{}
+	var out []int64
+	addID := func(id int64) {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if strings.HasPrefix(scope, "group:") {
+		if gid, err := strconv.ParseInt(strings.TrimPrefix(scope, "group:"), 10, 64); err == nil {
+			addID(gid)
+		}
+		return out
+	}
+	if gid, err := strconv.ParseInt(scope, 10, 64); err == nil && gid > 0 {
+		addID(gid)
+		return out
+	}
+	if s.deps.Config != nil {
+		for _, g := range s.deps.Config.Target.Groups {
+			addID(g)
+		}
+	}
+	if s.deps.Memory != nil {
+		if all, err := s.deps.Memory.ListProfiles("", 1000); err == nil {
+			for _, p := range all {
+				if strings.HasPrefix(p.Scope, "group:") {
+					if gid, err := strconv.ParseInt(strings.TrimPrefix(p.Scope, "group:"), 10, 64); err == nil {
+						addID(gid)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) handleProfileGroupMembers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if s.deps.GetGroupMembers == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "当前未接入 OneBot 群成员接口（可能处于离线模式）"})
+		return
+	}
+	rawScope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	rawGroup := strings.TrimSpace(r.URL.Query().Get("group_id"))
+	if rawGroup == "" && strings.HasPrefix(rawScope, "group:") {
+		rawGroup = strings.TrimPrefix(rawScope, "group:")
+	}
+	gid, err := strconv.ParseInt(rawGroup, 10, 64)
+	if err != nil || gid <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请提供有效的群作用域（group:群号）"})
+		return
+	}
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	gCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	members, err := s.deps.GetGroupMembers(gCtx, gid, refresh)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "拉取群成员失败：" + err.Error()})
+		return
+	}
+	views := make([]map[string]any, 0, len(members))
+	for _, m := range members {
+		views = append(views, map[string]any{
+			"user_id":      m.UserID,
+			"nickname":     m.Nickname,
+			"card":         m.Card,
+			"display_name": m.DisplayName(),
+			"role":         m.Role,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"scope":    fmt.Sprintf("group:%d", gid),
+		"group_id": strconv.FormatInt(gid, 10),
+		"total":    len(views),
+		"members":  views,
 	})
 }
 
