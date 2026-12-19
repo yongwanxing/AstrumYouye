@@ -19,10 +19,11 @@ type IncomingMessage struct {
 	Content     string
 	MessageID   string
 	RawSegments json.RawMessage
-	IsBot       bool
-	IsMaster    bool
-	Called      bool   // 是否叫了幽夜名字或 @幽夜
-	Source      string // 可选来源标记（如 "napcat.notice.poke"）
+	IsBot            bool
+	IsMaster         bool
+	Called           bool   // 是否叫了幽夜名字或 @幽夜
+	BareCallFollowUp bool   // 是否命中“纯叫名字后 60s 单次接话监听”（不续杯防话痨）
+	Source           string // 可选来源标记（如 "napcat.notice.poke"）
 	PokeBase    string // 戳一戳原始短语，供连续戳合并计数
 	PokeCount   int
 }

@@ -202,6 +202,192 @@ func TestReplyWatchExpectationAndCancel(t *testing.T) {
 	}
 }
 
+func TestBareNameCallAndOneShotListener(t *testing.T) {
+	// 1. 纯叫名字正例与反例判定
+	barePos := []string{
+		"幽夜～～",
+		"@幽夜 ",
+		"幽夜在吗？",
+		"喂 幽夜呀~",
+		"幽夜在不",
+		"幽夜魅魔姬～",
+	}
+	for _, s := range barePos {
+		if !IsBareNameCall(s, "幽夜", "幽夜魅魔姬") {
+			t.Fatalf("expected %q to be recognized as bare name call", s)
+		}
+	}
+	bareNeg := []string{
+		"幽夜帮我查个歌",
+		"幽夜 [图片]",
+		"幽夜晚安",
+		"幽夜 贴贴",
+		"幽夜你看看这个网页",
+		"贴贴～",
+	}
+	for _, s := range bareNeg {
+		if IsBareNameCall(s, "幽夜", "幽夜魅魔姬") {
+			t.Fatalf("expected %q NOT to be bare name call", s)
+		}
+	}
+
+	// 2. MentionsOtherUser 检测
+	if !MentionsOtherUser("[CQ:at,qq=99999] 干嘛", nil, 9000001) {
+		t.Fatalf("expected MentionsOtherUser true for other qq")
+	}
+	if MentionsOtherUser("[CQ:at,qq=9000001] 幽夜", nil, 9000001) {
+		t.Fatalf("expected MentionsOtherUser false for self qq")
+	}
+
+	// 3. BareCallListener：60s 内同一人接话命中一次后立刻销毁；其他人不触发；转头 @ 别人放弃并销毁；超时失效
+	now := time.Date(2026, 12, 17, 14, 26, 16, 0, time.Local)
+	bc := NewBareCallListener(60 * time.Second)
+	bc.nowFn = func() time.Time { return now }
+
+	bc.Arm("1000001", 2000001)
+	// 别人说话不触发也不消耗目标人的监听
+	if bc.Consume("1000001", 2000002, false) {
+		t.Fatalf("other user should not consume target's bare-call listener")
+	}
+	// 14 秒后同一人回「贴贴～」应精准命中
+	now = now.Add(14 * time.Second)
+	if !bc.Consume("1000001", 2000001, false) {
+		t.Fatalf("expected same user follow-up within 60s to hit")
+	}
+	// 严格单次消耗：第 3 句「哦豁」绝不再触发
+	now = now.Add(5 * time.Second)
+	if bc.Consume("1000001", 2000001, false) {
+		t.Fatalf("listener must be one-shot and not fire twice")
+	}
+
+	// 再次 Arm，若对方转头 @ 别人则放弃触发并立刻销毁
+	bc.Arm("1000001", 2000001)
+	if bc.Consume("1000001", 2000001, true) {
+		t.Fatalf("should skip when user targets someone else")
+	}
+	if bc.Consume("1000001", 2000001, false) {
+		t.Fatalf("listener should be consumed even when skipped")
+	}
+
+	// 再次 Arm，超过 60s 自动过期
+	bc.Arm("1000001", 2000001)
+	now = now.Add(61 * time.Second)
+	if bc.Consume("1000001", 2000001, false) {
+		t.Fatalf("listener must expire after 60s")
+	}
+}
+
+func TestBareCallEndToEndSimulation(t *testing.T) {
+	cfg := config.Default()
+	cfg.RobotName = "幽夜"
+	cfg.Connection.QQ = 9000001
+	cfg.Energy.Initial = 36.8
+	cfg.Energy.CostPerReply = 8.3
+	cfg.Energy.MinActive = 35.0
+
+	eng := NewDecisionEngine(cfg)
+	bc := NewBareCallListener(60 * time.Second)
+	now := time.Date(2026, 12, 17, 14, 26, 5, 0, time.Local)
+	bc.nowFn = func() time.Time { return now }
+
+	type stepOut struct {
+		called    bool
+		followUp  bool
+		dec       DecisionResult
+		armedNext bool
+	}
+	simulateTurn := func(chatID string, uid int64, name, raw string) stepOut {
+		clean := SanitizeUserText(raw)
+		xml := BuildSafeMessageXML(name, uid, 1, false, clean)
+		called := strings.Contains(strings.ToLower(clean), strings.ToLower(cfg.RobotName)) ||
+			strings.Contains(raw, "[CQ:at,qq=9000001]")
+		followUp := false
+		if called {
+			bc.Cancel(chatID, uid)
+		} else {
+			other := MentionsOtherUser(raw, nil, cfg.Connection.QQ) || cfg.MessageTargetsOtherBot(chatID, raw, nil, false)
+			if bc.Consume(chatID, uid, other) {
+				called = true
+				followUp = true
+			}
+		}
+		msg := IncomingMessage{
+			ChatID:           chatID,
+			Mode:             "group",
+			UserID:           uid,
+			Name:             name,
+			RawText:          raw,
+			Content:          xml,
+			Called:           called,
+			BareCallFollowUp: followUp,
+		}
+		dec := eng.Decide(chatID, "group", []IncomingMessage{msg}, called, false, false)
+		armed := false
+		if dec.ShouldReply {
+			eng.ConsumeEnergy(chatID)
+			body, _ := ExtractSafeMessageBody(msg.Content)
+			if !msg.BareCallFollowUp && msg.Called && IsBareNameCall(body, cfg.RobotName, cfg.RobotName+"魅魔姬") {
+				bc.Arm(chatID, uid)
+				armed = true
+			}
+		}
+		return stepOut{called: called, followUp: followUp, dec: dec, armedNext: armed}
+	}
+
+	// 场景 A：复现今天 14:26 翻车现场（精力初始 36.8，回复完跌到 28.5 < MinActive=35）
+	s1 := simulateTurn("G1", 2000001, "小逸", "幽夜～～")
+	t.Logf("[场景A-1] 小逸发「幽夜～～」 -> shouldReply=%v reason=%s armed60s=%v", s1.dec.ShouldReply, s1.dec.Reason, s1.armedNext)
+	if !s1.dec.ShouldReply || !s1.armedNext {
+		t.Fatalf("scene A-1 failed: %+v", s1)
+	}
+
+	now = now.Add(14 * time.Second)
+	s2 := simulateTurn("G1", 2000001, "小逸", "贴贴～")
+	t.Logf("[场景A-2] 14s后小逸发「贴贴～」(精力=%.1f) -> followUp=%v shouldReply=%v reason=%s armedNext=%v", s2.dec.Energy, s2.followUp, s2.dec.ShouldReply, s2.dec.Reason, s2.armedNext)
+	if !s2.followUp || !s2.dec.ShouldReply || s2.armedNext {
+		t.Fatalf("scene A-2 failed: %+v", s2)
+	}
+
+	now = now.Add(5 * time.Second)
+	s3 := simulateTurn("G1", 2000001, "小逸", "哦豁")
+	t.Logf("[场景A-3] 5s后小逸发「哦豁」 -> followUp=%v shouldReply=%v reason=%s", s3.followUp, s3.dec.ShouldReply, s3.dec.Reason)
+	if s3.followUp || s3.dec.ShouldReply {
+		t.Fatalf("scene A-3 should NOT reply (no chattiness): %+v", s3)
+	}
+
+	// 场景 B：带正事的普通呼唤 -> 不开监听，后续「谢啦」绝不强行搭话
+	b1 := simulateTurn("G2", 2000001, "小逸", "幽夜帮我查个歌")
+	t.Logf("[场景B-1] 小逸发「幽夜帮我查个歌」 -> shouldReply=%v armed60s=%v", b1.dec.ShouldReply, b1.armedNext)
+	if !b1.dec.ShouldReply || b1.armedNext {
+		t.Fatalf("scene B-1 should NOT arm listener: %+v", b1)
+	}
+	now = now.Add(10 * time.Second)
+	b2 := simulateTurn("G2", 2000001, "小逸", "谢啦")
+	t.Logf("[场景B-2] 10s后小逸发「谢啦」 -> followUp=%v shouldReply=%v reason=%s", b2.followUp, b2.dec.ShouldReply, b2.dec.Reason)
+	if b2.followUp || b2.dec.ShouldReply {
+		t.Fatalf("scene B-2 should NOT trigger follow-up: %+v", b2)
+	}
+
+	// 场景 C：中途群友插话不抢走监听，小逸随后补一句照常命中
+	c1 := simulateTurn("G3", 2000001, "小逸", "幽夜在吗？")
+	cMid := simulateTurn("G3", 2000002, "木南", "哈哈")
+	now = now.Add(12 * time.Second)
+	c2 := simulateTurn("G3", 2000001, "小逸", "今天好冷")
+	t.Logf("[场景C] 小逸问在吗(armed=%v) -> 木南插话(followUp=%v) -> 小逸补「今天好冷」(followUp=%v reply=%v)", c1.armedNext, cMid.followUp, c2.followUp, c2.dec.ShouldReply)
+	if !c1.armedNext || cMid.followUp || !c2.followUp || !c2.dec.ShouldReply {
+		t.Fatalf("scene C failed: c1=%+v cMid=%+v c2=%+v", c1, cMid, c2)
+	}
+
+	// 场景 D：喊完名字后转头 @ 别人 -> 自动放弃不抢话
+	d1 := simulateTurn("G4", 2000001, "小逸", "幽夜～")
+	now = now.Add(8 * time.Second)
+	d2 := simulateTurn("G4", 2000001, "小逸", "[CQ:at,qq=2000002] 来打游戏")
+	t.Logf("[场景D] 小逸喊幽夜(armed=%v) -> 转头@木南(followUp=%v reply=%v)", d1.armedNext, d2.followUp, d2.dec.ShouldReply)
+	if !d1.armedNext || d2.followUp || d2.dec.ShouldReply {
+		t.Fatalf("scene D failed: d1=%+v d2=%+v", d1, d2)
+	}
+}
+
 func TestDebounceQueuePokeMerge(t *testing.T) {
 	done := make(chan []IncomingMessage, 1)
 	q := NewDebounceQueue(200*time.Millisecond, 60*time.Millisecond, func(_ context.Context, _, _ string, batch []IncomingMessage, _, _ bool) {

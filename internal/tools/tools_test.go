@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -1368,5 +1369,57 @@ func TestGenerateImageInstantAckBeforeExecution(t *testing.T) {
 				t.Fatalf("expected ack containing %q, got %q", tcCase.wantSub, events[0])
 			}
 		})
+	}
+}
+
+func TestReadReceivedFileAllUsersAndSandbox(t *testing.T) {
+	root := t.TempDir()
+	recDir := filepath.Join(root, "output", "received_files")
+	if err := os.MkdirAll(recDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 放一个敏感配置文件，验证 read_received_file 绝不能越权读取
+	_ = os.MkdirAll(filepath.Join(root, "configs"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "configs", "config.yaml"), []byte("api_key: super-secret"), 0o600)
+
+	// 在 output/received_files/ 下创建一个合法 .docx
+	docxFile := filepath.Join(recDir, "20261218_230640_轩辕主题神器套装.docx")
+	f, err := os.Create(docxFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, _ := zw.Create("word/document.xml")
+	_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>轩辕神弓第一段正文内容</w:t></w:r></w:p><w:p><w:r><w:t>穿墙十二格与天雷特效</w:t></w:r></w:p></w:body></w:document>`))
+	_ = zw.Close()
+	_ = f.Close()
+
+	reg := NewRegistry()
+	RegisterActionTools(reg, ActionDeps{
+		Config:      config.Default(),
+		ProjectRoot: root,
+		NoNapCat:    true,
+	})
+
+	// 1. 普通群友 + 混批场景，调用 read_received_file 必须畅通无阻
+	ctxMixedNonMaster := ToolContext{ChatID: "G_1001", Mode: "group", IsMaster: false, BatchHasNonMaster: true}
+	res := reg.Execute(context.Background(), ctxMixedNonMaster, "read_received_file", `{"file_path":"轩辕主题神器套装.docx"}`)
+	if !res.Success || !strings.Contains(res.Content, "轩辕神弓第一段正文内容") || !strings.Contains(res.Content, "穿墙十二格与天雷特效") {
+		t.Fatalf("expected non-master mixed-batch read_received_file success, got %+v", res)
+	}
+
+	// 2. 分页读取 offset/max_chars
+	resPage := reg.Execute(context.Background(), ctxMixedNonMaster, "read_received_file", `{"file_path":"output/received_files/20261218_230640_轩辕主题神器套装.docx","offset":4,"max_chars":8}`)
+	if !resPage.Success || !strings.Contains(resPage.Content, "第 5~12 字") {
+		t.Fatalf("expected paged read_received_file output, got %+v", resPage)
+	}
+
+	// 3. 路径穿越与越权访问必须被严格拦截
+	for _, bad := range []string{"../../configs/config.yaml", "../configs/config.yaml", filepath.Join(root, "configs", "config.yaml")} {
+		argsJSON, _ := json.Marshal(map[string]any{"file_path": bad})
+		resBad := reg.Execute(context.Background(), ToolContext{ChatID: "G_1001", Mode: "group", IsMaster: true}, "read_received_file", string(argsJSON))
+		if resBad.Success || strings.Contains(resBad.Content, "super-secret") {
+			t.Fatalf("expected traversal blocked for %q, got %+v", bad, resBad)
+		}
 	}
 }

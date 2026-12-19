@@ -152,6 +152,7 @@ func main() {
 	assembler := chatctx.NewAssembler(chatctx.DefaultHistoryTokenBudget, chatctx.DefaultHistoryLowWatermark)
 	decision := pipeline.NewDecisionEngine(cfg)
 	replyWatch := pipeline.NewReplyWatch()
+	bareCall := pipeline.NewBareCallListener(60 * time.Second)
 	echoDet := pipeline.NewGroupEchoDetector(
 		cfg.ReplyStyle.EchoMinHumans,
 		time.Duration(cfg.ReplyStyle.EchoWindowSec)*time.Second,
@@ -776,6 +777,39 @@ func main() {
 					}
 					queue.Enqueue(ctx, nudge, wChat, wMode, false, true, false)
 				})
+				// 空呼唤 60s 单次接话监听：仅当本轮是单人纯叫名字（如「幽夜～～」「@幽夜」）且无图片/正文时开启，接完下一句即毁
+				if mode == "group" && len(curAtts) == 0 {
+					var callerUID int64
+					var callerName string
+					onlyBareCall := true
+					humanMsgs := 0
+					for _, bm := range batch {
+						if bm.IsBot || bm.UserID <= 0 {
+							continue
+						}
+						if bm.BareCallFollowUp {
+							onlyBareCall = false
+							break
+						}
+						humanMsgs++
+						if callerUID == 0 {
+							callerUID = bm.UserID
+							callerName = bm.Name
+						} else if callerUID != bm.UserID {
+							onlyBareCall = false
+							break
+						}
+						body, _ := pipeline.ExtractSafeMessageBody(bm.Content)
+						if !bm.Called || !pipeline.IsBareNameCall(body, cfg.RobotName, cfg.RobotName+"魅魔姬") {
+							onlyBareCall = false
+							break
+						}
+					}
+					if onlyBareCall && humanMsgs > 0 && callerUID > 0 {
+						bareCall.Arm(chatID, callerUID)
+						log.Printf("[BareCall] [%s] 收到纯名字空呼唤，已为 %s(%d) 开启 60s 单次接话监听", chatID, callerName, callerUID)
+					}
+				}
 			} else {
 				if iceBreak {
 					decision.IncIceBreakFail(chatID)
@@ -1039,6 +1073,20 @@ func main() {
 		groupBotCall := mode == "group" && !isKnownBot && cfg.CallsGroupBots(chatID, cleanText)
 		called := mode != "group" ||
 			(!isKnownBot && (strings.Contains(strings.ToLower(cleanText), strings.ToLower(cfg.RobotName)) || ev.MentionsQQ(cfg.Connection.QQ) || groupBotCall))
+		bareFollowUp := false
+		if mode == "group" && !isKnownBot {
+			if called {
+				bareCall.Cancel(chatID, ev.UserID)
+			} else {
+				otherTarget := pipeline.MentionsOtherUser(raw, ev.Message, cfg.Connection.QQ) ||
+					cfg.MessageTargetsOtherBot(chatID, raw, ev.Message, false)
+				if bareCall.Consume(chatID, ev.UserID, otherTarget) {
+					called = true
+					bareFollowUp = true
+					log.Printf("[BareCall] [%s] 命中空呼唤 60s 单次接话: %s(%d)", chatID, name, ev.UserID)
+				}
+			}
+		}
 		prevLog := cleanText
 		if r := []rune(prevLog); len(r) > 50 {
 			prevLog = string(r[:50]) + "…"
@@ -1046,17 +1094,18 @@ func main() {
 		log.Printf("[NapCat] 收到%s消息 [%s] %s(%d) bot=%v master=%v called=%v | %s", mode, chatID, name, ev.UserID, isKnownBot, isMaster, called, prevLog)
 
 		msg := &pipeline.IncomingMessage{
-			ChatID:      chatID,
-			Mode:        mode,
-			UserID:      ev.UserID,
-			Name:        name,
-			RawText:     raw,
-			Content:     xmlContent,
-			MessageID:   strconv.FormatInt(ev.MessageID, 10),
-			RawSegments: ev.Message,
-			IsBot:       isKnownBot,
-			IsMaster:    isMaster,
-			Called:      called,
+			ChatID:           chatID,
+			Mode:             mode,
+			UserID:           ev.UserID,
+			Name:             name,
+			RawText:          raw,
+			Content:          xmlContent,
+			MessageID:        strconv.FormatInt(ev.MessageID, 10),
+			RawSegments:      ev.Message,
+			IsBot:            isKnownBot,
+			IsMaster:         isMaster,
+			Called:           called,
+			BareCallFollowUp: bareFollowUp,
 		}
 		queue.Enqueue(ctx, msg, chatID, mode, true, called, false)
 	})

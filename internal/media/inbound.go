@@ -491,20 +491,26 @@ func extractInboundBundle(
 						Hash: hex.EncodeToString(sum[:8]), Data: data, Mime: detectImageMime(data),
 					})
 				}
-			case ".txt", ".md", ".json", ".yaml", ".yml", ".py", ".go", ".js", ".ts", ".log", ".csv", ".ini", ".toml", ".sh", ".html", ".css", ".xml":
-				data, rErr := readFileUpTo(fPath, 256*1024)
-				cleanup()
-				if rErr == nil && len(data) > 0 {
-					preview := string(data)
-					if r := []rune(preview); len(r) > 3000 {
-						preview = string(r[:3000]) + "\n…（文件内容过长已截断）"
-					}
-					notes = append(notes, fmt.Sprintf("【收到文本文件 %s】\n%s", fname, preview))
-				}
 			default:
-				cleanup()
-				if savedRel == "" {
-					notes = append(notes, fmt.Sprintf("[收到文件 %s (%s)]", fname, formatByteSize(savedSize)))
+				if IsReadableDocumentExt(ext) {
+					txt, docKind, dErr := ExtractDocumentText(ctx, fPath)
+					cleanup()
+					if dErr == nil && strings.TrimSpace(txt) != "" {
+						runes := []rune(txt)
+						totalRunes := len(runes)
+						preview := txt
+						if totalRunes > 8000 {
+							preview = string(runes[:8000]) + fmt.Sprintf("\n…（正文共 %d 字，已展示前 8000 字；如需查看后续内容请调用 read_received_file 传 offset=8000）", totalRunes)
+						}
+						notes = append(notes, fmt.Sprintf("【收到%s %s】\n%s", docKind, fname, preview))
+					} else if dErr != nil {
+						notes = append(notes, fmt.Sprintf("[收到文件 %s，自动解析正文失败：%v]", fname, dErr))
+					}
+				} else {
+					cleanup()
+					if savedRel == "" {
+						notes = append(notes, fmt.Sprintf("[收到文件 %s (%s)]", fname, formatByteSize(savedSize)))
+					}
 				}
 			}
 		}

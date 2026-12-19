@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"AstrumYouye/internal/config"
 	"AstrumYouye/internal/gateway"
 	"AstrumYouye/internal/llm"
+	"AstrumYouye/internal/media"
 	"AstrumYouye/internal/memory"
 )
 
@@ -97,6 +99,80 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 				}
 				return ToolResult{Success: true, Content: "文件已发送：" + filepath.Base(resolved)}
 			}
+		},
+	})
+
+	// 2b. read_received_file（全员可用、不受混批限制的安全沙盒只读工具：专读 output/received_files/ 下群友/主人发来的文档）
+	reg.Register(Spec{
+		Name:        "read_received_file",
+		Description: "安全只读查看聊天中收到的文件（output/received_files/ 目录下，全员与多人聊天混批均可用，无需 run_bash）：自动解析 Word(.docx)、Excel(.xlsx)、PPT(.pptx)、PDF(.pdf)、文本/代码与压缩包目录，支持按 offset 分页继续读取超长正文；file_path 留空可列出最近收到的文件。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"file_path": map[string]any{"type": "string", "description": "output/received_files/ 下的相对路径或文件名关键词（留空则列出最近收到的文件）"},
+				"offset":    map[string]any{"type": "integer", "description": "可选：起始字符偏移量（用于翻页阅读超长文档，默认 0）"},
+				"max_chars": map[string]any{"type": "integer", "description": "可选：本次最多返回字符数（默认 8000，上限 16000）"},
+			},
+		},
+		Handler: func(ctx context.Context, _ ToolContext, rawArgs string) ToolResult {
+			var args struct {
+				FilePath string `json:"file_path"`
+				Offset   int    `json:"offset"`
+				MaxChars int    `json:"max_chars"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			baseDir, err := receivedFilesRoot(deps.ProjectRoot)
+			if err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: "读取接收文件目录失败：" + err.Error()}
+			}
+			query := strings.TrimSpace(args.FilePath)
+			if query == "" {
+				listing := listRecentReceivedFiles(baseDir, 15)
+				if listing == "" {
+					return ToolResult{Success: true, Content: "当前还没有收到并保存的聊天文件。"}
+				}
+				return ToolResult{Success: true, Content: "最近收到的聊天文件（可传文件名或路径调用 read_received_file 查看）：\n" + listing}
+			}
+
+			resolved, relName, err := resolveSafeReceivedFile(baseDir, query)
+			if err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: "无法读取该文件：" + err.Error()}
+			}
+			txt, kind, err := media.ExtractDocumentText(ctx, resolved)
+			if err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: fmt.Sprintf("解析 %s 失败：%v", relName, err)}
+			}
+			if strings.TrimSpace(txt) == "" {
+				return ToolResult{Success: true, Content: fmt.Sprintf("【%s】%s 的正文为空。", kind, relName)}
+			}
+
+			maxChars := args.MaxChars
+			if maxChars <= 0 {
+				maxChars = 8000
+			}
+			if maxChars > 16000 {
+				maxChars = 16000
+			}
+			offset := args.Offset
+			if offset < 0 {
+				offset = 0
+			}
+			runes := []rune(txt)
+			total := len(runes)
+			if offset >= total {
+				return ToolResult{Success: true, Content: fmt.Sprintf("【%s】%s 正文共 %d 字，已读到末尾（offset=%d）。", kind, relName, total, offset)}
+			}
+			end := offset + maxChars
+			if end > total {
+				end = total
+			}
+			chunk := string(runes[offset:end])
+			header := fmt.Sprintf("【%s】%s（第 %d~%d 字 / 共 %d 字）\n", kind, relName, offset+1, end, total)
+			footer := ""
+			if end < total {
+				footer = fmt.Sprintf("\n…（后文还有 %d 字，可继续调用 read_received_file 并传 offset=%d 翻页查看）", total-end, end)
+			}
+			return ToolResult{Success: true, Content: header + chunk + footer}
 		},
 	})
 
@@ -710,7 +786,7 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 	// 6. run_bash（严格仅限主人私聊/授权群调用，沙盒禁跑，20 秒超时 + 输出截断）
 	reg.Register(Spec{
 		Name:        "run_bash",
-		Description: "仅限主人使用：在宿主机执行只读/诊断类 Shell 命令（20 秒超时）。非主人调用将被拒绝。",
+		Description: "仅限主人使用：在宿主机执行只读/诊断类 Shell 命令（20 秒超时）。非主人或多人混批时会被拒绝；注意：阅读聊天中收到的文件（output/received_files/ 下的 docx/xlsx/pptx/pdf/txt 等）请直接用 read_received_file，绝不要用 run_bash。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -807,6 +883,143 @@ func resolveSafeProjectFile(projectRoot, raw string) (string, error) {
 		return "", fmt.Errorf("文件不存在")
 	}
 	return full, nil
+}
+
+func receivedFilesRoot(projectRoot string) (string, error) {
+	root := strings.TrimSpace(projectRoot)
+	if root == "" {
+		root = "."
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(absRoot, "output", "received_files")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return realDir, nil
+	}
+	return dir, nil
+}
+
+// resolveSafeReceivedFile 严格限定仅允许访问 output/received_files/ 内的普通文件（防路径穿越与符号链接逃逸），
+// 同时支持按完整相对路径或文件名关键词匹配最新收到的文件。
+func resolveSafeReceivedFile(baseDir, raw string) (fullPath string, displayName string, err error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", "", fmt.Errorf("文件路径为空")
+	}
+	cleanSlash := filepath.ToSlash(p)
+	if strings.Contains(cleanSlash, "..") {
+		return "", "", fmt.Errorf("禁止路径穿越，仅允许读取 output/received_files/ 下的聊天接收文件")
+	}
+
+	rel := strings.TrimPrefix(cleanSlash, "./")
+	if idx := strings.Index(rel, "output/received_files/"); idx >= 0 {
+		rel = rel[idx+len("output/received_files/"):]
+	} else if filepath.IsAbs(p) {
+		absP := filepath.Clean(p)
+		if r, rErr := filepath.Rel(baseDir, absP); rErr == nil && !strings.HasPrefix(r, "..") {
+			rel = filepath.ToSlash(r)
+		} else {
+			return "", "", fmt.Errorf("安全限制：仅允许读取 output/received_files/ 目录内收到的聊天文件")
+		}
+	}
+
+	verifyInside := func(cand string) (string, error) {
+		info, sErr := os.Stat(cand)
+		if sErr != nil {
+			return "", sErr
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("目标是目录而非文件")
+		}
+		realCand, eErr := filepath.EvalSymlinks(cand)
+		if eErr != nil {
+			return "", eErr
+		}
+		r, rErr := filepath.Rel(baseDir, realCand)
+		if rErr != nil || strings.HasPrefix(r, "..") || filepath.IsAbs(r) {
+			return "", fmt.Errorf("安全限制：目标文件位于 output/received_files/ 之外")
+		}
+		return realCand, nil
+	}
+
+	direct := filepath.Join(baseDir, filepath.FromSlash(rel))
+	if realPath, vErr := verifyInside(direct); vErr == nil {
+		return realPath, filepath.Base(realPath), nil
+	}
+
+	entries, rErr := os.ReadDir(baseDir)
+	if rErr != nil {
+		return "", "", fmt.Errorf("文件不存在")
+	}
+	needle := strings.ToLower(filepath.Base(rel))
+	type matchItem struct {
+		path    string
+		name    string
+		modTime time.Time
+	}
+	var matches []matchItem
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.Contains(strings.ToLower(name), needle) {
+			if info, iErr := ent.Info(); iErr == nil {
+				matches = append(matches, matchItem{
+					path:    filepath.Join(baseDir, name),
+					name:    name,
+					modTime: info.ModTime(),
+				})
+			}
+		}
+	}
+	if len(matches) == 0 {
+		return "", "", fmt.Errorf("在 output/received_files/ 中未找到匹配 %q 的文件", filepath.Base(rel))
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].modTime.After(matches[j].modTime) })
+	realPath, vErr := verifyInside(matches[0].path)
+	if vErr != nil {
+		return "", "", vErr
+	}
+	return realPath, matches[0].name, nil
+}
+
+func listRecentReceivedFiles(baseDir string, limit int) string {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return ""
+	}
+	type item struct {
+		name    string
+		size    int64
+		modTime time.Time
+	}
+	var items []item
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		if info, iErr := ent.Info(); iErr == nil {
+			items = append(items, item{name: ent.Name(), size: info.Size(), modTime: info.ModTime()})
+		}
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].modTime.After(items[j].modTime) })
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	var lines []string
+	for _, it := range items {
+		lines = append(lines, fmt.Sprintf("- output/received_files/%s (%d bytes, %s)", it.name, it.size, it.modTime.Format("01-02 15:04")))
+	}
+	return strings.Join(lines, "\n")
 }
 
 
