@@ -76,6 +76,49 @@ func TestDualPoolStickerSelection(t *testing.T) {
 	}
 }
 
+func TestStickerSkipsUnrelatedCaptionAndFallsThroughToCleanCandidate(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "data", "youye.db")
+	// 维度 384 激活 isDenseBERT 分支，完整复现线上 BGE-small-zh 逻辑
+	st, err := memory.Open(dbPath, embed.NewHashedNgramEmbedder(384))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	capFile := filepath.Join(root, "data", "stickers", "youye_ganma.jpg")
+	cleanFile := filepath.Join(root, "data", "stickers", "clean_tsundere.png")
+	_ = os.MkdirAll(filepath.Dir(capFile), 0o755)
+	_ = os.WriteFile(capFile, []byte("cap"), 0o644)
+	_ = os.WriteFile(cleanFile, []byte("clean"), 0o644)
+
+	// 带“配文”的图 Heat=0，干净图 Heat=15（且刚被发过一次），模拟线上配文图排第一把干净图挤到第二的场景
+	_ = st.UpsertSticker(memory.StickerRecord{
+		ID: "s_cap", Path: "data/stickers/youye_ganma.jpg", Emotion: "傲娇",
+		Description: "黑发恶魔角少女皱眉撇嘴，配文干嘛表达被打扰的不满",
+		Tags:        []string{"傲娇"},
+		Heat:        0,
+	})
+	_ = st.UpsertSticker(memory.StickerRecord{
+		ID: "s_clean", Path: "data/stickers/clean_tsundere.png", Emotion: "傲娇",
+		Description: "黑发红角恶魔女孩双手抱胸，皱眉撇嘴，一脸不爽地生闷气",
+		Tags:        []string{"傲娇", "叉腰"},
+		Heat:        15,
+	})
+
+	mgr := NewManager(st, root)
+	// 先发一次让干净图进 recent 滑窗
+	first := mgr.SelectDetailed("G_CAP", "傲娇|叉腰轻哼", "哼，才没有捏着嗓子呢")
+	if first.Path != cleanFile {
+		t.Fatalf("first pick should choose clean sticker %q, got %+v", cleanFile, first)
+	}
+	// 连续再发一次：哪怕干净图带有 repeatPenalty 和高 Heat，仍应顺延选中干净图，绝不能因配文图排第一就整轮弃发
+	second := mgr.SelectDetailed("G_CAP", "傲娇|叉腰轻哼", "哼，主人你到底觉得哪儿怪了呀")
+	if second.Path != cleanFile {
+		t.Fatalf("second pick should fall through to clean sticker %q instead of skipping, got %+v", cleanFile, second)
+	}
+}
+
 func TestStickerRealBGECalibration(t *testing.T) {
 	if os.Getenv("CAL_STICKER") != "1" {
 		t.Skip("set CAL_STICKER=1 to run local BGE calibration")

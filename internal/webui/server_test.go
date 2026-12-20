@@ -501,3 +501,44 @@ func TestProfileEditQQAndSyncGroupMembers(t *testing.T) {
 		t.Fatalf("expected new member 10086003 created, got %+v", p3)
 	}
 }
+
+func TestConfigStructuredLargeQQIntList(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "configs")
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.WriteFile(filepath.Join(cfgDir, "webui.json"), []byte(`{"username":"astrbot","password":"secret123","session_ttl":3600}`), 0o600)
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	_ = os.WriteFile(cfgPath, []byte("robot_name: 幽夜\nmaster_name: 主人\nconnection:\n  qq: 10001\napi:\n  llm_base_url: http://127.0.0.1:8317/v1\nmodel:\n  llm: gemini-helium-medium\ntarget:\n  groups:\n    - 100000001\n  whitelist:\n    - 3000000001\n"), 0o644)
+
+	srv := NewServer(Deps{
+		Config:      config.Default(),
+		ConfigPath:  cfgPath,
+		ConfigDir:   cfgDir,
+		ProjectRoot: tmp,
+	})
+	cookie := loginCookie(t, srv)
+
+	// 1. 混合 10 位 JSON 数字（Unmarshal 为 float64，旧代码会变成 3.000000001e+09 报错）与字符串 QQ 号，必须成功保存为整数
+	body := `{"values":{"target.whitelist":[3000000001, 3000000002, "2000000003"]}}`
+	req := httptest.NewRequest(http.MethodPost, "/api/config/structured", strings.NewReader(body))
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("expected structured save ok for 10-digit QQ list, got %d %s", rec.Code, rec.Body.String())
+	}
+	saved, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(saved), "3000000001") || !strings.Contains(string(saved), "2000000003") || strings.Contains(string(saved), "e+09") {
+		t.Fatalf("saved yaml corrupted large QQ ints: %s", string(saved))
+	}
+
+	// 2. 真正的小数或非法字符仍必须被拦截
+	badBody := `{"values":{"target.whitelist":[3000000001, 123.45]}}`
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/config/structured", strings.NewReader(badBody))
+	reqBad.AddCookie(cookie)
+	recBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for float item in list_int, got %d %s", recBad.Code, recBad.Body.String())
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -274,24 +275,21 @@ func coerceSchemaValue(f ConfigFieldSchema, raw any) (any, error) {
 			return false, nil
 		}
 	case "int":
-		switch v := raw.(type) {
-		case float64:
-			return int64(v), nil
-		case int64:
-			return v, nil
-		case json.Number:
-			return v.Int64()
-		default:
-			s := strings.TrimSpace(fmt.Sprint(raw))
-			if s == "" {
-				return int64(0), nil
-			}
-			return strconv.ParseInt(s, 10, 64)
+		n, err := parseStrictInt64(raw)
+		if err != nil {
+			return nil, fmt.Errorf("「%s」需要整数：%v", f.Label, err)
 		}
+		return n, nil
 	case "float":
 		switch v := raw.(type) {
 		case float64:
 			return v, nil
+		case int64:
+			return float64(v), nil
+		case int:
+			return float64(v), nil
+		case json.Number:
+			return v.Float64()
 		default:
 			s := strings.TrimSpace(fmt.Sprint(raw))
 			if s == "" {
@@ -306,13 +304,15 @@ func coerceSchemaValue(f ConfigFieldSchema, raw any) (any, error) {
 		}
 		out := make([]int64, 0, len(arr))
 		for _, it := range arr {
-			s := strings.TrimSpace(fmt.Sprint(it))
-			if s == "" {
+			if it == nil {
 				continue
 			}
-			n, err := strconv.ParseInt(s, 10, 64)
+			if str, isStr := it.(string); isStr && strings.TrimSpace(str) == "" {
+				continue
+			}
+			n, err := parseStrictInt64(it)
 			if err != nil {
-				return nil, fmt.Errorf("「%s」包含非整数项：%s", f.Label, s)
+				return nil, fmt.Errorf("「%s」包含非整数项：%v", f.Label, it)
 			}
 			out = append(out, n)
 		}
@@ -332,6 +332,37 @@ func coerceSchemaValue(f ConfigFieldSchema, raw any) (any, error) {
 		return out, nil
 	default:
 		return strings.TrimSpace(fmt.Sprint(raw)), nil
+	}
+}
+
+// parseStrictInt64 兼容 JSON 解码出来的 float64（如 10 位 QQ 号避免 fmt.Sprint 变成科学计数法 3.58e+09）、
+// json.Number、int/int64 以及纯整数字符串，同时拒绝真正的小数或非法字符。
+func parseStrictInt64(raw any) (int64, error) {
+	switch v := raw.(type) {
+	case int64:
+		return v, nil
+	case int:
+		return int64(v), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return 0, fmt.Errorf("%v", v)
+		}
+		return int64(v), nil
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, nil
+		}
+		f, err := v.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return 0, fmt.Errorf("%s", v.String())
+		}
+		return int64(f), nil
+	default:
+		s := strings.TrimSpace(fmt.Sprint(raw))
+		if s == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(s, 10, 64)
 	}
 }
 

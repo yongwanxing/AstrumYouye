@@ -292,16 +292,17 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 	specificIntent := isConcretePropIntent(intent)
 
 	type scored struct {
-		rec       memory.StickerRecord
-		path      string
-		aff       float64
-		semCore   float64
-		semBlend  float64
-		lexHit    float64
-		exactLex  bool
-		hasCap    bool
-		base      float64
-		rankScore float64
+		rec          memory.StickerRecord
+		path         string
+		aff          float64
+		semCore      float64
+		semBlend     float64
+		lexHit       float64
+		exactLex     bool
+		hasCap       bool
+		unrelatedCap bool
+		base         float64
+		rankScore    float64
 	}
 
 	var cands []scored
@@ -332,13 +333,15 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 		if aff == 0 && semBlend < 0.74 && !exactLex {
 			continue
 		}
-		// 2. 强限定配文/特定手牌图（如“驳回”“准奏”“宣布下班”）若与当前意图/语境无词法关联，降重权防出戏
+		// 2. 强限定配文/特定手牌图（如“驳回”“准奏”“宣布下班”）若与当前意图/语境无词法关联，标记为无关配文并降权防出戏
 		hasCap := hasSpecificCaption(st.Description)
+		unrelatedCap := false
 		captionPenalty := 0.0
 		if hasCap && lexHit == 0 {
 			// 再看整句回复是否提到了描述里的核心词
 			fullLex, _ := intentLexicalMatch(fullText, blob)
 			if fullLex == 0 {
+				unrelatedCap = true
 				captionPenalty = 0.35
 			}
 		}
@@ -362,7 +365,7 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 		cands = append(cands, scored{
 			rec: st, path: realPath, aff: aff,
 			semCore: semCore, semBlend: semBlend,
-			lexHit: lexHit, exactLex: exactLex, hasCap: hasCap,
+			lexHit: lexHit, exactLex: exactLex, hasCap: hasCap, unrelatedCap: unrelatedCap,
 			base: base, rankScore: rankScore,
 		})
 	}
@@ -371,73 +374,75 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].rankScore > cands[j].rankScore })
 
-	best := cands[0]
-	bestName := filepath.Base(best.path)
-
-	// === 平衡版宁缺毋滥门限 ===
-	// A) 明确包含冷门道具/事务动作（如「递耳机」「准备改稿」「敲代码」）：
-	//    库里必须真的有对应画面词命中，或同情绪极高语义，绝不拿无关图硬凑破坏上下文！
-	if specificIntent {
-		if isDenseBERT {
-			okByLex := best.lexHit >= 0.25 && best.semCore >= 0.56 && best.aff >= 0.55 && !best.hasCap
-			okByExact := best.exactLex && best.semCore >= 0.50
-			okByHighSem := best.aff >= 1.0 && best.semCore >= 0.72 && !best.hasCap
-			if !(okByLex || okByExact || okByHighSem) {
-				return SelectResult{
-					SkipReason:    fmt.Sprintf("具体道具/动作「%s」库内无匹配画面(sem=%.2f lex=%.2f)", intent, best.semCore, best.lexHit),
-					SemScore:      best.semCore,
-					LexScore:      best.lexHit,
-					BestCandidate: bestName,
-				}, len(all)
-			}
-		} else {
-			if best.lexHit == 0 && best.semCore < 0.45 {
-				return SelectResult{
-					SkipReason:    fmt.Sprintf("具体道具/动作「%s」未命中词法且语义偏低(sem=%.2f)", intent, best.semCore),
-					SemScore:      best.semCore,
-					LexScore:      best.lexHit,
-					BestCandidate: bestName,
-				}, len(all)
-			}
-		}
-	} else if intent != "" {
-		// B) 日常情绪与神态描写（如「轻晃尾巴偷看主人」「捂脸偷看」「心疼安慰」「傲娇叉腰」）：
-		//    优先确保不发带无关强配文的梗图，同情绪平滑放行，让现有 77 张图自然活跃！
-		if isDenseBERT {
-			if best.hasCap && best.lexHit == 0 {
-				return SelectResult{
-					SkipReason:    fmt.Sprintf("最佳候选含无关限定配文(sem=%.2f)", best.semCore),
-					SemScore:      best.semCore,
-					BestCandidate: bestName,
-				}, len(all)
-			}
-			minSem := 0.45
-			if best.aff < 1.0 {
-				minSem = 0.55
-			}
-			if best.lexHit == 0 && best.semCore < minSem {
-				return SelectResult{
-					SkipReason:    fmt.Sprintf("语义贴合度偏低(sem=%.2f < %.2f)", best.semCore, minSem),
-					SemScore:      best.semCore,
-					BestCandidate: bestName,
-				}, len(all)
-			}
+	// 优先顺延跳过含无关限定配文的候选图，绝不因第 1 名恰好撞上带字梗图（如“干嘛”“罢工”）
+	// 就把同情绪/近亲情绪里的干净表情包一棍子打死导致整轮不发图。
+	cleanCands := make([]scored, 0, len(cands))
+	for _, c := range cands {
+		if !c.unrelatedCap {
+			cleanCands = append(cleanCands, c)
 		}
 	}
-
-	if best.base < 0.35 {
+	if len(cleanCands) == 0 {
+		best := cands[0]
 		return SelectResult{
-			SkipReason:    fmt.Sprintf("综合分过低(base=%.2f)", best.base),
+			SkipReason:    fmt.Sprintf("最佳候选含无关限定配文(sem=%.2f)", best.semCore),
 			SemScore:      best.semCore,
-			BestCandidate: bestName,
+			BestCandidate: filepath.Base(best.path),
 		}, len(all)
 	}
 
-	// Top-3 仅在分差极近且均过线时微随机防审美疲劳
+	passesGate := func(c scored) (bool, string) {
+		if c.base < 0.35 {
+			return false, fmt.Sprintf("综合分过低(base=%.2f)", c.base)
+		}
+		if specificIntent {
+			if isDenseBERT {
+				okByLex := c.lexHit >= 0.25 && c.semCore >= 0.56 && c.aff >= 0.55 && !c.hasCap
+				okByExact := c.exactLex && c.semCore >= 0.50
+				okByHighSem := c.aff >= 1.0 && c.semCore >= 0.72 && !c.hasCap
+				if !(okByLex || okByExact || okByHighSem) {
+					return false, fmt.Sprintf("具体道具/动作「%s」库内无匹配画面(sem=%.2f lex=%.2f)", intent, c.semCore, c.lexHit)
+				}
+			} else if c.lexHit == 0 && c.semCore < 0.45 {
+				return false, fmt.Sprintf("具体道具/动作「%s」未命中词法且语义偏低(sem=%.2f)", intent, c.semCore)
+			}
+		} else if intent != "" && isDenseBERT {
+			minSem := 0.45
+			if c.aff < 1.0 {
+				minSem = 0.55
+			}
+			if c.lexHit == 0 && c.semCore < minSem {
+				return false, fmt.Sprintf("语义贴合度偏低(sem=%.2f < %.2f)", c.semCore, minSem)
+			}
+		}
+		return true, ""
+	}
+
+	var passed []scored
+	firstSkipReason := ""
+	for _, c := range cleanCands {
+		if ok, reason := passesGate(c); ok {
+			passed = append(passed, c)
+		} else if firstSkipReason == "" {
+			firstSkipReason = reason
+		}
+	}
+	if len(passed) == 0 {
+		best := cleanCands[0]
+		return SelectResult{
+			SkipReason:    firstSkipReason,
+			SemScore:      best.semCore,
+			LexScore:      best.lexHit,
+			BestCandidate: filepath.Base(best.path),
+		}, len(all)
+	}
+
+	best := passed[0]
+	// Top-3 仅在分差极近且均过线的干净图中微随机防审美疲劳
 	var eligible []scored
-	for i := 0; i < len(cands) && i < 3; i++ {
-		if best.rankScore-cands[i].rankScore < 0.08 && cands[i].aff >= best.aff && (!specificIntent || cands[i].lexHit >= best.lexHit) {
-			eligible = append(eligible, cands[i])
+	for i := 0; i < len(passed) && i < 3; i++ {
+		if best.rankScore-passed[i].rankScore < 0.08 && passed[i].aff >= best.aff && (!specificIntent || passed[i].lexHit >= best.lexHit) {
+			eligible = append(eligible, passed[i])
 		}
 	}
 	pick := best
