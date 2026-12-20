@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1154,7 +1155,7 @@ func TestConsolidatedAndPrunedToolRegistry(t *testing.T) {
 	}
 
 	for _, mustKeep := range []string{
-		"search_web", "github_search", "get_master_status",
+		"search_web", "github_search", "amap_search", "get_master_status",
 		"set_reminder", "music", "qzone", "open_webpage", "send_like",
 	} {
 		if !names[mustKeep] {
@@ -1162,7 +1163,7 @@ func TestConsolidatedAndPrunedToolRegistry(t *testing.T) {
 		}
 	}
 	for _, mustDrop := range []string{
-		"query_train_tickets", "amap_search", "get_weather", "group_sign",
+		"query_train_tickets", "get_weather", "group_sign",
 		"record_group_jargon", "list_recent_images", "web_browser",
 		"kg_search", "kg_download", "kg_lyrics", "ncm_search", "ncm_download",
 		"qzone_read_feeds", "qzone_like_mood", "qzone_comment_mood", "publish_qzone_mood",
@@ -1421,5 +1422,170 @@ func TestReadReceivedFileAllUsersAndSandbox(t *testing.T) {
 		if resBad.Success || strings.Contains(resBad.Content, "super-secret") {
 			t.Fatalf("expected traversal blocked for %q, got %+v", bad, resBad)
 		}
+	}
+}
+
+func TestMusicSearchLimitClampPaginationAndAlbumLookup(t *testing.T) {
+	var lastSearchQuery url.Values
+	var lastAlbumQuery url.Values
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search":
+			lastSearchQuery = r.URL.Query()
+			_, _ = w.Write([]byte(`{
+				"data": {
+					"total": 304,
+					"info": [
+						{"hash": "AAA111", "sqhash": "SQAAA111", "songname": "地表一望无际", "singername": "王子健", "album_name": "地表一望无际", "album_id": "133374061", "duration": 239}
+					]
+				}
+			}`))
+		case "/album":
+			lastAlbumQuery = r.URL.Query()
+			_, _ = w.Write([]byte(`<!--KG_TAG_RES_START-->{
+				"status": 1,
+				"data": {
+					"total": 2,
+					"info": [
+						{"filename": "王子健 - 地表一望无际", "hash": "397487C9", "sqhash": "9E1F3464", "duration": 239},
+						{"filename": "王子健 - 地表一望无际 (伴奏)", "hash": "FFDACA43", "sqhash": "04D91752", "duration": 239}
+					]
+				}
+			}<!--KG_TAG_RES_END-->`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldSearch, oldAlbum := kgSearchURL, kgAlbumSongURL
+	kgSearchURL = srv.URL + "/search"
+	kgAlbumSongURL = srv.URL + "/album"
+	defer func() {
+		kgSearchURL = oldSearch
+		kgAlbumSongURL = oldAlbum
+	}()
+
+	reg := NewRegistry()
+	RegisterMusicTools(reg, ActionDeps{Config: config.Default(), ProjectRoot: t.TempDir(), NoNapCat: true})
+	tc := ToolContext{ChatID: "G_MUSIC", Mode: "group", IsMaster: true}
+
+	// 1. limit=10 不得再被静默打回 5，应原样传 pagesize=10，且支持 page=2 翻页并展示 total 与 album_id
+	res := reg.Execute(context.Background(), tc, "music", `{"action":"search","source":"kugou","keyword":"王子健 伴奏","limit":10,"page":2}`)
+	if !res.Success {
+		t.Fatalf("expected kg search success, got %+v", res)
+	}
+	if lastSearchQuery.Get("pagesize") != "10" || lastSearchQuery.Get("page") != "2" {
+		t.Fatalf("expected pagesize=10 page=2, got %v", lastSearchQuery)
+	}
+	if !strings.Contains(res.Content, "共 304 条") || !strings.Contains(res.Content, "album_id=133374061") || !strings.Contains(res.Content, "page=3") {
+		t.Fatalf("expected total/album_id/next-page hints, got:\n%s", res.Content)
+	}
+
+	// 2. limit=99 应 clamp 到上限 20（而非打回 5）
+	_ = reg.Execute(context.Background(), tc, "music", `{"action":"search","source":"kugou","keyword":"王子健","limit":99}`)
+	if lastSearchQuery.Get("pagesize") != "20" {
+		t.Fatalf("expected pagesize clamped to 20, got %q", lastSearchQuery.Get("pagesize"))
+	}
+
+	// 3. action=album 按 album_id 查专辑全部曲目并缓存伴奏 hash
+	resAlb := reg.Execute(context.Background(), tc, "music", `{"action":"album","source":"kugou","album_id":"133374061"}`)
+	if !resAlb.Success {
+		t.Fatalf("expected kg album success, got %+v", resAlb)
+	}
+	if lastAlbumQuery.Get("albumid") != "133374061" {
+		t.Fatalf("expected albumid=133374061, got %v", lastAlbumQuery)
+	}
+	if !strings.Contains(resAlb.Content, "地表一望无际 (伴奏) - 王子健") || !strings.Contains(resAlb.Content, "song_id=ffdaca43") {
+		t.Fatalf("expected album instrumental track in output, got:\n%s", resAlb.Content)
+	}
+	kgCacheMu.Lock()
+	cached, ok := kgSongCache["ffdaca43"]
+	kgCacheMu.Unlock()
+	if !ok || cached.SQHash != "04d91752" || cached.Name != "地表一望无际 (伴奏)" {
+		t.Fatalf("expected album song cached for download, got ok=%v cached=%+v", ok, cached)
+	}
+}
+
+func TestAmapSearchTextAroundGeocodeAndBusinessFields(t *testing.T) {
+	var lastPath string
+	var lastQuery url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		lastQuery = r.URL.Query()
+		switch r.URL.Path {
+		case "/v5/place/text":
+			_, _ = w.Write([]byte(`{
+				"status": "1",
+				"info": "OK",
+				"pois": [
+					{
+						"name": "星光咖啡馆",
+						"type": "餐饮服务;咖啡厅;特色咖啡",
+						"cityname": "北京市",
+						"adname": "朝阳区",
+						"address": "三里屯路19号",
+						"location": "116.454755,39.934478",
+						"business": {
+							"rating": "4.6",
+							"cost": "38.00",
+							"opentime_today": "09:00-22:00",
+							"tel": "010-12345678",
+							"tag": "手冲咖啡,下午茶"
+						}
+					}
+				]
+			}`))
+		case "/v3/geocode/geo":
+			_, _ = w.Write([]byte(`{
+				"status": "1",
+				"info": "OK",
+				"geocodes": [
+					{"formatted_address": "北京市朝阳区三里屯路19号", "location": "116.454755,39.934478", "level": "门牌号"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldBase := amapBaseURL
+	amapBaseURL = srv.URL
+	defer func() { amapBaseURL = oldBase }()
+
+	// 1. 未配置 Key 时清晰提示
+	cfgEmpty := config.Default()
+	cfgEmpty.Search.AmapAPIKey = ""
+	regEmpty := NewRegistry()
+	RegisterWebTools(regEmpty, cfgEmpty)
+	resNoKey := regEmpty.Execute(context.Background(), ToolContext{Mode: "group"}, "amap_search", `{"keywords":"咖啡"}`)
+	if resNoKey.Success || resNoKey.Error != "missing_amap_key" {
+		t.Fatalf("expected missing_amap_key error, got %+v", resNoKey)
+	}
+
+	// 2. text 检索自动带 show_fields=business 并格式化评分/人均/营业时间/电话/标签
+	cfg := config.Default()
+	cfg.Search.AmapAPIKey = "test_amap_key"
+	reg := NewRegistry()
+	RegisterWebTools(reg, cfg)
+	resText := reg.Execute(context.Background(), ToolContext{Mode: "group"}, "amap_search", `{"keywords":"星光咖啡馆","city":"北京"}`)
+	if !resText.Success {
+		t.Fatalf("expected amap text search success, got %+v", resText)
+	}
+	if lastPath != "/v5/place/text" || lastQuery.Get("show_fields") != "business" || lastQuery.Get("region") != "北京" {
+		t.Fatalf("unexpected amap text query: path=%s query=%v", lastPath, lastQuery)
+	}
+	for _, want := range []string{"星光咖啡馆 [特色咖啡]", "北京市朝阳区 三里屯路19号", "评分：4.6", "人均：38.00元", "今日营业：09:00-22:00", "电话：010-12345678", "标签：手冲咖啡,下午茶"} {
+		if !strings.Contains(resText.Content, want) {
+			t.Fatalf("expected %q in amap output:\n%s", want, resText.Content)
+		}
+	}
+
+	// 3. geocode 模式支持地址转坐标
+	resGeo := reg.Execute(context.Background(), ToolContext{Mode: "group"}, "amap_search", `{"search_type":"geocode","address":"北京市朝阳区三里屯路19号"}`)
+	if !resGeo.Success || !strings.Contains(resGeo.Content, "116.454755,39.934478") {
+		t.Fatalf("expected geocode coords, got %+v", resGeo)
 	}
 }

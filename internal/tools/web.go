@@ -33,10 +33,12 @@ var (
 	statusCached  string
 	statusAt      time.Time
 
-	scriptRe = regexp.MustCompile(`(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>`)
-	titleRe  = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	scriptRe  = regexp.MustCompile(`(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>`)
+	titleRe   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 	htmlTagRe = regexp.MustCompile(`(?s)<[^>]+>`)
 	multiWSRe = regexp.MustCompile(`\s+`)
+
+	amapBaseURL = "https://restapi.amap.com"
 )
 
 func httpClientWithTimeout(d time.Duration) *http.Client {
@@ -164,7 +166,28 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 	// 2. github_search（4 层智能 GitHub 检索：精确仓库+Release+README / 并发用户组织 / 相关性搜索 / 限流超时自动降级网页搜索）
 	registerGitHubSearchTool(reg, cfg)
 
-	// 3. get_master_status（按需拉取主人 Windows 电脑当前活跃窗口状态）
+	// 3. amap_search（高德地图地点/周边/地理编码查询，附带高德 v5 商圈、评分、人均、营业时间、电话与特色标签）
+	reg.Register(Spec{
+		Name:        "amap_search",
+		Description: "高德地图地点搜索、周边检索与地址坐标查询（text=关键字查店/景点/地址，around=坐标周边检索，geocode=地址转经纬度），自动附带评分、人均消费、营业时间、电话与特色标签（若要看详细网友文字评价可配合 search_web 补充）。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"keywords":    map[string]any{"type": "string", "description": "搜索关键词，如 咖啡馆、火锅、某店名或景点"},
+				"search_type": map[string]any{"type": "string", "enum": []string{"text", "around", "geocode"}, "description": "检索模式：text(默认地点搜索)、around(周边检索)、geocode(地址转经纬度)"},
+				"city":        map[string]any{"type": "string", "description": "可选：城市名或区县名，如 北京、长春"},
+				"location":    map[string]any{"type": "string", "description": "around 模式必填：中心坐标（经度,纬度）"},
+				"radius":      map[string]any{"type": "integer", "description": "around 模式半径（米），默认 3000，最大 50000"},
+				"address":     map[string]any{"type": "string", "description": "geocode 模式必填：详细地址"},
+				"limit":       map[string]any{"type": "integer", "description": "返回数量，默认 8，最多 15"},
+			},
+		},
+		Handler: func(ctx context.Context, _ ToolContext, rawArgs string) ToolResult {
+			return handleAmapSearch(ctx, cfg, rawArgs)
+		},
+	})
+
+	// 4. get_master_status（按需拉取主人 Windows 电脑当前活跃窗口状态）
 	if cfg.StatusPullEnabled && strings.TrimSpace(cfg.StatusPullURL) != "" {
 		reg.Register(Spec{
 			Name:        "get_master_status",
@@ -697,4 +720,223 @@ func resolveOutboundProxy(projectRoot string) string {
 	}
 	_ = conn.Close()
 	return proxyStr
+}
+
+func amapStr(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		return strings.TrimSpace(fmt.Sprintf("%g", t))
+	default:
+		return ""
+	}
+}
+
+func handleAmapSearch(ctx context.Context, cfg *config.Config, rawArgs string) ToolResult {
+	apiKey := ""
+	if cfg != nil {
+		apiKey = strings.TrimSpace(cfg.Search.AmapAPIKey)
+	}
+	if apiKey == "" {
+		return ToolResult{Success: false, Error: "missing_amap_key", Content: "未配置高德地图 Key（请在 WebUI 配置 search.amap_api_key）。"}
+	}
+	var args struct {
+		Keywords   string `json:"keywords"`
+		SearchType string `json:"search_type"`
+		City       string `json:"city"`
+		Location   string `json:"location"`
+		Radius     int    `json:"radius"`
+		Address    string `json:"address"`
+		Limit      int    `json:"limit"`
+	}
+	_ = json.Unmarshal([]byte(rawArgs), &args)
+
+	mode := strings.ToLower(strings.TrimSpace(args.SearchType))
+	if mode == "" {
+		mode = "text"
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 8
+	}
+	if limit > 15 {
+		limit = 15
+	}
+	base := strings.TrimRight(amapBaseURL, "/")
+	vals := url.Values{"key": {apiKey}}
+	endpoint := base + "/v5/place/text"
+
+	switch mode {
+	case "geocode":
+		addr := strings.TrimSpace(args.Address)
+		if addr == "" {
+			addr = strings.TrimSpace(args.Keywords)
+		}
+		if addr == "" {
+			return ToolResult{Success: false, Error: "missing_address", Content: "缺少要查询坐标的详细地址（address）。"}
+		}
+		endpoint = base + "/v3/geocode/geo"
+		vals.Set("address", addr)
+		if c := strings.TrimSpace(args.City); c != "" {
+			vals.Set("city", c)
+		}
+	case "around":
+		loc := strings.TrimSpace(args.Location)
+		if loc == "" {
+			return ToolResult{Success: false, Error: "missing_location", Content: "around 周边检索缺少中心坐标 location（格式：经度,纬度；可先用 geocode 或 text 查坐标）。"}
+		}
+		radius := args.Radius
+		if radius <= 0 {
+			radius = 3000
+		}
+		if radius > 50000 {
+			radius = 50000
+		}
+		endpoint = base + "/v5/place/around"
+		if kw := strings.TrimSpace(args.Keywords); kw != "" {
+			vals.Set("keywords", kw)
+		}
+		vals.Set("location", loc)
+		vals.Set("radius", fmt.Sprintf("%d", radius))
+		vals.Set("page_size", fmt.Sprintf("%d", limit))
+		vals.Set("show_fields", "business")
+	case "text":
+		kw := strings.TrimSpace(args.Keywords)
+		if kw == "" {
+			kw = strings.TrimSpace(args.Address)
+		}
+		if kw == "" {
+			return ToolResult{Success: false, Error: "missing_keywords", Content: "缺少高德地点搜索关键词（keywords）。"}
+		}
+		vals.Set("keywords", kw)
+		vals.Set("page_size", fmt.Sprintf("%d", limit))
+		vals.Set("show_fields", "business")
+		if c := strings.TrimSpace(args.City); c != "" {
+			vals.Set("region", c)
+		}
+	default:
+		return ToolResult{Success: false, Error: "invalid_search_type", Content: "不支持的 search_type：" + mode + "（可选 text / around / geocode）"}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+vals.Encode(), nil)
+	if err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "高德地图请求构造失败"}
+	}
+	req.Header.Set("User-Agent", "AstrumYouye")
+	resp, err := httpClientWithTimeout(12 * time.Second).Do(req)
+	if err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "高德地图请求失败：" + err.Error()}
+	}
+	defer resp.Body.Close()
+
+	var data map[string]any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&data); err != nil {
+		return ToolResult{Success: false, Error: err.Error(), Content: "高德地图返回解析失败"}
+	}
+	if fmt.Sprint(data["status"]) != "1" {
+		return ToolResult{Success: false, Error: "amap_error", Content: fmt.Sprintf("高德返回错误：%v", data["info"])}
+	}
+
+	if mode == "geocode" {
+		geos, _ := data["geocodes"].([]any)
+		if len(geos) == 0 {
+			return ToolResult{Success: true, Content: "未找到该地址对应的经纬度坐标。"}
+		}
+		var lines []string
+		for i, g := range geos {
+			if i >= 5 {
+				break
+			}
+			m, ok := g.(map[string]any)
+			if !ok {
+				continue
+			}
+			formatted := amapStr(m, "formatted_address")
+			loc := amapStr(m, "location")
+			level := amapStr(m, "level")
+			line := fmt.Sprintf("- %s | 坐标：%s", formatted, loc)
+			if level != "" {
+				line += " | 级别：" + level
+			}
+			lines = append(lines, line)
+		}
+		if len(lines) == 0 {
+			return ToolResult{Success: true, Content: "未找到该地址对应的经纬度坐标。"}
+		}
+		return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
+	}
+
+	pois, _ := data["pois"].([]any)
+	if len(pois) == 0 {
+		return ToolResult{Success: true, Content: "高德地图未找到相关地点。"}
+	}
+	var lines []string
+	for i, p := range pois {
+		if i >= limit {
+			break
+		}
+		m, ok := p.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := amapStr(m, "name")
+		if name == "" {
+			continue
+		}
+		parts := []string{fmt.Sprintf("%d. %s", len(lines)+1, name)}
+		if typ := amapStr(m, "type"); typ != "" {
+			segs := strings.Split(typ, ";")
+			lastSeg := strings.TrimSpace(segs[len(segs)-1])
+			if lastSeg != "" {
+				parts[0] += " [" + lastSeg + "]"
+			}
+		}
+		region := strings.TrimSpace(amapStr(m, "cityname") + amapStr(m, "adname"))
+		addr := amapStr(m, "address")
+		if addr != "" && region != "" && !strings.HasPrefix(addr, region) {
+			parts = append(parts, "地址："+region+" "+addr)
+		} else if addr != "" {
+			parts = append(parts, "地址："+addr)
+		} else if region != "" {
+			parts = append(parts, "区域："+region)
+		}
+		if biz, ok := m["business"].(map[string]any); ok {
+			if rating := amapStr(biz, "rating"); rating != "" {
+				parts = append(parts, "评分："+rating)
+			}
+			if cost := amapStr(biz, "cost"); cost != "" {
+				parts = append(parts, "人均："+cost+"元")
+			}
+			if open := amapStr(biz, "opentime_today"); open != "" {
+				parts = append(parts, "今日营业："+open)
+			} else if openW := amapStr(biz, "opentime_week"); openW != "" {
+				parts = append(parts, "营业："+openW)
+			}
+			if tel := amapStr(biz, "tel"); tel != "" {
+				parts = append(parts, "电话："+tel)
+			}
+			if tag := amapStr(biz, "tag"); tag != "" {
+				parts = append(parts, "标签："+tag)
+			}
+		}
+		if dist := amapStr(m, "distance"); dist != "" {
+			parts = append(parts, "距离："+dist+"米")
+		}
+		if loc := amapStr(m, "location"); loc != "" {
+			parts = append(parts, "坐标："+loc)
+		}
+		lines = append(lines, strings.Join(parts, " | "))
+	}
+	if len(lines) == 0 {
+		return ToolResult{Success: true, Content: "高德地图未找到相关地点。"}
+	}
+	return ToolResult{Success: true, Content: strings.Join(lines, "\n")}
 }
