@@ -38,7 +38,7 @@ var (
 		{"紫色眼睛", "红色眼睛"}, {"紫瞳", "红瞳"}, {"紫眼", "红眼"},
 	}
 	personaStyleAnchor = "（角色形象严格参考附图：黑色长发双马尾、红色发带、红瞳、黑色小恶魔角、蝙蝠翅膀、黑色哥特女仆裙、红色十字架装饰、恶魔尾巴；发色与瞳色以附图为准，不得改动。）"
-	referenceHintRe    = regexp.MustCompile(`参考图|仿照|参照|照着|这张图|原图|同样(的)?(风格|画风)|(风格|画风)一致|保持(这个|该|原)(风格|画风)|按(这个|该|原)(风格|画风)|(这个|原图)的(风格|画风|构图)`)
+	referenceHintRe    = regexp.MustCompile(`参考图|仿照|参照|照着|这张图|原图|图中|换成你|换成我|动作神态|套用|同款|改图|同样(的)?(风格|画风)|(风格|画风)一致|保持(这个|该|原)(风格|画风)|按(这个|该|原)(风格|画风)|(这个|原图)的(风格|画风|构图)`)
 	imgTagRe           = regexp.MustCompile(`\[img:(\d{1,3})\]`)
 )
 
@@ -266,13 +266,51 @@ func IsPersonaPrompt(prompt, robotName string) bool {
 	return cnt >= 2
 }
 
-// ApplyPersonaPrompt 纠偏冲突发色/瞳色并追加幽夜参考图形象锚点。
+// ApplyPersonaPrompt 纠偏冲突发色/瞳色并追加幽夜参考图形象锚点（仅用于无外部风格底图的纯自设生成）。
 func ApplyPersonaPrompt(prompt string) string {
+	out := fixPersonaColorConflicts(prompt)
+	return out + "\n" + personaStyleAnchor
+}
+
+func fixPersonaColorConflicts(prompt string) string {
 	out := prompt
 	for _, pair := range conflictReplaces {
 		out = strings.ReplaceAll(out, pair[0], pair[1])
 	}
-	return out + "\n" + personaStyleAnchor
+	return out
+}
+
+// buildMultiRefPersonaAnchor 用于「外部底图/梗图 + 幽夜自设图」的多图编辑场景：
+// 极简全正面视觉分工指令，高权重锁定图1画风造型与图2幽夜的纯黑发色/红眼部配色，避免长篇元规则与否定词稀释颜色权重。
+func buildMultiRefPersonaAnchor(selfImgOrder int) string {
+	return fmt.Sprintf(
+		"（严格以第1张参考图为底图，完整保留其原有画风、材质、构图、五官比例与文字；将主体替换为第%d张参考图的角色「幽夜」，务必保持纯黑色头发（jet black hair）、黑发螺旋双马尾、黑色心形呆毛、红黑条纹小恶魔角、红色蝴蝶结发带与红色眼部配色，自然融入第1张图的原有画风与造型。）",
+		selfImgOrder,
+	)
+}
+
+func buildMultiRefMemberAnchor(memberImgOrder int, targetUser string) string {
+	name := strings.TrimSpace(targetUser)
+	if name == "" {
+		name = "目标角色"
+	}
+	return fmt.Sprintf(
+		"（严格以第1张参考图为底图，完整保留其原有画风、材质、构图、五官比例与文字；将主体替换为第%d张参考图的角色「%s」，准确还原其发色、发型、头饰与眼部配色，自然融入第1张图的原有画风与造型。）",
+		memberImgOrder, name,
+	)
+}
+
+// rewriteImageTagsForAPI 把模型 prompt 里写的内部索引 [img:130] 替换为生图接口能理解的「第1张参考图」等序号表述。
+func rewriteImageTagsForAPI(prompt string, tagOrder map[string]int) string {
+	if !strings.Contains(prompt, "[img:") {
+		return prompt
+	}
+	return imgTagRe.ReplaceAllStringFunc(prompt, func(match string) string {
+		if ord, ok := tagOrder[match]; ok && ord > 0 {
+			return fmt.Sprintf("第%d张参考图", ord)
+		}
+		return "参考图"
+	})
 }
 
 func personaRefImagePath(projectRoot string) string {
@@ -382,42 +420,55 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 		return ToolResult{Success: false, Error: "missing_prompt", Content: "缺少画面描述"}
 	}
 
-	var refInputs []string
+	type refCandidate struct {
+		raw      string
+		kind     string // "external" | "member" | "self"
+		origTag  string // e.g. "[img:130]"
+	}
+	var refInputs []refCandidate
+	addInput := func(raw, kind string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw == "<nil>" {
+			return
+		}
+		origTag := ""
+		if m := imgTagRe.FindString(raw); m != "" {
+			origTag = m
+		}
+		refInputs = append(refInputs, refCandidate{raw: raw, kind: kind, origTag: origTag})
+	}
 	switch v := args.ImagePaths.(type) {
 	case string:
-		if strings.TrimSpace(v) != "" {
-			refInputs = append(refInputs, strings.TrimSpace(v))
-		}
+		addInput(v, "external")
 	case []any:
 		for _, it := range v {
-			if s := strings.TrimSpace(fmt.Sprint(it)); s != "" && s != "<nil>" {
-				refInputs = append(refInputs, s)
-			}
+			addInput(fmt.Sprint(it), "external")
 		}
 	}
 
 	// 1. “按这张图/参考图的风格”却没传 image_paths：自动挑当前会话最新一张图
 	if len(refInputs) == 0 && referenceHintRe.MatchString(rawPrompt) && deps.ImageStore != nil {
 		if latest := deps.ImageStore.Latest(tc.ChatID); latest != "" {
-			refInputs = append(refInputs, latest)
+			addInput(latest, "external")
 			log.Printf("[ImageGen] 自动附带最近图片作为参考图: %s", filepath.Base(latest))
 		}
 	}
 
 	// 2. 群友自设参考图自动挂载（优先从 SQLite 档案实时读取，兼容旧版 user_profiles.json）
 	if strings.TrimSpace(args.TargetUser) != "" {
-		memberRefs := findMemberPersonaImages(deps, args.TargetUser)
-		refInputs = append(refInputs, memberRefs...)
+		for _, mr := range findMemberPersonaImages(deps, args.TargetUser) {
+			addInput(mr, "member")
+		}
 	}
 
-	// 3. 幽夜自设场景强制挂载 assets/youye/1.jpg 并纠偏发色/瞳色！
-	prompt := rawPrompt
-	if IsPersonaPrompt(rawPrompt, deps.Config.RobotName) {
-		prompt = ApplyPersonaPrompt(prompt)
+	// 3. 幽夜自设场景强制挂载 assets/youye/1.jpg（多图改图场景下区分分工，避免强行拽回 2D 全身立绘）
+	isPersona := IsPersonaPrompt(rawPrompt, deps.Config.RobotName)
+	if isPersona {
 		if selfRef := personaRefImagePath(deps.ProjectRoot); selfRef != "" {
 			hasSelf := false
-			for _, r := range refInputs {
-				if strings.Contains(filepath.ToSlash(r), "assets/youye") {
+			for i, r := range refInputs {
+				if strings.Contains(filepath.ToSlash(r.raw), "assets/youye") {
+					refInputs[i].kind = "self"
 					hasSelf = true
 					break
 				}
@@ -426,7 +477,7 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 				if len(refInputs) >= maxReferenceImages {
 					refInputs = refInputs[:maxReferenceImages-1]
 				}
-				refInputs = append(refInputs, selfRef)
+				addInput(selfRef, "self")
 				log.Printf("[ImageGen] 画面涉及幽夜自设，强制挂载参考图: %s", selfRef)
 			}
 		}
@@ -434,14 +485,18 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 
 	// 解析并校验所有参考图路径（[img:XXX] + 白名单目录 + 5MB 大小限制）
 	var refPaths []string
+	tagOrder := map[string]int{}
 	seen := map[string]bool{}
+	hasExternalRef := false
+	selfRefOrder := 0
+	memberRefOrder := 0
 	for _, ref := range refInputs {
 		if len(refPaths) >= maxReferenceImages {
 			break
 		}
-		candidate := ref
+		candidate := ref.raw
 		if deps.ImageStore != nil {
-			if resolved := deps.ImageStore.Resolve(tc.ChatID, ref); resolved != "" {
+			if resolved := deps.ImageStore.Resolve(tc.ChatID, ref.raw); resolved != "" {
 				candidate = resolved
 			}
 		}
@@ -456,7 +511,39 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 		if !seen[safePath] {
 			seen[safePath] = true
 			refPaths = append(refPaths, safePath)
+			ord := len(refPaths)
+			if ref.origTag != "" {
+				tagOrder[ref.origTag] = ord
+			}
+			kind := ref.kind
+			if strings.Contains(filepath.ToSlash(safePath), "assets/youye") {
+				kind = "self"
+			}
+			switch kind {
+			case "external":
+				hasExternalRef = true
+			case "self":
+				if selfRefOrder == 0 {
+					selfRefOrder = ord
+				}
+			case "member":
+				if memberRefOrder == 0 {
+					memberRefOrder = ord
+				}
+			}
 		}
+	}
+
+	// 根据是否同时存在「外部底图 + 角色自设图」组装最贴合的 prompt，并把内部 [img:XXX] 转成「第N张参考图」
+	prompt := rewriteImageTagsForAPI(rawPrompt, tagOrder)
+	if isPersona {
+		if hasExternalRef && selfRefOrder > 0 {
+			prompt = fixPersonaColorConflicts(prompt) + "\n" + buildMultiRefPersonaAnchor(selfRefOrder)
+		} else {
+			prompt = ApplyPersonaPrompt(prompt)
+		}
+	} else if hasExternalRef && memberRefOrder > 0 {
+		prompt = prompt + "\n" + buildMultiRefMemberAnchor(memberRefOrder, args.TargetUser)
 	}
 
 	apiKey := strings.TrimSpace(deps.Config.API.ImageGenAPIKey)
@@ -472,6 +559,7 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 
 	var imgBytes []byte
 	var genErr error
+	log.Printf("[ImageGen] 最终提示词: %s", prompt)
 	if len(refPaths) > 0 {
 		log.Printf("[ImageGen] 图生图模式（%d 张参考图）: model=%s refs=%v", len(refPaths), model, refPaths)
 		imgBytes, genErr = callOpenAIImageEdit(ctx, baseURL, apiKey, model, prompt, size, refPaths)

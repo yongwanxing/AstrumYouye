@@ -86,10 +86,10 @@ func TestSafeFilePathMasterBashAndProfileTool(t *testing.T) {
 	if res.Success || res.Error != "forbidden" {
 		t.Fatalf("expected forbidden for non-master run_bash, got %+v", res)
 	}
-	// 混批防抖里有非主人消息时，run_bash 被拒绝防搭顺风车
+	// 主人在混批群聊里调用 run_bash 不再被混批误杀（在 NoNapCat 沙盒下走到 sandbox_blocked 而非 mixed_batch_forbidden）
 	resMix := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group", IsMaster: true, BatchHasNonMaster: true}, "run_bash", `{"command":"echo hi"}`)
-	if resMix.Success || resMix.Error != "mixed_batch_forbidden" {
-		t.Fatalf("expected mixed_batch_forbidden for mixed batch run_bash, got %+v", resMix)
+	if resMix.Success || resMix.Error != "sandbox_blocked" {
+		t.Fatalf("expected sandbox_blocked (not mixed_batch_forbidden) for master mixed batch run_bash, got %+v", resMix)
 	}
 
 	// remember_user_profile 拒绝跨出项目白名单读取 configs/config.yaml
@@ -1587,5 +1587,333 @@ func TestAmapSearchTextAroundGeocodeAndBusinessFields(t *testing.T) {
 	resGeo := reg.Execute(context.Background(), ToolContext{Mode: "group"}, "amap_search", `{"search_type":"geocode","address":"北京市朝阳区三里屯路19号"}`)
 	if !resGeo.Success || !strings.Contains(resGeo.Content, "116.454755,39.934478") {
 		t.Fatalf("expected geocode coords, got %+v", resGeo)
+	}
+}
+
+func TestBrowserSnapshotTextPaginationAndFormat(t *testing.T) {
+	js := buildSnapshotJS(8000, 4500, 55)
+	if !strings.Contains(js, "const MAX_TEXT = 8000;") || !strings.Contains(js, "const TEXT_OFFSET = Math.max(0, 4500);") || !strings.Contains(js, "fullText.slice(start, start + MAX_TEXT)") {
+		t.Fatalf("unexpected snapshot pagination js:\n%s", js)
+	}
+
+	partial := formatBrowserSnapshot(browserSnapshot{
+		URL:        "https://example.com/exam",
+		Title:      "第一套",
+		Scroll:     browserScrollInfo{Y: 0, Viewport: 800, Total: 16000},
+		Text:       "题1...",
+		TextOffset: 0,
+		TextEnd:    4500,
+		TextTotal:  14200,
+	})
+	if !strings.Contains(partial, "第 1~4500 / 共 14200 字") || !strings.Contains(partial, `text_offset=4500`) {
+		t.Fatalf("expected pagination hint in partial snapshot, got:\n%s", partial)
+	}
+
+	complete := formatBrowserSnapshot(browserSnapshot{
+		URL:        "https://example.com/exam",
+		Title:      "第一套",
+		Text:       "最后一题...",
+		TextOffset: 9000,
+		TextEnd:    14200,
+		TextTotal:  14200,
+	})
+	if !strings.Contains(complete, "已读完全文 100%") || strings.Contains(complete, "未读完") {
+		t.Fatalf("expected complete indicator in final snapshot, got:\n%s", complete)
+	}
+}
+
+func TestPromisesWebActionAndAntiEmptyPromiseLoop(t *testing.T) {
+	mustMatch := []string{
+		"知道啦，人家这就从第四套接着往后翻，主人先去背前面那几张卡片嘛 (￣^￣)",
+		"在看啦在看啦，人家正盯着屏幕翻呢，主人不许催嘛",
+		"才没有偷懒哦，人家正一页一页给你核对题库呢，马上就好啦",
+		"好啦好啦，人家已经重新把网页打开啦，这就乖乖点进题库和套卷给你翻着看",
+		"知道啦知道啦，人家这就一套一套老老实实翻，保证不再发呆超时了嘛",
+	}
+	for _, s := range mustMatch {
+		if !PromisesWebAction(s) {
+			t.Fatalf("expected PromisesWebAction=true for %q", s)
+		}
+	}
+
+	mustNotMatch := []string{
+		"第三套的选择和判断解析已经做成手账卡片发过去咯，主人看完要继续看第四套就叫人家哦~",
+		"好呀，今天天气真不错，主人吃饭了吗",
+		"20套卷子太多啦翻不完，主人明天再刷吧",
+	}
+	for _, s := range mustNotMatch {
+		if PromisesWebAction(s) {
+			t.Fatalf("expected PromisesWebAction=false for %q", s)
+		}
+	}
+
+	// 验证工具循环在模型空口承诺「这就从第四套往后翻」时自动拉回并真正执行 open_webpage
+	var step int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step++
+		w.Header().Set("Content-Type", "application/json")
+		switch step {
+		case 1:
+			// 第一轮模型嘴炮说这就往后翻但不调工具
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"知道啦，人家这就从第四套接着往后翻，主人先背前面的嘛"},"finish_reason":"stop"}]}`))
+		case 2:
+			// 被系统提醒拉回后，模型真正调用 open_webpage
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"open_webpage","arguments":"{\"action\":\"snapshot\",\"text_offset\":4500,\"max_chars\":8000}"}}]},"finish_reason":"tool_calls"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"第四套已经整理好啦，答案都给你列出来了~"},"finish_reason":"stop"}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	reg := NewRegistry()
+	var webCalled bool
+	reg.Register(Spec{
+		Name: "open_webpage",
+		Handler: func(_ context.Context, _ ToolContext, rawArgs string) ToolResult {
+			webCalled = true
+			return ToolResult{Success: true, Content: "第四套全部题目内容"}
+		},
+	})
+
+	cfg := config.Default()
+	cfg.API.LLMBaseURL = srv.URL
+	cfg.API.LLMAPIKey = "sk-test"
+	cfg.Model.LLM = "mock-model"
+	client := llm.NewClient(cfg)
+	res, usedTools, err := RunLoopWithHooks(
+		context.Background(), client, reg,
+		ToolContext{ChatID: "G_WEB_PROMISE", Mode: "group", IsMaster: true},
+		[]llm.ChatMessage{{Role: "user", Content: "剩下的也一起看哈"}},
+		6, nil, LoopHooks{},
+	)
+	if err != nil {
+		t.Fatalf("RunLoopWithHooks failed: %v", err)
+	}
+	if !webCalled || !usedTools || !strings.Contains(res.Content, "第四套已经整理好啦") {
+		t.Fatalf("expected anti-empty-promise guard to force open_webpage call, got webCalled=%v usedTools=%v content=%q", webCalled, usedTools, res.Content)
+	}
+}
+
+func TestGenerateImageMultiRefPreservesTemplateStyleAndRewritesTags(t *testing.T) {
+	root := t.TempDir()
+	youyeDir := filepath.Join(root, "assets", "youye")
+	if err := os.MkdirAll(youyeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakePNG := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82")
+	if err := os.WriteFile(filepath.Join(youyeDir, "1.jpg"), fakePNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotPrompt string
+	var gotImageCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images/edits" {
+			t.Errorf("expected /images/edits, got %s", r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(10 << 20); err != nil {
+			t.Errorf("parse multipart failed: %v", err)
+		}
+		gotPrompt = r.FormValue("prompt")
+		if r.MultipartForm != nil {
+			gotImageCount = len(r.MultipartForm.File["image[]"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{
+				{"b64_json": base64.StdEncoding.EncodeToString(fakePNG)},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	imgStore := NewImageIndexStore(root)
+	tag, _ := imgStore.SaveWithSource("G_MEME", fakePNG, "image/png", "群友梗图")
+
+	cfg := config.Default()
+	cfg.API.ImageGenURL = srv.URL
+	cfg.API.ImageGenAPIKey = "sk-test"
+	cfg.Model.ImageGen = "gpt-image-2.6-sunburst"
+
+	reg := NewRegistry()
+	RegisterActionTools(reg, ActionDeps{
+		Config:      cfg,
+		ImageStore:  imgStore,
+		ProjectRoot: root,
+		NoNapCat:    true,
+	})
+
+	args := fmt.Sprintf(`{"prompt":"保持 %s 的3D蛋蛋头造型和分叉大眼不变，把角色换成幽夜","image_paths":[%q]}`, tag, tag)
+	res := reg.Execute(context.Background(), ToolContext{ChatID: "G_MEME", Mode: "group", IsMaster: false}, "generate_image", args)
+	if !res.Success {
+		t.Fatalf("expected multi-ref generate_image success, got %+v", res)
+	}
+	if gotImageCount != 2 {
+		t.Fatalf("expected 2 multipart images (template + youye), got %d", gotImageCount)
+	}
+	if strings.Contains(gotPrompt, "[img:") {
+		t.Fatalf("expected internal [img:XXX] tag rewritten before API call, got %q", gotPrompt)
+	}
+	if !strings.Contains(gotPrompt, "第1张参考图") || !strings.Contains(gotPrompt, "jet black hair") || !strings.Contains(gotPrompt, "第2张参考图的角色「幽夜」") {
+		t.Fatalf("expected concise positive multi-ref persona anchor, got %q", gotPrompt)
+	}
+	if strings.Contains(gotPrompt, "黑色哥特女仆裙、红色十字架装饰、恶魔尾巴") {
+		t.Fatalf("must not inject rigid full-body 2D maid anchor on external meme template, got %q", gotPrompt)
+	}
+}
+
+func TestSendPrivateMsgPermissionsAndCooldown(t *testing.T) {
+	cfg := config.Default()
+	cfg.Connection.QQ = 39990001
+	cfg.Target.QQ = 10000001
+
+	reg := NewRegistry()
+	RegisterActionTools(reg, ActionDeps{
+		Config:   cfg,
+		NoNapCat: true,
+	})
+
+	// 1. 普通群友试图给第三人发私信 -> 严拒
+	rDeny := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "888888",
+		Mode:     "group",
+		IsMaster: false,
+		UserID:   20000001,
+	}, "send_private_msg", `{"user_id":"20000002","message":"你好"}`)
+	if rDeny.Success || rDeny.Error != "permission_denied" {
+		t.Fatalf("expected non-master DM to third party denied, got %+v", rDeny)
+	}
+
+	// 2. 普通群友请求给自己发私信（留空 user_id） -> 放行
+	rSelf := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "888888",
+		Mode:     "group",
+		IsMaster: false,
+		UserID:   20000001,
+	}, "send_private_msg", `{"message":"测试私信给自己"}`)
+	if !rSelf.Success || !strings.Contains(rSelf.Content, "20000001") {
+		t.Fatalf("expected non-master DM to self succeed, got %+v", rSelf)
+	}
+
+	// 3. 普通群友 30 秒内连续触发 -> 冷却拦截
+	rCool := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "888888",
+		Mode:     "group",
+		IsMaster: false,
+		UserID:   20000001,
+	}, "send_private_msg", `{"user_id":"20000001","message":"再来一条"}`)
+	if rCool.Success || rCool.Error != "rate_limited" {
+		t.Fatalf("expected non-master DM rate limited, got %+v", rCool)
+	}
+
+	// 4. 主人给任意群友发私信 -> 放行
+	rMaster := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "888888",
+		Mode:     "group",
+		IsMaster: true,
+		UserID:   10000001,
+	}, "send_private_msg", `{"user_id":"20000002","message":"主人让你测一下私聊"}`)
+	if !rMaster.Success || !strings.Contains(rMaster.Content, "20000002") {
+		t.Fatalf("expected master DM to third party succeed, got %+v", rMaster)
+	}
+
+	// 5. 禁止给机器人自己发私信
+	rBotSelf := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "888888",
+		Mode:     "group",
+		IsMaster: true,
+		UserID:   10000001,
+	}, "send_private_msg", `{"user_id":"39990001","message":"自言自语"}`)
+	if rBotSelf.Success || rBotSelf.Error != "cannot_dm_self" {
+		t.Fatalf("expected bot self DM rejected, got %+v", rBotSelf)
+	}
+}
+
+func TestSetQQAvatarTool(t *testing.T) {
+	root := t.TempDir()
+	outDir := filepath.Join(root, "output")
+	cfgDir := filepath.Join(root, "configs")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	avatarPath := filepath.Join(outDir, "new_avatar.png")
+	if err := os.WriteFile(avatarPath, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	txtPath := filepath.Join(outDir, "note.txt")
+	if err := os.WriteFile(txtPath, []byte("not an image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte("secret: 1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	imgStore := NewImageIndexStore(root)
+	idxTag := imgStore.RegisterFile("G_AVATAR", avatarPath, "测试新头像")
+
+	reg := NewRegistry()
+	RegisterActionTools(reg, ActionDeps{
+		Config:      config.Default(),
+		ImageStore:  imgStore,
+		ProjectRoot: root,
+		NoNapCat:    true,
+	})
+
+	// 1. 非主人调用 -> forbidden
+	rNonMaster := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "G_AVATAR",
+		Mode:     "group",
+		IsMaster: false,
+		UserID:   20000001,
+	}, "set_qq_avatar", fmt.Sprintf(`{"image_path":%q}`, idxTag))
+	if rNonMaster.Success || rNonMaster.Error != "forbidden" {
+		t.Fatalf("expected forbidden for non-master set_qq_avatar, got %+v", rNonMaster)
+	}
+
+	// 2. 主人缺参 -> missing_image_path
+	rEmpty := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "G_AVATAR",
+		Mode:     "group",
+		IsMaster: true,
+		UserID:   10000001,
+	}, "set_qq_avatar", `{}`)
+	if rEmpty.Success || rEmpty.Error != "missing_image_path" {
+		t.Fatalf("expected missing_image_path, got %+v", rEmpty)
+	}
+
+	// 3. 主人传白名单外路径 -> 拒绝
+	rOutside := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "G_AVATAR",
+		Mode:     "group",
+		IsMaster: true,
+		UserID:   10000001,
+	}, "set_qq_avatar", `{"image_path":"configs/config.yaml"}`)
+	if rOutside.Success {
+		t.Fatalf("expected configs/config.yaml rejected, got %+v", rOutside)
+	}
+
+	// 4. 主人传非图片文件 -> invalid_image_ext
+	rTxt := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "G_AVATAR",
+		Mode:     "group",
+		IsMaster: true,
+		UserID:   10000001,
+	}, "set_qq_avatar", `{"image_path":"output/note.txt"}`)
+	if rTxt.Success || rTxt.Error != "invalid_image_ext" {
+		t.Fatalf("expected invalid_image_ext, got %+v", rTxt)
+	}
+
+	// 5. 主人传合法 [img:XXX] 索引 -> 通过所有校验并进入 sandbox_mode
+	rValid := reg.Execute(context.Background(), ToolContext{
+		ChatID:   "G_AVATAR",
+		Mode:     "group",
+		IsMaster: true,
+		UserID:   10000001,
+	}, "set_qq_avatar", fmt.Sprintf(`{"image_path":%q}`, idxTag))
+	if rValid.Success || rValid.Error != "sandbox_mode" || !strings.Contains(rValid.Content, "new_avatar.png") {
+		t.Fatalf("expected sandbox_mode with resolved new_avatar.png, got %+v", rValid)
 	}
 }

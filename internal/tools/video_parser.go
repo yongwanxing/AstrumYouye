@@ -24,6 +24,7 @@ import (
 
 	"github.com/wujunwei928/parse-video/parser"
 
+	"AstrumYouye/internal/config"
 	"AstrumYouye/internal/llm"
 	"AstrumYouye/internal/media"
 )
@@ -293,7 +294,11 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 		if len(imgTags) > 0 {
 			lines = append(lines, "已保存图片索引："+strings.Join(imgTags, " "))
 		}
-		if doAnalyze && len(imgBlocks) > 0 && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeVisionEnabled) {
+		hasVision := deps.Config == nil
+		if !hasVision {
+			_, hasVision = deps.Config.NativeMediaRoute("vision")
+		}
+		if doAnalyze && len(imgBlocks) > 0 && deps.LLMClient != nil && hasVision {
 			if summary, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, "图集", info.Title, imgBlocks, false, false, ""); err == nil && summary != "" {
 				lines = append(lines, "【画面与图文内容解读】\n"+summary)
 			}
@@ -327,19 +332,17 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 				savedVideoPath = destPath
 				pruneOldBrowserShots(outDir, parsedMediaKeepFiles)
 				lines = append(lines, fmt.Sprintf("无水印视频体积：%.2f MB", float64(origSize)/(1024*1024)))
-				if doAnalyze && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeMediaEnabled) {
+				videoRoute, hasNativeVideo := config.ModelRoute{}, false
+				if deps.Config != nil {
+					videoRoute, hasNativeVideo = deps.Config.NativeMediaRoute("video")
+				}
+				if doAnalyze && ((deps.Config != nil && hasNativeVideo) || (deps.Config == nil && deps.LLMClient != nil)) {
 					compRes, cErr := media.CompressVideoFileForLLM(ctx, savedVideoPath, vMime, int64(maxVideoMB)*1024*1024)
 					if cErr == nil && len(compRes.Data) > 0 {
 						if compRes.Compressed {
 							lines = append(lines, fmt.Sprintf("长视频已智能瘦身喂给视觉模型（%s，%.2f MB -> %.2f MB，本地原片保持高清）",
 								compRes.ProfileLabel, float64(compRes.OriginalBytes)/(1024*1024), float64(compRes.FinalBytes)/(1024*1024)))
 						}
-						vBlock := []map[string]any{{
-							"type": "image_url",
-							"image_url": map[string]any{
-								"url": fmt.Sprintf("data:%s;base64,%s", compRes.Mime, base64.StdEncoding.EncodeToString(compRes.Data)),
-							},
-						}}
 						extraHint := ""
 						kindLabel := "短视频"
 						isLong := compRes.Compressed || compRes.DurationSec >= 180
@@ -349,10 +352,40 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 						if compRes.LowDetailHint {
 							extraHint = "（注意：该超长视频已压缩为低帧率轻量版，请以完整音轨口播与主要画面为准，极小文字若看不清请勿编造）"
 						}
-						if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, kindLabel, info.Title, vBlock, isLong, true, extraHint); err == nil && s != "" {
-							videoSummary = s
-						} else if err != nil {
-							log.Printf("[VideoParser] [%s] 原生视频多模态解读失败: %v", tc.ChatID, err)
+						if deps.Config != nil && hasNativeVideo {
+							videoTimeout := 120 * time.Second
+							if isLong {
+								videoTimeout = 150 * time.Second
+							}
+							subCtx, cancel := context.WithTimeout(ctx, videoTimeout)
+							q := fmt.Sprintf("这是一条%s（原分享文案：%s）。请同时结合画面与完整音轨说明人声口播、歌声/歌词、旋律编曲风格、字幕核心信息以及主要看点/笑点。%s",
+								kindLabel, strings.TrimSpace(info.Title), extraHint)
+							analyzer := media.NewVisionFallbackAnalyzer(deps.Config)
+							s, ch, err := analyzer.AnalyzeMediaWithQuestion(subCtx, media.MediaItem{
+								Kind: "video",
+								Path: savedVideoPath,
+								Mime: compRes.Mime,
+								Data: compRes.Data,
+							}, videoRoute, q)
+							cancel()
+							if err == nil && s != "" {
+								videoSummary = s
+								log.Printf("[VideoParser] [%s] 原生视频多模态解读成功 (model=%s, ch=%s)", tc.ChatID, videoRoute.Model, ch)
+							} else if err != nil {
+								log.Printf("[VideoParser] [%s] 原生视频多模态解读失败 (model=%s): %v", tc.ChatID, videoRoute.Model, err)
+							}
+						} else if deps.LLMClient != nil {
+							vBlock := []map[string]any{{
+								"type": "image_url",
+								"image_url": map[string]any{
+									"url": fmt.Sprintf("data:%s;base64,%s", compRes.Mime, base64.StdEncoding.EncodeToString(compRes.Data)),
+								},
+							}}
+							if s, err := summarizeParsedMediaWithLLM(ctx, deps.LLMClient, kindLabel, info.Title, vBlock, isLong, true, extraHint); err == nil && s != "" {
+								videoSummary = s
+							} else if err != nil {
+								log.Printf("[VideoParser] [%s] 原生视频多模态解读失败: %v", tc.ChatID, err)
+							}
 						}
 					} else if cErr != nil {
 						log.Printf("[VideoParser] [%s] 长视频压制未通过，回退封面解读: %v", tc.ChatID, cErr)
@@ -365,9 +398,13 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 		}
 	}
 
+	hasCoverVision := deps.Config == nil
+	if !hasCoverVision {
+		_, hasCoverVision = deps.Config.NativeMediaRoute("vision")
+	}
 	if videoSummary != "" {
 		lines = append(lines, "【视频画面与声音内容解读】\n"+videoSummary)
-	} else if doAnalyze && coverURL != "" && ValidateBrowserURL(coverURL) == nil && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeVisionEnabled) {
+	} else if doAnalyze && coverURL != "" && ValidateBrowserURL(coverURL) == nil && deps.LLMClient != nil && hasCoverVision {
 		if cBytes, cMime, err := downloadPublicMedia(ctx, coverURL, parsedImageMaxBytes); err == nil && len(cBytes) > 0 {
 			if deps.ImageStore != nil {
 				if tag, _ := deps.ImageStore.SaveWithSource(tc.ChatID, cBytes, cMime, "视频封面"); tag != "" {

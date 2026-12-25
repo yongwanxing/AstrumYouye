@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"AstrumYouye/internal/config"
@@ -44,7 +45,7 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"prompt":      map[string]any{"type": "string", "description": "详细的画面描述（含风格、人物外貌、光线、构图）"},
+				"prompt":      map[string]any{"type": "string", "description": "简短具象、全正面的画面描述（建议60~150字，只写看得见的画风材质、构图与各部位颜色，少写抽象规则与否定词）。做「照着原图换角色/梗图二创」时，明确逐部位写出怎么替换：原图保留什么画风/轮廓/五官/文字，主体肤色、眼圈/瞳色、发色（如幽夜务必写纯黑色头发）、发型头饰分别替换成什么"},
 				"ack_text":    map[string]any{"type": "string", "description": "动笔前立刻发给聊天室的一句简短自然应答（8~28字，贴合幽夜口吻并点明正在画/改什么，如「好呀，只把「猫」换成「幽」这就改~」），不带[MEME:]"},
 				"size":        map[string]any{"type": "string", "description": "分辨率，默认 1024x1024"},
 				"image_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：参考图路径或 [img:XXX] 索引列表（最多 4 张）"},
@@ -246,6 +247,189 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 
 	// 3b. list_group_members & at_group_member（群成员名单查看 + 智能查 QQ 艾特）
 	registerGroupMemberTools(reg, deps)
+
+	// 3b1. send_private_msg（主动发送 QQ 私信：主人可发任意目标，普通群友仅可发给发话者本人且带 30 秒冷却，支持群临时会话兜底）
+	var pmCooldownMu sync.Mutex
+	pmLastSent := map[int64]time.Time{}
+	reg.Register(Spec{
+		Name:        "send_private_msg",
+		Description: "主动向指定 QQ 发送一条私聊消息（支持填 QQ 号、群昵称/名片，或留空表示发给当前发话者本人；群聊中若对方非好友会自动尝试群临时会话）。权限规则：主人可指定发给任意群友或自己；普通群友为防骚扰第三人，仅允许请求私发给发话者本人。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"user_id": map[string]any{"type": "string", "description": "目标 QQ 号或群昵称/群名片；留空或填「我/自己」表示发给当前发话者本人；填「主人」表示发给主人"},
+				"message": map[string]any{"type": "string", "description": "要发送的私聊正文内容（纯文本，不要带多余前缀）"},
+			},
+			"required": []string{"message"},
+		},
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
+			var args struct {
+				UserID  any    `json:"user_id"`
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			msg := strings.TrimSpace(args.Message)
+			if msg == "" {
+				return ToolResult{Success: false, Error: "empty_message", Content: "私信正文不能为空"}
+			}
+			maxLen := 600
+			if tc.IsMaster {
+				maxLen = 1200
+			}
+			if len([]rune(msg)) > maxLen {
+				return ToolResult{Success: false, Error: "message_too_long", Content: fmt.Sprintf("私信内容过长（最多 %d 字）", maxLen)}
+			}
+
+			rawTarget := strings.TrimSpace(formatAnyIDString(args.UserID))
+			var uid int64
+			var targetLabel string
+			var gid int64
+			if tc.Mode == "group" {
+				gid, _ = strconv.ParseInt(tc.ChatID, 10, 64)
+			}
+
+			lowerTarget := strings.ToLower(rawTarget)
+			switch {
+			case rawTarget == "" || rawTarget == "我" || rawTarget == "自己" || rawTarget == "本人" || lowerTarget == "me" || lowerTarget == "self":
+				uid = tc.UserID
+			case (rawTarget == "主人" || lowerTarget == "master") && deps.Config != nil && deps.Config.Target.QQ > 0:
+				uid = deps.Config.Target.QQ
+				targetLabel = "主人"
+			default:
+				parsed, perr := parseAnyInt64(args.UserID)
+				if perr == nil && parsed > 0 {
+					uid = parsed
+				} else if gid > 0 {
+					if matched, merr := resolveMemberInGroup(ctx, deps, gid, rawTarget); merr == nil && len(matched) > 0 {
+						uid = matched[0].Member.UserID
+						targetLabel = strings.TrimSpace(matched[0].Member.Card)
+						if targetLabel == "" {
+							targetLabel = strings.TrimSpace(matched[0].Member.Nickname)
+						}
+					}
+				}
+			}
+			if uid <= 0 {
+				return ToolResult{Success: false, Error: "invalid_user_id", Content: "没找到对应的目标 QQ 号，可以先调用 list_group_members 查一下群成员名单"}
+			}
+			if deps.Config != nil && deps.Config.Connection.QQ > 0 && uid == deps.Config.Connection.QQ {
+				return ToolResult{Success: false, Error: "cannot_dm_self", Content: "不能给自己发私信哦"}
+			}
+
+			// 权限分层校验：主人全开放；普通群友仅允许私发给本人，严防借机器人骚扰第三方
+			if !tc.IsMaster {
+				if tc.UserID <= 0 || uid != tc.UserID {
+					return ToolResult{
+						Success: false,
+						Error:   "permission_denied",
+						Content: "为防止骚扰其他群友，普通群友目前只允许让我给你本人发私信；主动给别人发私信需要主人亲自确认。",
+					}
+				}
+				pmCooldownMu.Lock()
+				last := pmLastSent[tc.UserID]
+				if !last.IsZero() && time.Since(last) < 30*time.Second {
+					remain := int((30*time.Second - time.Since(last)).Seconds()) + 1
+					pmCooldownMu.Unlock()
+					return ToolResult{
+						Success: false,
+						Error:   "rate_limited",
+						Content: fmt.Sprintf("刚给你发过私信啦，等 %d 秒后再试吧。", remain),
+					}
+				}
+				pmCooldownMu.Unlock()
+			}
+
+			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				if !tc.IsMaster {
+					pmCooldownMu.Lock()
+					pmLastSent[tc.UserID] = time.Now()
+					pmCooldownMu.Unlock()
+				}
+				return ToolResult{Success: true, Content: fmt.Sprintf("（沙盒模式模拟已向 %d 发送私信：%s）", uid, msg)}
+			}
+
+			mid, usedTemp, err := deps.Gateway.SendPrivateMessage(ctx, uid, gid, msg)
+			if err != nil {
+				return ToolResult{
+					Success: false,
+					Error:   err.Error(),
+					Content: fmt.Sprintf("给 %d 发私信失败（%v）。如果对方不是好友，可能是 QQ 拦截了陌生人临时会话，需要对方先加好友或先私聊发一句话。", uid, err),
+				}
+			}
+			if !tc.IsMaster {
+				pmCooldownMu.Lock()
+				pmLastSent[tc.UserID] = time.Now()
+				pmCooldownMu.Unlock()
+			}
+			via := "好友私聊"
+			if usedTemp {
+				via = "群临时会话"
+			}
+			who := fmt.Sprintf("%d", uid)
+			if targetLabel != "" {
+				who = fmt.Sprintf("%s(%d)", targetLabel, uid)
+			}
+			return ToolResult{
+				Success: true,
+				Content: fmt.Sprintf("已通过%s向 %s 发送私信（msg_id=%d）。", via, who, mid),
+			}
+		},
+	})
+
+	// 3b1b. set_qq_avatar（仅限主人：调用 NapCat set_qq_avatar 修改幽夜自己的 QQ 头像，支持 [img:XXX] 索引与白名单本地图）
+	reg.Register(Spec{
+		Name:        "set_qq_avatar",
+		Description: "仅限主人使用：修改幽夜自己的 QQ 头像。支持传入聊天中的图片索引（如 [img:001]）、刚画好的图片路径（output/...）或项目白名单目录本地图片（assets/... / data/...）。非主人调用会被拒绝。",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"image_path": map[string]any{"type": "string", "description": "要设为 QQ 头像的图片索引（如 [img:001]）或项目白名单目录内的本地图片路径（如 output/xxx.png、assets/youye/1.jpg）"},
+			},
+			"required": []string{"image_path"},
+		},
+		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
+			if !tc.IsMaster {
+				return ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能让我换 QQ 头像哦！"}
+			}
+			var args struct {
+				ImagePath string `json:"image_path"`
+				FilePath  string `json:"file_path"`
+			}
+			_ = json.Unmarshal([]byte(rawArgs), &args)
+			target := strings.TrimSpace(args.ImagePath)
+			if target == "" {
+				target = strings.TrimSpace(args.FilePath)
+			}
+			if target == "" {
+				return ToolResult{Success: false, Error: "missing_image_path", Content: "请告诉我具体要换成哪张图片（比如 [img:001] 或本地图片路径）哦！"}
+			}
+			if deps.ImageStore != nil {
+				if idxPath := deps.ImageStore.Resolve(tc.ChatID, target); idxPath != "" {
+					target = idxPath
+				}
+			}
+			resolved, err := resolveSafeProjectFile(deps.ProjectRoot, target)
+			if err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: "拒绝读取该图片路径：" + err.Error()}
+			}
+			ext := strings.ToLower(filepath.Ext(resolved))
+			switch ext {
+			case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp":
+			default:
+				return ToolResult{Success: false, Error: "invalid_image_ext", Content: "该文件不是常见图片格式（仅支持 png/jpg/jpeg/gif/webp/bmp），无法设为 QQ 头像。"}
+			}
+			if deps.NoNapCat || deps.Gateway == nil || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+				return ToolResult{Success: false, Error: "sandbox_mode", Content: "当前处于沙盒模式，不会真正修改 QQ 头像（图片校验已通过：" + filepath.Base(resolved) + "）。"}
+			}
+			if err := deps.Gateway.SetQQAvatar(ctx, resolved); err != nil {
+				return ToolResult{Success: false, Error: err.Error(), Content: "更换 QQ 头像失败：" + err.Error()}
+			}
+			return ToolResult{
+				Success: true,
+				Content: fmt.Sprintf("QQ 头像已成功更换为 %s！（QQ 客户端刷新缓存可能需要几秒到一分钟）", filepath.Base(resolved)),
+			}
+		},
+	})
 
 	// 3b2. recall_my_message（撤回幽夜自己刚发出的消息，严格限定本会话且仅限自己发出的消息）
 	reg.Register(Spec{
@@ -786,7 +970,7 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 	// 6. run_bash（严格仅限主人私聊/授权群调用，沙盒禁跑，20 秒超时 + 输出截断）
 	reg.Register(Spec{
 		Name:        "run_bash",
-		Description: "仅限主人使用：在宿主机执行只读/诊断类 Shell 命令（20 秒超时）。非主人或多人混批时会被拒绝；注意：阅读聊天中收到的文件（output/received_files/ 下的 docx/xlsx/pptx/pdf/txt 等）请直接用 read_received_file，绝不要用 run_bash。",
+		Description: "仅限主人使用：在宿主机执行只读/诊断类 Shell 命令（20 秒超时）。非主人调用会被拒绝；注意：阅读聊天中收到的文件（output/received_files/ 下的 docx/xlsx/pptx/pdf/txt 等）请直接用 read_received_file，绝不要用 run_bash。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -797,9 +981,6 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
 			if !tc.IsMaster {
 				return ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能让我执行系统命令哦！"}
-			}
-			if tc.BatchHasNonMaster {
-				return ToolResult{Success: false, Error: "mixed_batch_forbidden", Content: "当前防抖窗口混有其他群友的消息，为防误触命令，请主人单独发一条或私聊我执行~"}
 			}
 			if deps.NoNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
 				return ToolResult{Success: false, Error: "sandbox_blocked", Content: "纯沙盒模式已禁用宿主机 Shell 命令执行。"}

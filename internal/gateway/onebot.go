@@ -44,8 +44,30 @@ type OneBotEvent struct {
 	Echo    string          `json:"echo"`
 	Status  string          `json:"status"`
 	Retcode int             `json:"retcode"`
+	Wording string          `json:"wording"`
 	RawData json.RawMessage `json:"data"`
 	Data    map[string]any  `json:"-"`
+}
+
+// ErrorDetail 提取 OneBot / NapCat 动作失败响应里的可读错误说明（wording / string message / retcode）。
+func (e OneBotEvent) ErrorDetail() string {
+	var parts []string
+	if w := strings.TrimSpace(e.Wording); w != "" {
+		parts = append(parts, w)
+	}
+	if len(e.Message) > 0 {
+		var msgStr string
+		if err := json.Unmarshal(e.Message, &msgStr); err == nil {
+			msgStr = strings.TrimSpace(msgStr)
+			if msgStr != "" && (len(parts) == 0 || parts[0] != msgStr) {
+				parts = append(parts, msgStr)
+			}
+		}
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf("retcode=%d: %s", e.Retcode, strings.Join(parts, " | "))
+	}
+	return fmt.Sprintf("status=%s retcode=%d", e.Status, e.Retcode)
 }
 
 // parseOneBotFrame 解析 OneBot 帧：无论 data 是对象、数组还是 null 都能安全解码。
@@ -606,6 +628,62 @@ func (g *OneBotGateway) SendGroupAt(ctx context.Context, groupID int64, targetQQ
 	return nil
 }
 
+// SendPrivateMessage 同步发送 QQ 私聊消息，并在提供 groupID 且直发失败时自动兜底尝试群临时会话。
+// 返回 (messageID, usedTempSession, error)。经出站防火墙校验并记录回执以支持撤回。
+func (g *OneBotGateway) SendPrivateMessage(ctx context.Context, userID int64, groupID int64, text string) (int64, bool, error) {
+	if userID <= 0 {
+		return 0, false, fmt.Errorf("invalid target user_id")
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return 0, false, fmt.Errorf("empty message")
+	}
+	targetChatID := strconv.FormatInt(userID, 10)
+	if g.AllowSend != nil && !g.AllowSend(targetChatID, "private") {
+		log.Printf("[OneBot][FIREWALL] 拦截未授权私聊发信 target=%s", targetChatID)
+		return 0, false, fmt.Errorf("outbound blocked by target firewall: chat=%s mode=private", targetChatID)
+	}
+	segs := []map[string]any{{"type": "text", "data": map[string]any{"text": text}}}
+	resp, err := g.Call(ctx, "send_private_msg", map[string]any{
+		"user_id": userID,
+		"message": segs,
+	}, 12*time.Second)
+	if err == nil && (resp.Status == "ok" || resp.Retcode == 0) {
+		mid := extractOneBotMessageID(resp.Data)
+		if mid != 0 {
+			g.RecordSentMessage(targetChatID, "private", mid, "text", text)
+		}
+		return mid, false, nil
+	}
+	firstErr := ""
+	if err != nil {
+		firstErr = err.Error()
+	} else {
+		firstErr = resp.ErrorDetail()
+	}
+
+	// 若来自群聊上下文，自动兜底尝试带 group_id 的群临时会话私聊
+	if groupID > 0 {
+		resp2, err2 := g.Call(ctx, "send_private_msg", map[string]any{
+			"user_id":  userID,
+			"group_id": groupID,
+			"message":  segs,
+		}, 12*time.Second)
+		if err2 == nil && (resp2.Status == "ok" || resp2.Retcode == 0) {
+			mid := extractOneBotMessageID(resp2.Data)
+			if mid != 0 {
+				g.RecordSentMessage(targetChatID, "private", mid, "text", text)
+			}
+			return mid, true, nil
+		}
+		if err2 != nil {
+			return 0, true, fmt.Errorf("直发失败(%s)；群临时会话也失败(%v)", firstErr, err2)
+		}
+		return 0, true, fmt.Errorf("直发失败(%s)；群临时会话也失败(%s)", firstErr, resp2.ErrorDetail())
+	}
+	return 0, false, fmt.Errorf("%s", firstErr)
+}
+
 // Call 发送带 echo 的 OneBot 动作并等待响应（用于媒体发送等必须确认结果的动作）。
 func (g *OneBotGateway) Call(ctx context.Context, action string, params map[string]any, timeout time.Duration) (OneBotEvent, error) {
 	if timeout <= 0 {
@@ -693,6 +771,32 @@ func (g *OneBotGateway) SendLocalImage(ctx context.Context, chatID, mode, localP
 			preview = "[表情包] " + filepath.Base(localPath)
 		}
 		g.RecordSentMessage(chatID, mode, mid, kind, preview)
+	}
+	return nil
+}
+
+// SetQQAvatar 调用 NapCat OneBot 扩展接口 set_qq_avatar，通过 base64:// 修改机器人自己的 QQ 头像。
+func (g *OneBotGateway) SetQQAvatar(ctx context.Context, localPath string) error {
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("avatar image file is empty")
+	}
+	const maxAvatarBytes = 10 * 1024 * 1024
+	if len(data) > maxAvatarBytes {
+		return fmt.Errorf("avatar image too large (%d bytes, max 10MB)", len(data))
+	}
+	uri := "base64://" + base64.StdEncoding.EncodeToString(data)
+	resp, err := g.Call(ctx, "set_qq_avatar", map[string]any{
+		"file": uri,
+	}, 25*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Status != "ok" && resp.Retcode != 0 {
+		return fmt.Errorf("onebot set_qq_avatar failed: %s", resp.ErrorDetail())
 	}
 	return nil
 }

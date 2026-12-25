@@ -1,12 +1,20 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"log"
+	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -33,10 +41,152 @@ func (tc ToolContext) SessionAffinityKey() string {
 	return "astrumyouye-" + hex.EncodeToString(sum[:12])
 }
 
+// ToolImage 表示工具执行后直接回传给当前推理循环的多模态画面（仅内存态，不序列化进聊天历史/SQLite）。
+type ToolImage struct {
+	DataURL string // 例如 data:image/jpeg;base64,...
+	Label   string // 折叠旧图时保留的简短文字说明
+}
+
 type ToolResult struct {
-	Success bool   `json:"success"`
-	Content string `json:"content"`
-	Error   string `json:"error,omitempty"`
+	Success bool        `json:"success"`
+	Content string      `json:"content"`
+	Error   string      `json:"error,omitempty"`
+	Images  []ToolImage `json:"-"`
+}
+
+// EncodeImageFileAsToolImage 读取本地图片并按 maxWidth/quality 轻量缩放为 JPEG data URL，供工具循环多模态视觉直传。
+func EncodeImageFileAsToolImage(filePath, label string, maxWidth, quality int) (ToolImage, bool) {
+	raw, err := os.ReadFile(filePath)
+	if err != nil || len(raw) == 0 {
+		return ToolImage{}, false
+	}
+	if maxWidth <= 0 {
+		maxWidth = 640
+	}
+	if quality <= 0 || quality > 95 {
+		quality = 72
+	}
+	mime := strings.TrimSpace(strings.Split(http.DetectContentType(raw), ";")[0])
+	data := raw
+	if src, _, decErr := image.Decode(bytes.NewReader(raw)); decErr == nil {
+		b := src.Bounds()
+		w, h := b.Dx(), b.Dy()
+		dst := src
+		if w > maxWidth && w > 0 && h > 0 {
+			nw := maxWidth
+			nh := h * nw / w
+			if nh < 1 {
+				nh = 1
+			}
+			// 2x2 盒式/双线性均值缩放，文字比最近邻清晰得多
+			resized := image.NewRGBA(image.Rect(0, 0, nw, nh))
+			for y := 0; y < nh; y++ {
+				sy0 := b.Min.Y + y*h/nh
+				sy1 := b.Min.Y + (y+1)*h/nh
+				if sy1 <= sy0 {
+					sy1 = sy0 + 1
+				}
+				if sy1 > b.Max.Y {
+					sy1 = b.Max.Y
+				}
+				for x := 0; x < nw; x++ {
+					sx0 := b.Min.X + x*w/nw
+					sx1 := b.Min.X + (x+1)*w/nw
+					if sx1 <= sx0 {
+						sx1 = sx0 + 1
+					}
+					if sx1 > b.Max.X {
+						sx1 = b.Max.X
+					}
+					var rr, gg, bb, cnt uint64
+					for sy := sy0; sy < sy1; sy++ {
+						for sx := sx0; sx < sx1; sx++ {
+							r, g, bl, _ := src.At(sx, sy).RGBA()
+							rr += uint64(r >> 8)
+							gg += uint64(g >> 8)
+							bb += uint64(bl >> 8)
+							cnt++
+						}
+					}
+					if cnt == 0 {
+						cnt = 1
+					}
+					o := resized.PixOffset(x, y)
+					resized.Pix[o+0] = uint8(rr / cnt)
+					resized.Pix[o+1] = uint8(gg / cnt)
+					resized.Pix[o+2] = uint8(bb / cnt)
+					resized.Pix[o+3] = 255
+				}
+			}
+			dst = resized
+		}
+		var buf bytes.Buffer
+		if jpeg.Encode(&buf, dst, &jpeg.Options{Quality: quality}) == nil && buf.Len() > 0 {
+			data = buf.Bytes()
+			mime = "image/jpeg"
+		}
+	}
+	if mime == "" || mime == "application/octet-stream" {
+		mime = "image/jpeg"
+	}
+	return ToolImage{
+		DataURL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+		Label:   strings.TrimSpace(label),
+	}, true
+}
+
+// pruneToolVisionMessagesBatch 借鉴 Albedo vision_prune：仅针对工具循环内新追加（下标 >= startIdx）的多模态画面消息，
+// 累积超过 maxInline 条时一次性把较早的旧图折叠成纯文字占位，只保留最新 keepLast 条原图，既省 token 又保 KV-Cache 命中率。
+func pruneToolVisionMessagesBatch(msgs []llm.ChatMessage, startIdx, maxInline, keepLast int) int {
+	if keepLast < 1 {
+		keepLast = 1
+	}
+	if maxInline < keepLast {
+		maxInline = keepLast
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	var mediaIndices []int
+	for i := startIdx; i < len(msgs); i++ {
+		if msgs[i].Role != "user" {
+			continue
+		}
+		parts, ok := msgs[i].Content.([]map[string]any)
+		if !ok || len(parts) == 0 {
+			continue
+		}
+		hasImg := false
+		for _, p := range parts {
+			if p["type"] == "image_url" {
+				hasImg = true
+				break
+			}
+		}
+		if hasImg {
+			mediaIndices = append(mediaIndices, i)
+		}
+	}
+	if len(mediaIndices) <= maxInline {
+		return 0
+	}
+	cutoff := len(mediaIndices) - keepLast
+	for _, idx := range mediaIndices[:cutoff] {
+		parts := msgs[idx].Content.([]map[string]any)
+		var folded []string
+		for _, p := range parts {
+			switch p["type"] {
+			case "text":
+				if s, ok := p["text"].(string); ok && strings.TrimSpace(s) != "" {
+					folded = append(folded, strings.TrimSpace(s))
+				}
+			case "image_url":
+				folded = append(folded, "（较早步骤已查看过实时截图画面，为节省上下文已折叠）")
+			}
+		}
+		msgs[idx].Content = strings.Join(folded, "\n")
+	}
+	return cutoff
 }
 
 type Handler func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult
@@ -152,9 +302,13 @@ func (r *Registry) Execute(ctx context.Context, tc ToolContext, name, rawArgs st
 var (
 	drawPromiseRe  = regexp.MustCompile(`(?:这就|马上|立刻|现在就|待会|一会儿)[^。！？，,]{0,8}画|(?:给你|帮你|替主人|重新)[^。！？，,]{0,6}画一[张个幅]|画一[张个幅][^。！？]{0,10}(?:给你|发你|发过来)`)
 	drawNegativeRe = regexp.MustCompile(`不画|别画|画不了|不会画|不打算画|不想画`)
-	loopLayoutRe   = regexp.MustCompile(`(?is)<\s*layout\s*>.*?</\s*layout\s*>|[\[［【]\s*layout\s*[\]］】].*?[\[［【]\s*/\s*layout\s*[\]］】]`)
+	webPromiseRe   = regexp.MustCompile(`(?:这就|马上|立刻|现在就|先去|再去|接着|乖乖)[^。！？，,\n]{0,14}(?:去翻|往后翻|翻[几一后下第\d]|点进(?:题库|套卷|网页|页面)|打开网页|核对(?:题库|套卷|题目)|整理(?:剩下|后面|第[一二三四五六七八九十\d]+套))|(?:正|正在)[^。！？，,\n]{0,10}(?:盯着屏幕|一页一页|一套一套|帮你|给你)[^。！？，,\n]{0,8}(?:翻|核对|整理|看题)|(?:从第[一二三四五六七八九十\d]+套|一套一套)[^。！？，,\n]{0,8}(?:翻|看|整理)`)
+	webNegativeRe  = regexp.MustCompile(`已经整理|已经做成|已经发过去|发过去咯|做好啦|整理好啦|要继续看第|喊人家哦|叫人家哦|不想翻|不翻了|翻不完|明天再|以后再|不用翻|别翻了`)
+	phonePromiseRe = regexp.MustCompile(`(?:一题一题|一道一道|自己|慢慢|继续|接着|乖乖)[^。！？，,\n]{0,12}(?:慢慢做|慢慢点|慢慢答|慢慢刷|慢慢逛|做着|点下去|答下去|答完|刷下去|刷视频|玩手机|逛着)`)
+	phoneNegRe     = regexp.MustCompile(`后台|停下来|已经答完|全部答完|转正成功|不想答|不答了|别答了|喊人家`)
+	loopLayoutRe   = regexp.MustCompile(`(?is)<\s*(?:layout|think|thought|reasoning)\s*>.*?</\s*(?:layout|think|thought|reasoning)\s*>|[\[［【]\s*layout\s*[\]］】].*?[\[［【]\s*/\s*layout\s*[\]］】]`)
 	loopMemeRe     = regexp.MustCompile(`(?s)[\[【［〔]\s*(?i:meme)\s*[:：].+?[\]】］〕]`)
-	loopSkipRe     = regexp.MustCompile(`(?i)^\s*\W{0,3}\s*(?:<\s*skip\s*/?\s*>|[\[［【〔]\s*skip\s*[\]］】〕])`)
+	loopSkipRe     = regexp.MustCompile(`(?i)(?:<\s*skip\s*/?\s*>|[\[［【〔]\s*skip\s*[\]］】〕])`)
 )
 
 // PromisesDrawing 1:1 复刻 Python engine_reply.promises_drawing：识别「嘴上说这就画却忘调 generate_image」。
@@ -163,6 +317,22 @@ func PromisesDrawing(text string) bool {
 		return false
 	}
 	return drawPromiseRe.MatchString(text)
+}
+
+// PromisesWebAction 识别「嘴上承诺正在/这就去翻网页、翻套卷、核对题库却结束回合未实际读取交付」的空头支票。
+func PromisesWebAction(text string) bool {
+	if strings.TrimSpace(text) == "" || webNegativeRe.MatchString(text) {
+		return false
+	}
+	return webPromiseRe.MatchString(text)
+}
+
+// PromisesPhoneAction 识别「嘴上说自己一题一题慢慢做/慢慢刷/点下去却没有调用 start_roam 直接结束回合」的空头支票。
+func PromisesPhoneAction(text string) bool {
+	if strings.TrimSpace(text) == "" || phoneNegRe.MatchString(text) {
+		return false
+	}
+	return phonePromiseRe.MatchString(text)
 }
 
 func cleanLoopThought(raw string) string {
@@ -240,6 +410,8 @@ func RunLoopWithHooks(
 	if maxRounds <= 0 {
 		maxRounds = 8
 	}
+	effectiveMaxRounds := maxRounds
+	initialMsgLen := len(messages)
 	toolMsgs := make([]llm.ChatMessage, len(messages))
 	copy(toolMsgs, messages)
 	schemas := reg.OpenAISchemasFor(tc)
@@ -251,9 +423,15 @@ func RunLoopWithHooks(
 	retryTemp := 0.8
 
 	executedSigs := map[string]bool{}
+	lastSig := ""
 	sentThoughts := map[string]bool{}
 	toolsExecuted := false
+	deliveredArtifact := false
 	drawForced := false
+	webPromiseForced := false
+	phonePromiseForced := false
+	phoneUsed := false
+	phoneRoamStarted := false
 	drawAckSent := false
 
 	sessionID := tc.SessionAffinityKey()
@@ -283,7 +461,10 @@ func RunLoopWithHooks(
 		return out
 	}
 
-	for round := 0; round < maxRounds; round++ {
+	for round := 0; round < effectiveMaxRounds; round++ {
+		if round > 0 {
+			pruneToolVisionMessagesBatch(toolMsgs, initialMsgLen, 8, 2)
+		}
 		opts := llm.ChatOptions{
 			Temperature:      &defaultTemp,
 			TopP:             &defaultTopP,
@@ -320,6 +501,42 @@ func RunLoopWithHooks(
 				toolMsgs = append(toolMsgs,
 					llm.ChatMessage{Role: "assistant", Content: res.Content},
 					llm.ChatMessage{Role: "user", Content: "【系统提醒】你刚才说了要画但还没有调用 generate_image，请现在立刻调用它把图生成出来，不要只口头承诺。"},
+				)
+				continue
+			}
+
+			// 兜底：嘴上承诺「这就去翻/正在盯着屏幕翻/从第X套接着往后翻」却结束回合未实际阅读交付 -> 强制拉回工具循环干活
+			if !webPromiseForced && !deliveredArtifact && reg.Has("open_webpage") && PromisesWebAction(res.Content) {
+				webPromiseForced = true
+				log.Printf("[ToolLoop] [%s] 检测到口头承诺翻网页/套卷但未实际执行交付，自动补一轮提醒调用 open_webpage", tc.ChatID)
+				if streamer != nil {
+					streamer.Settle()
+					if streamer.HasCommitted() && hooks.OnToolThought != nil {
+						hooks.OnToolThought("", strings.TrimSpace(streamer.SentSentence()))
+					}
+					streamer.HardReset()
+				}
+				toolMsgs = append(toolMsgs,
+					llm.ChatMessage{Role: "assistant", Content: res.Content},
+					llm.ChatMessage{Role: "user", Content: "【系统提醒】你一旦只输出文字回复，本轮就会立刻结束，后台不会自动继续翻网页！请现在立刻调用 open_webpage（读取长网页全文可传 max_chars=10000 或 action=\"snapshot\" 配合 text_offset 续读）把眼前这套/这一页真正读完并整理发出来；如果总任务量太大单轮做不完，就先把眼前这 1~2 套整理完发给主人，并明确说清做到哪里、下次继续时再喊你，绝不空口说「正在翻/这就往后翻」却不调工具。"},
+				)
+				continue
+			}
+
+			// 兜底：嘴上承诺「一题一题慢慢做/慢慢刷/自己慢慢点」却未启动 master_phone(start_roam) -> 强制拉回开启后台持久操机
+			if !phonePromiseForced && phoneUsed && !phoneRoamStarted && tc.IsMaster && reg.Has("master_phone") && PromisesPhoneAction(res.Content) {
+				phonePromiseForced = true
+				log.Printf("[ToolLoop] [%s] 检测到口头承诺持续操作手机但未调 start_roam，自动补一轮强制启动后台任务", tc.ChatID)
+				if streamer != nil {
+					streamer.Settle()
+					if streamer.HasCommitted() && hooks.OnToolThought != nil {
+						hooks.OnToolThought("", strings.TrimSpace(streamer.SentSentence()))
+					}
+					streamer.HardReset()
+				}
+				toolMsgs = append(toolMsgs,
+					llm.ChatMessage{Role: "assistant", Content: res.Content},
+					llm.ChatMessage{Role: "user", Content: "【系统拦截】你一旦直接输出文字回复，本轮就会立刻结束，物理手机会彻底停住不动！绝不能嘴上说「一题一题慢慢做/慢慢点/慢慢刷」却不启动后台持续任务！请现在立刻调用 `master_phone(action=\"start_roam\", goal=\"明确写清要持续完成的完整任务，如答完当前 B 站全部剩余转正题目直到提交/通过\", minutes=15)` 把它真正交给后台持久循环自动连续跑完，启动成功后再回复主人！"},
 				)
 				continue
 			}
@@ -405,20 +622,44 @@ func RunLoopWithHooks(
 		})
 
 		skipMidTurnForLongTool := false
+		var turnImages []ToolImage
 		for _, call := range res.ToolCalls {
 			if call.Function.Name == "generate_image" || call.Function.Name == "generate_group_poster" {
 				skipMidTurnForLongTool = true
 			}
+			if call.Function.Name == "master_phone" {
+				skipMidTurnForLongTool = true
+				phoneUsed = true
+				if strings.Contains(call.Function.Arguments, `"start_roam"`) {
+					phoneRoamStarted = true
+				}
+				if effectiveMaxRounds < 18 {
+					effectiveMaxRounds = 18
+				}
+			}
 			sig := call.Function.Name + "::" + strings.TrimSpace(call.Function.Arguments)
+			isPhoneTool := call.Function.Name == "master_phone"
+			isBrowserStateful := (call.Function.Name == "open_webpage" && !strings.Contains(call.Function.Arguments, `"fetch"`)) ||
+				(call.Function.Name == "master_pc" && strings.Contains(call.Function.Arguments, `"screenshot"`))
 			var result ToolResult
-			if executedSigs[sig] {
+			if !isPhoneTool && ((!isBrowserStateful && executedSigs[sig]) || (isBrowserStateful && sig == lastSig)) {
 				result = ToolResult{
 					Success: true,
 					Content: "重复调用已跳过：这一步刚才已经执行过，结果在上一轮，直接继续就好。",
 				}
 			} else {
 				executedSigs[sig] = true
+				lastSig = sig
 				result = reg.Execute(ctx, tc, call.Function.Name, call.Function.Arguments)
+				if result.Success {
+					switch call.Function.Name {
+					case "send_markdown_card", "send_qq_file", "send_forward_msg":
+						deliveredArtifact = true
+					}
+				}
+			}
+			if len(result.Images) > 0 {
+				turnImages = append(turnImages, result.Images...)
 			}
 			encoded, _ := json.Marshal(result)
 			rawJSON := string(encoded)
@@ -430,6 +671,46 @@ func RunLoopWithHooks(
 				Name:       call.Function.Name,
 				ToolCallID: call.ID,
 				Content:    rawJSON,
+			})
+		}
+
+		// 工具返回实时截屏/故事板画面时，直接以多模态 user 消息喂进当前视觉上下文（仅支持视觉线路，绝不落盘历史）
+		if len(turnImages) > 0 && (client == nil || client.ActiveRoute().Capabilities.NativeVision) {
+			parts := make([]map[string]any, 0, len(turnImages)+1)
+			var labels []string
+			for _, im := range turnImages {
+				if strings.TrimSpace(im.Label) != "" {
+					labels = append(labels, strings.TrimSpace(im.Label))
+				}
+			}
+			header := "【系统附送·工具实时画面】请直接肉眼仔细看下面的真实截图核对屏幕内容、弹窗与按钮位置（严禁凭猜测乱说点对了），再决定下一步操作或如实汇报："
+			if len(labels) > 0 {
+				header += " " + strings.Join(labels, "；")
+			}
+			parts = append(parts, map[string]any{"type": "text", "text": header})
+			for _, im := range turnImages {
+				if strings.TrimSpace(im.DataURL) == "" {
+					continue
+				}
+				parts = append(parts, map[string]any{
+					"type": "image_url",
+					"image_url": map[string]any{
+						"url": im.DataURL,
+					},
+				})
+			}
+			if len(parts) > 1 {
+				toolMsgs = append(toolMsgs, llm.ChatMessage{
+					Role:    "user",
+					Content: parts,
+				})
+			}
+		}
+
+		if effectiveMaxRounds >= 6 && round == effectiveMaxRounds-2 {
+			toolMsgs = append(toolMsgs, llm.ChatMessage{
+				Role:    "user",
+				Content: "【系统提示】本轮工具步数即将用完，请不要再做多余探索，立刻整理你亲眼看到的真实画面与结果回答主人（若主人要你长期自主刷手机，直接调用 master_phone(action=\"start_roam\") 转后台继续）。",
 			})
 		}
 

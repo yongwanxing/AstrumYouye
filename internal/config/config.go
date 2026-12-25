@@ -545,6 +545,37 @@ func (c *Config) PrimaryAndBackupRoutes() (ModelRoute, ModelRoute) {
 	return mainRoute, backupRoute
 }
 
+// NativeMediaRoute 返回支持指定原生媒体能力（"audio" / "video" / "vision"）的最优线路：
+// 优先采用当前激活线路；若当前激活线路不支持该原生能力，则自动借用另一条线路（主备双核互补）。
+func (c *Config) NativeMediaRoute(kind string) (ModelRoute, bool) {
+	if c == nil {
+		return ModelRoute{}, false
+	}
+	primary, secondary := c.PrimaryAndBackupRoutes()
+	supports := func(r ModelRoute) bool {
+		if strings.TrimSpace(r.Model) == "" || strings.TrimSpace(r.BaseURL) == "" {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "audio":
+			return r.Capabilities.NativeAudio
+		case "video":
+			return r.Capabilities.NativeVideo
+		case "vision", "image":
+			return r.Capabilities.NativeVision
+		default:
+			return false
+		}
+	}
+	if supports(primary) {
+		return primary, true
+	}
+	if supports(secondary) {
+		return secondary, true
+	}
+	return primary, false
+}
+
 // IsTargetGroup 严格采用默认拒绝（fail-closed）：未显式配置授权群时一律返回 false，防止意外越界发群。
 func (c *Config) IsTargetGroup(groupID int64) bool {
 	if groupID <= 0 || len(c.Target.Groups) == 0 {
@@ -676,6 +707,11 @@ func (c *Config) isOtherBotAtTarget(groupID, qqStr, displayName string) bool {
 		}
 	}
 	return false
+}
+
+// IsCallingOtherBot 1:1 复刻 engine_decision._is_calling_other_bot：检测 @其他bot 或带命令前缀/动词点名其他 bot。
+func (c *Config) IsCallingOtherBot(groupID, rawText string, rawSegs json.RawMessage) bool {
+	return c.isCallingOtherBot(groupID, rawText, rawSegs)
 }
 
 // isCallingOtherBot 1:1 复刻 engine_decision._is_calling_other_bot：检测 @其他bot 或带命令前缀/动词点名其他 bot。

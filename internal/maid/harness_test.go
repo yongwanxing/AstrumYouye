@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -138,5 +139,46 @@ func TestHarnessCancelRunningAndQueuedTasks(t *testing.T) {
 	var qRes TaskResult
 	if !readJSON(filepath.Join(dir, idQueued, "result.json"), &qRes) || qRes.Status != "canceled" {
 		t.Fatalf("expected queued task marked canceled, got %+v", qRes)
+	}
+}
+
+func TestHarnessResumeAndDetail(t *testing.T) {
+	dir := t.TempDir()
+	h := NewHarnessClient(dir)
+
+	origID, _, err := h.Delegate("G_TEST", "group", "整理 20 套题库")
+	if err != nil {
+		t.Fatalf("delegate orig: %v", err)
+	}
+	origDir := filepath.Join(dir, origID)
+	_ = writeJSONAtomic(filepath.Join(origDir, "status.json"), TaskProgress{
+		Status: "failed", TaskID: origID, SessionID: "session-abc-123", WorkDir: "/tmp/ws", Steps: 4, LastTool: "bash", Elapsed: 12.5,
+	})
+	_ = writeJSONAtomic(filepath.Join(origDir, "result.json"), TaskResult{
+		Status: "failed", Result: "[harness 报错] balance insufficient", Detail: "exit 1", SessionID: "session-abc-123", WorkDir: "/tmp/ws", Steps: 4, Elapsed: 12.5,
+	})
+	_ = os.WriteFile(filepath.Join(origDir, "events.jsonl"), []byte("{\"type\":\"session\",\"sessionId\":\"session-abc-123\"}\n{\"type\":\"tool_call\",\"tool\":\"bash\"}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(origDir, "stderr.log"), []byte("insufficient quota\n"), 0o644)
+
+	list := h.ListStatus(5)
+	if len(list) != 1 || !list[0].CanResume || list[0].SessionID != "session-abc-123" || list[0].Steps != 4 {
+		t.Fatalf("unexpected ListStatus: %+v", list)
+	}
+
+	detail, err := h.ReadTaskDetail(origID)
+	if err != nil || detail.SessionID != "session-abc-123" || len(detail.Events) != 2 || !strings.Contains(detail.Stderr, "insufficient quota") {
+		t.Fatalf("unexpected ReadTaskDetail: err=%v detail=%+v", err, detail)
+	}
+
+	newID, sid, err := h.Resume(origID, "", "", "充完钱啦，接着继续")
+	if err != nil || sid != "session-abc-123" || newID == "" || newID == origID {
+		t.Fatalf("resume failed: newID=%q sid=%q err=%v", newID, sid, err)
+	}
+	var resumedReq TaskRequest
+	if !readJSON(filepath.Join(dir, newID, "request.json"), &resumedReq) {
+		t.Fatalf("missing resumed request.json")
+	}
+	if resumedReq.SessionID != "session-abc-123" || resumedReq.WorkDir != "/tmp/ws" || resumedReq.ResumeFrom != origID {
+		t.Fatalf("unexpected resumed request: %+v", resumedReq)
 	}
 }

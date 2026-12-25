@@ -5,9 +5,11 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"AstrumYouye/internal/embed"
@@ -33,8 +35,10 @@ type Manager struct {
 	store       *memory.Store
 	projectRoot string
 	packsDir    string
+	cooldown    time.Duration
 	mu          sync.Mutex
-	recentPaths map[string][]string // chatID -> 最近 6 张发送过的表情路径（1:1 对齐 Python recent_sent_memes）
+	recentPaths map[string][]string  // chatID -> 最近 6 张发送过的表情路径（1:1 对齐 Python recent_sent_memes）
+	lastSentAt  map[string]time.Time // chatID -> 上一次发送表情包时间（用于自然频控）
 }
 
 func NewManager(store *memory.Store, projectRoot string) *Manager {
@@ -43,7 +47,15 @@ func NewManager(store *memory.Store, projectRoot string) *Manager {
 		projectRoot: projectRoot,
 		packsDir:    filepath.Join(projectRoot, "data", "sticker_packs"),
 		recentPaths: map[string][]string{},
+		lastSentAt:  map[string]time.Time{},
 	}
+}
+
+// SetCooldown 设置同一会话发送表情包的自然冷却时间；冷却期内仅放行高精准命中，防止每句必刷图。
+func (m *Manager) SetCooldown(d time.Duration) {
+	m.mu.Lock()
+	m.cooldown = d
+	m.mu.Unlock()
 }
 
 // ParseMemeTag 解析 "[MEME:撒娇|求抱抱]" 或 "撒娇|求抱抱" -> (emotion, intent)。
@@ -66,22 +78,40 @@ func ParseMemeTag(raw string) (emotion, intent string) {
 
 var compatEmotions = map[string][]string{
 	"撒娇": {"贴贴", "卖萌", "害羞", "开心"},
-	"害羞": {"撒娇", "傲娇", "贴贴"},
-	"傲娇": {"害羞", "嫌弃", "吐槽"},
-	"无语": {"无语摆烂", "嫌弃", "摸鱼", "吐槽"},
-	"嫌弃": {"无语", "吐槽", "高冷"},
-	"吐槽": {"无语", "抽象", "嫌弃", "吃瓜"},
+	"害羞": {"傲娇", "撒娇", "贴贴"},
+	"傲娇": {"高冷", "嫌弃", "害羞", "吐槽"},
+	"高冷": {"无语", "嫌弃", "傲娇"},
+	"无语": {"高冷", "无语摆烂", "嫌弃", "摸鱼", "吐槽"},
+	"嫌弃": {"高冷", "无语", "吐槽", "傲娇"},
+	"吐槽": {"嫌弃", "无语", "抽象", "吃瓜"},
 	"摸鱼": {"无语摆烂", "吃瓜", "无语"},
 	"委屈": {"撒娇", "贴贴", "害羞"},
-	"开心": {"卖萌", "贴贴", "撒娇"},
+	"开心": {"卖萌", "贴贴", "傲娇"},
 	"震惊": {"吃瓜", "疑惑", "抽象"},
 	"疑惑": {"震惊", "无语"},
 	"生气": {"嫌弃", "吐槽", "傲娇"},
 }
 
+var quotedCaptionRe = regexp.MustCompile(`[“「《]([^”」》]{1,24})[”」》]`)
+
 var specificCaptionMarkers = []string{
 	"配文", "书名写着", "文字写着", "写着", "大喊", "台词", "字幕", "警告对方",
-	"下班", "打卡", "牌子", "驳回", "准奏", "打劫", "举着", "手牌",
+	"下班", "打卡", "牌子", "驳回", "准奏", "打劫", "举着", "手牌", "水煮", "小鱼干", "写代码",
+}
+
+// extractCaptionKeywords 提取描述里明确带引号的配文内容，避免整句回复靠“主人/表情/群聊”等泛词误碰瓷特定梗图。
+func extractCaptionKeywords(desc string) string {
+	matches := quotedCaptionRe.FindAllStringSubmatch(desc, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, m := range matches {
+		if len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
+			parts = append(parts, strings.TrimSpace(m[1]))
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // 具体道具/场景动作词：当模型在 intent 里写了这类明确物件或具体事务动作（如「递耳机」「改稿」「敲代码」），
@@ -219,6 +249,22 @@ func (m *Manager) recordRecent(chatID, path string) {
 		arr = arr[len(arr)-6:]
 	}
 	m.recentPaths[chatID] = arr
+	m.lastSentAt[chatID] = time.Now()
+}
+
+func (m *Manager) inCooldown(chatID string) (bool, time.Duration) {
+	m.mu.Lock()
+	cd := m.cooldown
+	last := m.lastSentAt[chatID]
+	m.mu.Unlock()
+	if cd <= 0 || last.IsZero() {
+		return false, 0
+	}
+	elapsed := time.Since(last)
+	if elapsed < cd {
+		return true, cd - elapsed
+	}
+	return false, 0
 }
 
 func (m *Manager) recentSet(chatID string) (map[string]int, string) {
@@ -249,15 +295,28 @@ func (m *Manager) SelectWithMeta(chatID, rawTag, fullText string) (string, strin
 func (m *Manager) SelectDetailed(chatID, rawTag, fullText string) SelectResult {
 	emotion, intent := ParseMemeTag(rawTag)
 	recent, prev := m.recentSet(chatID)
+	cooling, remain := m.inCooldown(chatID)
 
 	res, managedCount := m.selectFromSQLite(emotion, intent, fullText, recent)
 	if res.Path != "" {
+		// 冷却期内统一自然跳过（防止连续两轮回复连珠炮式刷图，像真人一样留白）
+		if cooling {
+			return SelectResult{
+				SkipReason:    fmt.Sprintf("表情包自然冷却中(剩%.0fs, sem=%.2f)", remain.Seconds(), res.SemScore),
+				SemScore:      res.SemScore,
+				LexScore:      res.LexScore,
+				BestCandidate: filepath.Base(res.Path),
+			}
+		}
 		m.recordRecent(chatID, res.Path)
 		return res
 	}
 	// 当 SQLite 已有图且带具体意图却被宁缺毋滥门限拒发时，绝对不再去 local_packs 盲抽凑数！
 	if managedCount > 0 && intent != "" {
 		return res
+	}
+	if cooling {
+		return SelectResult{SkipReason: fmt.Sprintf("表情包自然冷却中(剩%.0fs)", remain.Seconds())}
 	}
 	if path := m.selectFromLocalPacks(emotion, prev); path != "" {
 		m.recordRecent(chatID, path)
@@ -333,14 +392,21 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 		if aff == 0 && semBlend < 0.74 && !exactLex {
 			continue
 		}
-		// 2. 强限定配文/特定手牌图（如“驳回”“准奏”“宣布下班”）若与当前意图/语境无词法关联，标记为无关配文并降权防出戏
+		// 2. 强限定配文/特定梗图（如“驳回”“准奏”“写代码”“小鱼干”“水煮黑背鲈”）必须由意图或配文关键词明确触发，
+		//    禁止靠整句里泛词（如“主人/群聊/你们”）误碰瓷整段描述而放行出戏。
 		hasCap := hasSpecificCaption(st.Description)
 		unrelatedCap := false
 		captionPenalty := 0.0
-		if hasCap && lexHit == 0 {
-			// 再看整句回复是否提到了描述里的核心词
-			fullLex, _ := intentLexicalMatch(fullText, blob)
-			if fullLex == 0 {
+		if hasCap && lexHit < 0.25 && !exactLex {
+			capMatched := false
+			if capText := extractCaptionKeywords(st.Description); capText != "" {
+				// 仅当回复正文真正提到配文里的具体梗词（2-gram 命中），才视为与该配文图有关
+				capLex, capExact := intentLexicalMatch(capText, fullText)
+				if capExact || capLex >= 0.20 {
+					capMatched = true
+				}
+			}
+			if !capMatched {
 				unrelatedCap = true
 				captionPenalty = 0.35
 			}
@@ -407,9 +473,9 @@ func (m *Manager) selectFromSQLite(emotion, intent, fullText string, recent map[
 				return false, fmt.Sprintf("具体道具/动作「%s」未命中词法且语义偏低(sem=%.2f)", intent, c.semCore)
 			}
 		} else if intent != "" && isDenseBERT {
-			minSem := 0.45
+			minSem := 0.56
 			if c.aff < 1.0 {
-				minSem = 0.55
+				minSem = 0.64
 			}
 			if c.lexHit == 0 && c.semCore < minSem {
 				return false, fmt.Sprintf("语义贴合度偏低(sem=%.2f < %.2f)", c.semCore, minSem)

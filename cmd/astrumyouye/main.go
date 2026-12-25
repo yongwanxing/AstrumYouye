@@ -141,6 +141,7 @@ func main() {
 
 	promptMgr := prompts.NewManager(cfg, configDir, dataDir)
 	stickerMgr := sticker.NewManager(memStore, projectRoot)
+	stickerMgr.SetCooldown(25 * time.Second)
 	imageStore := tools.NewImageIndexStore(projectRoot)
 	media.SetReceivedFilesDir(projectRoot)
 	visionAnalyzer := media.NewVisionFallbackAnalyzer(cfg)
@@ -602,7 +603,9 @@ func main() {
 			}
 
 			var streamer *llm.FirstSentenceStreamer
-			if cfg.Timing.SentenceSplitEnabled && echoHint == "" {
+			// 非强呼群聊（自由插话）模型可能最终输出 [SKIP] 或偶发把思考链+SKIP吐进正文，
+			// 仅在私聊或群聊强呼（forceReply）时开启抢跑流式首句，彻底杜绝首句思考链抢跑社死。
+			if cfg.Timing.SentenceSplitEnabled && echoHint == "" && (mode != "group" || forceReply) {
 				streamer = llm.NewFirstSentenceStreamer(func(sCtx context.Context, first string) error {
 					log.Printf("[StreamReply] [%s] 边生成边开口: %s", chatID, first)
 					return gw.SendText(sCtx, chatID, mode, first)
@@ -990,8 +993,9 @@ func main() {
 				return
 			}
 			if raw == "/切换模型" {
+				// 以当前实际生效路由（含熔断降级态）为准：正在用 backup 时一次切回 main 并清熔断
 				next := "backup"
-				if cfg.ActiveProfile() == "backup" {
+				if llmClient.ActiveRoute().Profile == "backup" {
 					next = "main"
 				}
 				cfg.SetActiveProfile(next)
@@ -999,8 +1003,18 @@ func main() {
 				log.Printf("[Admin] 主人切换模型 -> profile=%s", next)
 			}
 			active := llmClient.ActiveRoute()
-			_ = gw.SendText(ctx, chatID, mode, fmt.Sprintf("现在用 %s（profile=%s, 识图=%v, 音视频=%v）",
-				active.Model, active.Profile, active.Capabilities.NativeVision, active.Capabilities.NativeAudio))
+			degradedHint := ""
+			if llmClient.IsDegraded() {
+				degradedHint = ", 熔断降级中"
+			}
+			mediaHint := fmt.Sprintf("%v", active.Capabilities.NativeAudio)
+			if !active.Capabilities.NativeAudio {
+				if mr, ok := cfg.NativeMediaRoute("audio"); ok && mr.Model != active.Model {
+					mediaHint = "借用备线 " + mr.Model
+				}
+			}
+			_ = gw.SendText(ctx, chatID, mode, fmt.Sprintf("现在用 %s（profile=%s%s, 识图=%v, 音视频=%s）",
+				active.Model, active.Profile, degradedHint, active.Capabilities.NativeVision, mediaHint))
 			return
 		}
 
@@ -1071,8 +1085,18 @@ func main() {
 		}
 
 		groupBotCall := mode == "group" && !isKnownBot && cfg.CallsGroupBots(chatID, cleanText)
+		directAtMe := ev.MentionsQQ(cfg.Connection.QQ)
+		lowClean := strings.ToLower(strings.TrimSpace(cleanText))
+		lowRobot := strings.ToLower(strings.TrimSpace(cfg.RobotName))
+		mentionedMyName := lowRobot != "" && strings.Contains(lowClean, lowRobot)
+		// 若消息明确在使唤其他 Bot（如「月白 画一个幽夜打响指」），且未 @幽夜、也未以「幽夜」开头点名，
+		// 说明「幽夜」只是被提及的对象，不判定为 called，交给 calling_other_bot 正常避让。
+		if mode == "group" && mentionedMyName && !directAtMe && !groupBotCall &&
+			!strings.HasPrefix(lowClean, lowRobot) && cfg.IsCallingOtherBot(chatID, raw, ev.Message) {
+			mentionedMyName = false
+		}
 		called := mode != "group" ||
-			(!isKnownBot && (strings.Contains(strings.ToLower(cleanText), strings.ToLower(cfg.RobotName)) || ev.MentionsQQ(cfg.Connection.QQ) || groupBotCall))
+			(!isKnownBot && (mentionedMyName || directAtMe || groupBotCall))
 		bareFollowUp := false
 		if mode == "group" && !isKnownBot {
 			if called {
@@ -1134,6 +1158,9 @@ func main() {
 		NoNapCat:    *noNapCat,
 	}
 	tools.RegisterActionTools(reg, actionDeps)
+	tools.RegisterXiaoqiVisitTool(reg, actionDeps)
+	tools.RegisterMasterPCTool(reg, actionDeps)
+	tools.RegisterMasterPhoneTool(reg, actionDeps)
 	tools.RegisterMCSkinTool(reg, actionDeps)
 	tools.RegisterMusicTools(reg, actionDeps)
 	tools.RegisterQZoneAndLifeTools(reg, actionDeps)
@@ -1471,13 +1498,13 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 
 	reg.Register(tools.Spec{
 		Name:        "maid",
-		Description: "宿主侧小女仆后台工程助手：action=delegate 派发重型多轮写代码/编译/大工程任务（仅主人可用；除非主人明确要求修改幽夜自身源码，否则严禁擅自派小女仆改动/重编译 /root/AstrumYouye 代码），action=status 查询最近任务进度与结果，action=cancel 立即紧急叫停正在运行或排队中的小女仆任务（仅主人可用）。",
+		Description: "宿主侧小栖/小女仆后台工程助手（共享 /root/dsh 底座与账本，支持断点续跑）：action=delegate 派发重型多轮写代码/编译/大工程任务（仅主人可用；除非主人明确要求修改幽夜自身源码，否则严禁擅自派小女仆改动/重编译 /root/AstrumYouye 代码），action=resume 从上次中断/欠费/超时/取消任务的 session_id 无缝续跑（仅主人可用），action=status 查询最近任务实时进度/步数/session_id 与结果，action=cancel 立即紧急叫停正在运行或排队中的任务（仅主人可用）。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"action":  map[string]any{"type": "string", "enum": []string{"delegate", "status", "cancel"}, "description": "delegate(派单给小女仆)、status(查最近任务进度) 或 cancel(立即叫停小女仆)"},
-				"goal":    map[string]any{"type": "string", "description": "action=delegate 时必填：任务目标与验收标准（严禁未经主人明确要求擅自修改幽夜自身项目源码）"},
-				"task_id": map[string]any{"type": "string", "description": "action=cancel 时可选：要叫停的任务 ID，留空自动叫停当前所有运行中/排队中的任务"},
+				"action":  map[string]any{"type": "string", "enum": []string{"delegate", "resume", "status", "cancel"}, "description": "delegate(派新单)、resume(按 task_id 续跑上次中断的会话)、status(查进度) 或 cancel(立即叫停)"},
+				"goal":    map[string]any{"type": "string", "description": "action=delegate 时必填：任务目标与验收标准；action=resume 时可选：续跑补充指示"},
+				"task_id": map[string]any{"type": "string", "description": "action=resume 时必填（或留空自动取最近一条可续跑任务）；action=cancel 时可选（留空叫停全部运行/排队任务）"},
 				"limit":   map[string]any{"type": "integer", "description": "action=status 时可选：返回最近几条，默认 5"},
 			},
 			"required": []string{"action"},
@@ -1493,10 +1520,7 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 			switch strings.ToLower(strings.TrimSpace(args.Action)) {
 			case "delegate":
 				if !tc.IsMaster {
-					return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能指派小女仆去执行后台任务哦！"}
-				}
-				if tc.BatchHasNonMaster {
-					return tools.ToolResult{Success: false, Error: "mixed_batch_forbidden", Content: "当前窗口里混有其他群友同时发言，为了防误触发，请主人单独再发一句或私聊派单喵~"}
+					return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能指派小栖/小女仆去执行后台任务哦！"}
 				}
 				if noNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
 					return tools.ToolResult{Success: false, Error: "sandbox_blocked", Content: "当前处于纯沙盒模式，禁止触发真实宿主小女仆任务。"}
@@ -1508,7 +1532,32 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 				if dup {
 					return tools.ToolResult{Success: true, Content: "这个任务刚才已经派发过、正在后台执行中，先等一等。"}
 				}
-				return tools.ToolResult{Success: true, Content: "已交给小女仆后台处理（task_id=" + id + "）。"}
+				return tools.ToolResult{Success: true, Content: "已交给小栖后台处理（task_id=" + id + "）。"}
+
+			case "resume":
+				if !tc.IsMaster {
+					return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能续跑小栖/小女仆的后台任务哦！"}
+				}
+				if noNapCat || strings.HasPrefix(tc.ChatID, "webui_sandbox") {
+					return tools.ToolResult{Success: false, Error: "sandbox_blocked", Content: "当前处于纯沙盒模式，禁止触发真实宿主小女仆任务。"}
+				}
+				targetID := strings.TrimSpace(args.TaskID)
+				if targetID == "" {
+					for _, it := range maidClient.ListStatus(10) {
+						if it.CanResume {
+							targetID = it.TaskID
+							break
+						}
+					}
+				}
+				if targetID == "" {
+					return tools.ToolResult{Success: false, Error: "no_resumable_task", Content: "最近没有带 session_id 的可续跑任务哦。"}
+				}
+				newID, sid, err := maidClient.Resume(targetID, tc.ChatID, tc.Mode, args.Goal)
+				if err != nil {
+					return tools.ToolResult{Success: false, Error: err.Error(), Content: "续跑失败：" + err.Error()}
+				}
+				return tools.ToolResult{Success: true, Content: fmt.Sprintf("已接着原任务 %s（session_id=%s）发起断点续跑啦（新 task_id=%s）。", targetID, sid, newID)}
 
 			case "cancel":
 				if !tc.IsMaster {
@@ -1533,7 +1582,24 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 				}
 				var lines []string
 				for _, it := range list {
-					line := fmt.Sprintf("- %s | %s | %s", it.TaskID, it.Status, it.Goal)
+					meta := it.Status
+					if it.Steps > 0 {
+						meta += fmt.Sprintf("(%d步", it.Steps)
+						if it.Elapsed > 0 {
+							meta += fmt.Sprintf("/%.0fs", it.Elapsed)
+						}
+						if it.LastTool != "" {
+							meta += "/最近:" + it.LastTool
+						}
+						meta += ")"
+					}
+					line := fmt.Sprintf("- %s | %s | %s", it.TaskID, meta, it.Goal)
+					if it.SessionID != "" {
+						line += " | sid=" + it.SessionID
+					}
+					if it.CanResume {
+						line += " [可续跑]"
+					}
 					if it.Result != "" {
 						line += " | 结果：" + it.Result
 					}
@@ -1542,7 +1608,7 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 				return tools.ToolResult{Success: true, Content: strings.Join(lines, "\n")}
 
 			default:
-				return tools.ToolResult{Success: false, Error: "invalid_action", Content: "不支持的小女仆操作：" + args.Action + "（可选 delegate / status / cancel）"}
+				return tools.ToolResult{Success: false, Error: "invalid_action", Content: "不支持的小女仆操作：" + args.Action + "（可选 delegate / resume / status / cancel）"}
 			}
 		},
 	})
@@ -1565,7 +1631,7 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 				if !tc.IsMaster {
 					return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能切换模型。"}
 				}
-				if cfg.ActiveProfile() == "backup" {
+				if client.ActiveRoute().Profile == "backup" {
 					cfg.SetActiveProfile("main")
 				} else {
 					cfg.SetActiveProfile("backup")

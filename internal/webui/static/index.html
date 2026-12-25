@@ -1306,6 +1306,7 @@ async function loadOverview(silent=false,seq=state.navSeq){
     const qz=el("ovQZone");if(qz)qz.innerHTML=renderQZoneAutonomyHtml(d);
     const gm=el("ovGroupMood");if(gm)gm.innerHTML=renderGroupMoodHtml(d);
     const raw=el("ovRaw");if(raw)raw.textContent=JSON.stringify(d.health||{},null,2);
+    loadMaidMonitor(true);
     return;
   }
 
@@ -1334,6 +1335,17 @@ async function loadOverview(silent=false,seq=state.navSeq){
     <div id="ovHealth">${renderOverviewHealthHtml(d)}</div>
   </div>
   <div class="card span-12">
+    <div class="card-head">
+      <h2>🦇 小栖 / 小女仆监控台</h2>
+      <div class="row" style="margin:0;gap:6px">
+        <button class="mini" onclick="loadMaidMonitor(false)">刷新</button>
+        <button class="mini danger" onclick="cancelMaidTask('')">一键强停全部</button>
+      </div>
+    </div>
+    <div class="muted small" style="margin-bottom:10px">统一共享 /root/dsh 底座与账本 · 支持实时步数/工具追踪、查看报错输出、一键强停与欠费/中断后断点续跑</div>
+    <div id="ovMaid"><div class="muted small">正在加载小女仆任务...</div></div>
+  </div>
+  <div class="card span-12">
     <div class="card-head"><h2>🌙 QQ 空间自主动态与社交互动</h2><span class="card-sub">默认开启 · 幽夜自主决定何时发说说、何时刷动态与赞评 · 切换立即生效无需重启</span></div>
     <div id="ovQZone">${renderQZoneAutonomyHtml(d)}</div>
   </div>
@@ -1348,6 +1360,102 @@ async function loadOverview(silent=false,seq=state.navSeq){
     </summary>
     <pre id="ovRaw" style="margin-top:14px">${esc(JSON.stringify(d.health||{},null,2))}</pre>
   </details>`;
+  loadMaidMonitor(false);
+}
+
+function maidStatusBadge(st){
+  const s=String(st||"").toLowerCase();
+  if(s==="进行中"||s==="running")return '<span class="badge warn">进行中</span>';
+  if(s==="排队中"||s==="queued"||s==="pending")return '<span class="badge">排队中</span>';
+  if(s==="正在取消")return '<span class="badge bad">正在取消</span>';
+  if(s==="finished"||s==="已完成")return '<span class="badge ok">已完成</span>';
+  if(s==="canceled")return '<span class="badge">已叫停</span>';
+  return `<span class="badge bad">${esc(st||"异常")}</span>`;
+}
+
+async function loadMaidMonitor(silent=false){
+  const box=el("ovMaid");
+  if(!box)return;
+  try{
+    const res=await api("/api/maid/tasks?limit=12");
+    const tasks=(res&&res.tasks)||[];
+    if(!tasks.length){
+      box.innerHTML='<div class="muted small">暂无小女仆任务记录。</div>';
+      return;
+    }
+    box.innerHTML=`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px">
+      <thead><tr style="text-align:left;border-bottom:1px solid var(--border)">
+        <th style="padding:8px 6px">任务 ID</th><th style="padding:8px 6px">状态</th><th style="padding:8px 6px">进度</th><th style="padding:8px 6px">任务目标 / 摘要</th><th style="padding:8px 6px">操作</th>
+      </tr></thead>
+      <tbody>${tasks.map(t=>{
+        const active=(t.status==="进行中"||t.status==="排队中"||t.status==="正在取消");
+        const prog=[t.steps?`${t.steps}步`:"",t.elapsed?`${Number(t.elapsed).toFixed(0)}s`:"",t.last_tool?`工具:${t.last_tool}`:""].filter(Boolean).join(" · ")||"—";
+        return `<tr style="border-bottom:1px solid var(--border-soft,rgba(255,255,255,.06))">
+          <td style="padding:8px 6px;font-family:var(--mono);white-space:nowrap">${esc(t.task_id)}${t.session_id?`<div class="muted small" style="font-size:11px">${esc(t.session_id.slice(0,22))}…</div>`:""}</td>
+          <td style="padding:8px 6px;white-space:nowrap">${maidStatusBadge(t.status)}</td>
+          <td style="padding:8px 6px;white-space:nowrap" class="muted small">${esc(prog)}</td>
+          <td style="padding:8px 6px;max-width:420px"><div>${esc(t.goal||"-")}</div>${t.result?`<div class="muted small" style="margin-top:2px">${esc(t.result)}</div>`:""}</td>
+          <td style="padding:8px 6px;white-space:nowrap">
+            <button class="mini" onclick="openMaidDetailModal('${esc(t.task_id)}')">详情/报错</button>
+            ${active?`<button class="mini danger" style="margin-left:4px" onclick="cancelMaidTask('${esc(t.task_id)}')">强停</button>`:""}
+            ${t.can_resume?`<button class="mini" style="margin-left:4px" onclick="resumeMaidTask('${esc(t.task_id)}')">续跑</button>`:""}
+          </td>
+        </tr>`;
+      }).join("")}</tbody></table></div>`;
+  }catch(e){
+    if(!silent)box.innerHTML=`<div class="muted small">加载失败：${esc(e.message||"")}</div>`;
+  }
+}
+
+async function cancelMaidTask(taskId){
+  const tip=taskId?`确定强制终止小女仆任务 ${taskId} 吗？`:"确定一键强停当前所有运行中/排队中的小女仆任务吗？";
+  if(!confirm(tip))return;
+  try{
+    const res=await api("/api/maid/cancel",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({task_id:taskId||""})});
+    if(res&&res.ok){
+      const arr=res.canceled||[];
+      toast(arr.length?`已强停：${arr.join("、")}`:"当前没有运行中或排队中的任务","ok");
+      loadMaidMonitor(false);
+    }else{toast("强停失败："+(res?.error||""),"err")}
+  }catch(e){toast("强停失败："+(e.message||""),"err")}
+}
+
+async function resumeMaidTask(taskId){
+  const note=prompt("输入续跑补充提示（直接确定则默认从上次中断处继续）：","");
+  if(note===null)return;
+  try{
+    const res=await api("/api/maid/resume",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({task_id:taskId,goal:note})});
+    if(res&&res.ok){
+      toast(`已发起断点续跑（新任务 ${res.task_id}）`,"ok");
+      loadMaidMonitor(false);
+    }else{toast("续跑失败："+(res?.error||""),"err")}
+  }catch(e){toast("续跑失败："+(e.message||""),"err")}
+}
+
+async function openMaidDetailModal(taskId){
+  try{
+    const res=await api("/api/maid/detail?task_id="+encodeURIComponent(taskId));
+    if(!res||!res.ok){toast("读取详情失败："+(res?.error||""),"err");return}
+    const t=res.task||{};
+    const host=el("modalHost");if(!host)return;
+    host.innerHTML=`<div class="modal-mask" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:780px">
+      <div class="modal-head"><h3>🦇 任务详情 · ${esc(t.task_id)}</h3><button class="mini" onclick="closeModal()">关闭</button></div>
+      <div class="kv-list" style="margin-bottom:12px">
+        <div class="kv-row"><span class="kv-k">状态</span><span class="kv-v">${maidStatusBadge(t.status)} · ${esc(t.steps||0)} 步 · ${esc(Number(t.elapsed||0).toFixed(1))}s</span></div>
+        <div class="kv-row"><span class="kv-k">Session ID</span><span class="kv-v" style="font-family:var(--mono)">${esc(t.session_id||"—")}</span></div>
+        <div class="kv-row"><span class="kv-k">工作目录</span><span class="kv-v" style="font-family:var(--mono)">${esc(t.workdir||"—")}</span></div>
+        <div class="kv-row"><span class="kv-k">任务目标</span><span class="kv-v">${esc(t.goal||"—")}</span></div>
+      </div>
+      <div style="margin-bottom:10px"><b>最终输出 / 结论</b><pre style="max-height:200px;overflow:auto;margin-top:6px;white-space:pre-wrap">${esc(t.result||"(尚无最终结果)")}</pre></div>
+      ${t.events&&t.events.length?`<div style="margin-bottom:10px"><b>实时执行轨迹（最近 ${t.events.length} 条）</b><pre style="max-height:180px;overflow:auto;margin-top:6px;white-space:pre-wrap">${esc(t.events.join("\n"))}</pre></div>`:""}
+      ${t.stderr?`<div style="margin-bottom:10px"><b>Stderr / 报错日志</b><pre style="max-height:160px;overflow:auto;margin-top:6px;white-space:pre-wrap;color:#fca5a5">${esc(t.stderr)}</pre></div>`:""}
+      <div class="row" style="justify-content:flex-end;margin-top:12px;gap:8px">
+        <button class="mini" onclick="openMaidDetailModal('${esc(t.task_id)}')">刷新详情</button>
+        ${(t.status==="进行中"||t.status==="排队中"||t.status==="正在取消")?`<button class="mini danger" onclick="cancelMaidTask('${esc(t.task_id)}');closeModal()">强停</button>`:""}
+        ${t.can_resume?`<button class="mini" onclick="closeModal();resumeMaidTask('${esc(t.task_id)}')">断点续跑</button>`:""}
+      </div>
+    </div></div>`;
+  }catch(e){toast("读取详情失败："+(e.message||""),"err")}
 }
 
 async function loadSandbox(_silent=false,seq=state.navSeq){

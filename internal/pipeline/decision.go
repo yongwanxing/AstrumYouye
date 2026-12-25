@@ -508,7 +508,7 @@ func BuildIceBreakInstructions(now time.Time, recentOwnLines []string) string {
 			"1. 先看最近历史里最后几条，能接就接——接着上一个话题补一句比凭空起新话题自然得多。\n"+
 			"2. 实在没话头，就用当前时间点的真实状态开口：%s\n"+
 			"3. 像真人一样自然，不一定要提问，也不必每次都问「有人吗」。\n"+
-			"4. 30-60 字，一句话说完，配一个贴合语气的 [MEME:情绪|意图]。\n",
+			"4. 30-60 字，一句话说完，仅在特别贴合时偶尔配一个 [MEME:情绪|意图]，不用硬带。\n",
 		now.Format("2006-01-02 15:04"),
 		timeDesc,
 		histBlock,

@@ -270,16 +270,10 @@ func runInspectAudio(ctx context.Context, deps ActionDeps, _ ToolContext, rawArg
 
 	var route config.ModelRoute
 	if deps.Config != nil {
-		primary, backup := deps.Config.PrimaryAndBackupRoutes()
-		route = primary
-		if deps.Config.ActiveProfile() == "backup" && backup.Model != "" {
-			route = backup
-		}
-	}
-	if !route.Capabilities.NativeAudio && deps.Config != nil {
-		primary, _ := deps.Config.PrimaryAndBackupRoutes()
-		if primary.Capabilities.NativeAudio {
-			route = primary
+		if r, ok := deps.Config.NativeMediaRoute("audio"); ok {
+			route = r
+		} else {
+			route, _ = deps.Config.PrimaryAndBackupRoutes()
 		}
 	}
 

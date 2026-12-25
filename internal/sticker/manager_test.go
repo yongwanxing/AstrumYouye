@@ -119,6 +119,52 @@ func TestStickerSkipsUnrelatedCaptionAndFallsThroughToCleanCandidate(t *testing.
 	}
 }
 
+func TestStickerCaptionNotTriggeredByGenericWordsAndRespectsCooldown(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "data", "youye.db")
+	st, err := memory.Open(dbPath, embed.NewHashedNgramEmbedder(384))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	capFile := filepath.Join(root, "data", "stickers", "book_fish.png")
+	cleanFile := filepath.Join(root, "data", "stickers", "clean_smug.png")
+	_ = os.MkdirAll(filepath.Dir(capFile), 0o755)
+	_ = os.WriteFile(capFile, []byte("cap"), 0o644)
+	_ = os.WriteFile(cleanFile, []byte("clean"), 0o644)
+
+	_ = st.UpsertSticker(memory.StickerRecord{
+		ID: "s_book", Path: "data/stickers/book_fish.png", Emotion: "吐槽",
+		Description: "黑发恶魔角少女面无表情看书，书名写着《如何敷衍主人骗小鱼干》",
+		Tags:        []string{"恶魔", "看书", "敷衍", "小鱼干"},
+		Scenarios:   []string{"群聊中吐槽老板"},
+	})
+	_ = st.UpsertSticker(memory.StickerRecord{
+		ID: "s_clean", Path: "data/stickers/clean_smug.png", Emotion: "傲娇",
+		Description: "黑发红角恶魔女孩抱胸撇嘴一脸不爽",
+		Tags:        []string{"傲娇", "抱胸"},
+	})
+
+	mgr := NewManager(st, root)
+	// 1. 即使 fullText 里包含“主人/你们”等泛词，也不应放行毫无关系的“骗小鱼干”特定配文图
+	resCap := mgr.SelectDetailed("G_STRICT", "吐槽|叉腰瞪眼", "喂，主人和你们别瞎起哄啦")
+	if resCap.Path == capFile {
+		t.Fatalf("specific caption sticker should not fire on unrelated fullText, got %+v", resCap)
+	}
+
+	// 2. 开启冷却后，连续第二次普通命中应被自然跳过
+	mgr.SetCooldown(30 * time.Second)
+	hit1 := mgr.SelectDetailed("G_CD", "傲娇|抱胸", "哼，随便你")
+	if hit1.Path != cleanFile {
+		t.Fatalf("first hit expected %q, got %+v", cleanFile, hit1)
+	}
+	hit2 := mgr.SelectDetailed("G_CD", "傲娇|撇嘴", "懒得理你")
+	if hit2.Path != "" {
+		t.Fatalf("second hit inside cooldown with low lex should be skipped, got %+v", hit2)
+	}
+}
+
 func TestStickerRealBGECalibration(t *testing.T) {
 	if os.Getenv("CAL_STICKER") != "1" {
 		t.Skip("set CAL_STICKER=1 to run local BGE calibration")

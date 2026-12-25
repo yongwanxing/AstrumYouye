@@ -1047,15 +1047,38 @@ func (a *VisionFallbackAnalyzer) callVisionSingle(ctx context.Context, baseURL, 
 	return desc, nil
 }
 
-// AnalyzeNativeMedia 兼容旧签名：自动按当前 ActiveProfile 解析视频/语音。
+// AnalyzeNativeMedia 兼容旧签名：自动按当前 ActiveProfile 解析视频/语音（支持双核自动借用备线）。
 func (a *VisionFallbackAnalyzer) AnalyzeNativeMedia(ctx context.Context, item MediaItem) (string, error) {
-	primary, backup := a.cfg.PrimaryAndBackupRoutes()
-	route := primary
-	if a.cfg.ActiveProfile() == "backup" && backup.Model != "" {
-		route = backup
-	}
-	text, _, err := a.AnalyzeMedia(ctx, item, route)
+	primary, _ := a.cfg.PrimaryAndBackupRoutes()
+	text, _, err := a.AnalyzeMedia(ctx, item, primary)
 	return text, err
+}
+
+func isGeminiModel(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "gemini")
+}
+
+// resolveNativeMediaRoute 校验传入线路是否支持指定原生媒体（audio/video）；
+// 若不支持且配置了支持该原生能力的另一条线路（双核互补），自动借用另一条线路。
+func (a *VisionFallbackAnalyzer) resolveNativeMediaRoute(kind string, route config.ModelRoute) (effective config.ModelRoute, supported bool, borrowed bool) {
+	supportsKind := func(r config.ModelRoute) bool {
+		if strings.TrimSpace(r.Model) == "" || strings.TrimSpace(r.BaseURL) == "" {
+			return false
+		}
+		return (kind == "video" && r.Capabilities.NativeVideo) || (kind == "audio" && r.Capabilities.NativeAudio)
+	}
+	if supportsKind(route) {
+		return route, true, false
+	}
+	if a.cfg != nil {
+		if alt, ok := a.cfg.NativeMediaRoute(kind); ok {
+			// 仅在备用配置具备真实凭据或与当前路由同网关时借用，避免未配置凭据的默认模板误触发外网请求
+			if strings.TrimSpace(alt.APIKey) != "" || (strings.TrimSpace(route.BaseURL) != "" && strings.EqualFold(strings.TrimRight(alt.BaseURL, "/"), strings.TrimRight(route.BaseURL, "/"))) {
+				return alt, true, true
+			}
+		}
+	}
+	return route, false, false
 }
 
 // AnalyzeMedia 按当前激活模型线路执行 3 层音视频解析瀑布流，并返回命中的渠道标签。
@@ -1064,11 +1087,18 @@ func (a *VisionFallbackAnalyzer) AnalyzeMedia(ctx context.Context, item MediaIte
 }
 
 // AnalyzeMediaWithQuestion 结合当前群友/主人的具体提问（如“最后一句是不是有处理”）按 3 层瀑布流精准解析音频或视频：
+// - 主线不支持原生音视频时自动借用支持原生音视频的备线（双核互补）；
+// - 非 Gemini 模型跳过无谓的 v1beta 探测，直接走 OpenAI 兼容多模态格式；
 // - 问题不同时不复用旧通用概要缓存，避免二次追问返回“日语女声唱歌”之类的敷衍旧缓存；
 // - 针对歌曲/混音作品重点关注段落变化、尾音混响/延迟/滤波效果、人声与伴奏细节。
 func (a *VisionFallbackAnalyzer) AnalyzeMediaWithQuestion(ctx context.Context, item MediaItem, route config.ModelRoute, userQuestion string) (string, string, error) {
 	kind := strings.ToLower(strings.TrimSpace(item.Kind))
-	nativeSupported := (kind == "video" && route.Capabilities.NativeVideo) || (kind == "audio" && route.Capabilities.NativeAudio)
+	origModel := route.Model
+	effRoute, nativeSupported, borrowed := a.resolveNativeMediaRoute(kind, route)
+	if borrowed {
+		log.Printf("[Media] 当前线路 %s 不支持原生%s，自动借用备线 %s", origModel, kind, effRoute.Model)
+	}
+	route = effRoute
 	q := strings.TrimSpace(userQuestion)
 	if r := []rune(q); len(r) > 200 {
 		q = string(r[:200])
@@ -1104,7 +1134,7 @@ func (a *VisionFallbackAnalyzer) AnalyzeMediaWithQuestion(ctx context.Context, i
 	}
 
 	if !nativeSupported {
-		log.Printf("[Media] 当前模型 %s 不支持原生%s，走非原生兜底", route.Model, kind)
+		log.Printf("[Media] 当前模型 %s 不支持原生%s且无可用原生备线，走非原生兜底", route.Model, kind)
 		if kind == "video" {
 			text, err := a.AnalyzeVideo(ctx, item)
 			if err == nil {
@@ -1139,23 +1169,34 @@ func (a *VisionFallbackAnalyzer) AnalyzeMediaWithQuestion(ctx context.Context, i
 		}
 	}
 
-	// Tier 1: Gemini 原生 v1beta inline_data
-	text, v1Err := callGeminiV1BetaInline(ctx, a.client, route.BaseURL, route.APIKey, route.Model, item.Mime, item.Data, prompt)
-	if v1Err == nil && strings.TrimSpace(text) != "" {
-		saveCache(text, "Gemini原生(v1beta)")
-		return text, "Gemini原生(v1beta)", nil
+	chPrefix := ""
+	if borrowed {
+		chPrefix = "备线"
 	}
 
-	// Tier 2: 网关未开放 v1beta 时，回退 OpenAI 兼容多模态格式（1:1 对齐 Python media_native.py）
-	log.Printf("[Media] Gemini v1beta %s 不可用 (%v)，尝试 OpenAI 兼容多模态格式 (model=%s)", kind, v1Err, route.Model)
+	// Tier 1: Gemini 原生 v1beta inline_data（仅 Gemini 模型尝试，非 Gemini 跳过节省一次往返）
+	var v1Err error
+	if isGeminiModel(route.Model) {
+		var text string
+		text, v1Err = callGeminiV1BetaInline(ctx, a.client, route.BaseURL, route.APIKey, route.Model, item.Mime, item.Data, prompt)
+		if v1Err == nil && strings.TrimSpace(text) != "" {
+			ch := chPrefix + "Gemini原生(v1beta)"
+			saveCache(text, ch)
+			return text, ch, nil
+		}
+		log.Printf("[Media] Gemini v1beta %s 不可用 (%v)，尝试 OpenAI 兼容多模态格式 (model=%s)", kind, v1Err, route.Model)
+	}
+
+	// Tier 2: OpenAI 兼容多模态格式（非 Gemini 原生模型首选，或 Gemini 网关未开放 v1beta 时回退）
 	oaiText, oaiErr := callOpenAINativeMedia(ctx, a.client, route.BaseURL, route.APIKey, route.Model, kind, item.Mime, item.Data, prompt)
 	if oaiErr == nil && strings.TrimSpace(oaiText) != "" {
-		saveCache(oaiText, "OpenAI原生兼容")
-		return oaiText, "OpenAI原生兼容", nil
+		ch := chPrefix + "OpenAI原生兼容"
+		saveCache(oaiText, ch)
+		return oaiText, ch, nil
 	}
 
 	// Tier 3: 原生均失败时降级本地抽帧兜底
-	log.Printf("[Media] 原生 %s 渠道均失败 (v1beta=%v | openai=%v)，降级本地兜底", kind, v1Err, oaiErr)
+	log.Printf("[Media] 原生 %s 渠道均失败 (model=%s v1beta=%v | openai=%v)，降级本地兜底", kind, route.Model, v1Err, oaiErr)
 	if kind == "video" {
 		fbText, fbErr := a.AnalyzeVideo(ctx, item)
 		if fbErr == nil {
@@ -1178,9 +1219,15 @@ func (a *VisionFallbackAnalyzer) AnalyzeAudioCompare(ctx context.Context, entrie
 	if len(entries) == 0 {
 		return "", "", fmt.Errorf("未提供可对比的音频")
 	}
-	if !route.Capabilities.NativeAudio {
-		return "", "", fmt.Errorf("当前激活模型 %s 不支持原生多音频输入对比", route.Model)
+	origModel := route.Model
+	effRoute, supported, borrowed := a.resolveNativeMediaRoute("audio", route)
+	if !supported {
+		return "", "", fmt.Errorf("当前激活模型 %s 及备线均不支持原生多音频输入对比", origModel)
 	}
+	if borrowed {
+		log.Printf("[Media] A/B 对比听音：主线 %s 不支持原生音频，自动借用备线 %s", origModel, effRoute.Model)
+	}
+	route = effRoute
 	var labelDesc []string
 	for i, e := range entries {
 		labelDesc = append(labelDesc, fmt.Sprintf("第 %d 段音频=%s", i+1, e.Label))
@@ -1219,19 +1266,28 @@ func (a *VisionFallbackAnalyzer) AnalyzeAudioCompare(ctx context.Context, entrie
 		}
 		oaiParts = append(oaiParts, map[string]any{"type": "text", "text": fmt.Sprintf("【音频 %c：%s】", 'A'+i, e.Label)})
 		oaiParts = append(oaiParts, map[string]any{
-			"type": "input_audio",
+			"type":        "input_audio",
 			"input_audio": map[string]any{"data": b64, "format": shortFmt},
 		})
 	}
 	v1Parts = append(v1Parts, map[string]any{"text": prompt})
 
-	text, v1Err := callGeminiV1BetaParts(ctx, a.client, route.BaseURL, route.APIKey, route.Model, v1Parts)
-	if v1Err == nil && strings.TrimSpace(text) != "" {
-		return text, "Gemini原生多轨对比(v1beta)", nil
+	chPrefix := ""
+	if borrowed {
+		chPrefix = "备线"
+	}
+
+	var v1Err error
+	if isGeminiModel(route.Model) {
+		var text string
+		text, v1Err = callGeminiV1BetaParts(ctx, a.client, route.BaseURL, route.APIKey, route.Model, v1Parts)
+		if v1Err == nil && strings.TrimSpace(text) != "" {
+			return text, chPrefix + "Gemini原生多轨对比(v1beta)", nil
+		}
 	}
 	oaiText, oaiErr := callOpenAIParts(ctx, a.client, route.BaseURL, route.APIKey, route.Model, oaiParts)
 	if oaiErr == nil && strings.TrimSpace(oaiText) != "" {
-		return oaiText, "OpenAI原生多轨对比", nil
+		return oaiText, chPrefix + "OpenAI原生多轨对比", nil
 	}
 	return "", "对比失败", fmt.Errorf("v1beta=%v; openai=%v", v1Err, oaiErr)
 }

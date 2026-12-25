@@ -39,6 +39,21 @@ func TestOutboundSenderStreamContinuationAndSkip(t *testing.T) {
 		t.Fatalf("expected silent skip, skipped=%v err=%v texts=%v", skipped, err, tr.texts)
 	}
 
+	// 1b. 上游偶发把思考链连同 [SKIP] 吐进正文时也必须静默吞掉
+	skipped, err = s.SendReply(context.Background(), SendParams{
+		ChatID:    "G",
+		Mode:      "group",
+		RawAnswer: "临雀说的这是在接上面池宇健问的。没有叫幽夜，是临雀在和池宇健聊，直接 `[SKIP]` 吧。[SKIP]",
+	})
+	if err != nil || !skipped || len(tr.texts) != 0 {
+		t.Fatalf("expected leaked-thought skip suppressed, skipped=%v err=%v texts=%v", skipped, err, tr.texts)
+	}
+
+	// 1c. <think> 思考块应被剥离
+	if got := CleanVisibleReply("<think>先想想怎么说</think>哼，本魅魔才不告诉你呢"); got != "哼，本魅魔才不告诉你呢" {
+		t.Fatalf("expected <think> stripped, got %q", got)
+	}
+
 	// 2. 流式首句已发，只续发尾段与最多 1 张表情包
 	_, err = s.SendReply(context.Background(), SendParams{
 		ChatID:         "G",

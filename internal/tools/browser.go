@@ -27,8 +27,10 @@ const (
 	browserMinAvailMemMB       = 320.0
 	browserEmergencyAvailMemMB = 200.0
 	browserMaxRSSMB            = 850.0
-	browserIdleTimeout         = 180 * time.Second
+	browserIdleTimeout         = 300 * time.Second
 	browserMaxShotsKept        = 20
+	browserDefaultMaxChars     = 4500
+	browserHardMaxChars        = 12000
 	browserViewportW           = 1280
 	browserViewportH           = 800
 	browserMobileViewportW     = 390
@@ -182,11 +184,14 @@ type browserScrollInfo struct {
 }
 
 type browserSnapshot struct {
-	URL      string            `json:"url"`
-	Title    string            `json:"title"`
-	Scroll   browserScrollInfo `json:"scroll"`
-	Text     string            `json:"text"`
-	Elements []browserElement  `json:"elements"`
+	URL        string            `json:"url"`
+	Title      string            `json:"title"`
+	Scroll     browserScrollInfo `json:"scroll"`
+	Text       string            `json:"text"`
+	TextOffset int               `json:"textOffset"`
+	TextEnd    int               `json:"textEnd"`
+	TextTotal  int               `json:"textTotal"`
+	Elements   []browserElement  `json:"elements"`
 }
 
 type browserTargetPos struct {
@@ -629,9 +634,10 @@ func (b *BrowserController) waitPageReadyLocked(ctx context.Context, maxWait tim
 	}
 }
 
-func buildSnapshotJS(maxChars, maxEls int) string {
+func buildSnapshotJS(maxChars, textOffset, maxEls int) string {
 	return fmt.Sprintf(`(() => {
   const MAX_TEXT = %d;
+  const TEXT_OFFSET = Math.max(0, %d);
   const MAX_ELS = %d;
   const isVisible = (el) => {
     if (!el || !el.getBoundingClientRect) return false;
@@ -671,7 +677,11 @@ func buildSnapshotJS(maxChars, maxEls int) string {
     ref += 1;
   }
   const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
-  const cleanedText = rawText.replace(/\r/g, '').split('\n').map(l => l.trim()).filter(Boolean).join('\n').slice(0, MAX_TEXT);
+  const fullText = rawText.replace(/\r/g, '').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
+  const textTotal = fullText.length;
+  const start = Math.min(TEXT_OFFSET, textTotal);
+  const cleanedText = fullText.slice(start, start + MAX_TEXT);
+  const textEnd = start + cleanedText.length;
   const docEl = document.documentElement || document.body;
   const scrollY = Math.round(window.scrollY || 0);
   const viewH = Math.round(window.innerHeight || %d);
@@ -681,20 +691,26 @@ func buildSnapshotJS(maxChars, maxEls int) string {
     title: (document.title || '').trim(),
     scroll: { y: scrollY, viewport: viewH, total: totalH },
     text: cleanedText,
+    textOffset: start,
+    textEnd: textEnd,
+    textTotal: textTotal,
     elements,
   };
-})()`, maxChars, maxEls, browserViewportH)
+})()`, maxChars, textOffset, maxEls, browserViewportH)
 }
 
-func (b *BrowserController) snapshotLocked(ctx context.Context, maxChars int) (browserSnapshot, error) {
+func (b *BrowserController) snapshotLocked(ctx context.Context, maxChars, textOffset int) (browserSnapshot, error) {
 	if maxChars <= 0 {
-		maxChars = 2600
+		maxChars = browserDefaultMaxChars
 	}
-	if maxChars > 6000 {
-		maxChars = 6000
+	if maxChars > browserHardMaxChars {
+		maxChars = browserHardMaxChars
+	}
+	if textOffset < 0 {
+		textOffset = 0
 	}
 	var snap browserSnapshot
-	if err := b.evalJSONLocked(ctx, buildSnapshotJS(maxChars, 55), &snap); err != nil {
+	if err := b.evalJSONLocked(ctx, buildSnapshotJS(maxChars, textOffset, 55), &snap); err != nil {
 		return snap, err
 	}
 	// 防护：跳转后若意外落入本机/内网页面，立即拦截并退出到空白页
@@ -723,7 +739,24 @@ func formatBrowserSnapshot(snap browserSnapshot) string {
 		if pct > 100 {
 			pct = 100
 		}
-		fmt.Fprintf(&sb, "【滚动】%d/%d px（已看约 %d%%）\n", snap.Scroll.Y, snap.Scroll.Total, pct)
+		fmt.Fprintf(&sb, "【滚动】%d/%d px（视口位置约 %d%%）\n", snap.Scroll.Y, snap.Scroll.Total, pct)
+	}
+	if snap.TextTotal > 0 {
+		startDisp := snap.TextOffset + 1
+		if snap.TextEnd <= snap.TextOffset {
+			startDisp = snap.TextOffset
+		}
+		readPct := int(float64(snap.TextEnd) / float64(snap.TextTotal) * 100)
+		if readPct > 100 {
+			readPct = 100
+		}
+		if snap.TextEnd < snap.TextTotal {
+			fmt.Fprintf(&sb, "【正文进度】第 %d~%d / 共 %d 字（已读 %d%%；未读完！续读后文请直接调 open_webpage(action=\"snapshot\", text_offset=%d, max_chars=8000)，不要只靠 scroll 盲滚）\n",
+				startDisp, snap.TextEnd, snap.TextTotal, readPct, snap.TextEnd)
+		} else {
+			fmt.Fprintf(&sb, "【正文进度】第 %d~%d / 共 %d 字（已读完全文 100%%）\n",
+				startDisp, snap.TextEnd, snap.TextTotal)
+		}
 	}
 	if snap.Text != "" {
 		sb.WriteString("【可见正文】\n")
@@ -752,6 +785,11 @@ func formatBrowserSnapshot(snap browserSnapshot) string {
 
 // Open 打开指定公网 URL 并返回页面快照；支持 mobile 手机视口/UA（移动端短链默认自动启用），导航超时自动 stopLoading 降级抓快照而非直接杀进程。
 func (b *BrowserController) Open(ctx context.Context, targetURL string, mobile *bool) (browserSnapshot, error) {
+	return b.OpenWithLimit(ctx, targetURL, mobile, 0)
+}
+
+// OpenWithLimit 打开指定公网 URL 并按 maxChars 截取正文快照（<=0 使用默认值）。
+func (b *BrowserController) OpenWithLimit(ctx context.Context, targetURL string, mobile *bool, maxChars int) (browserSnapshot, error) {
 	targetURL = strings.TrimSpace(targetURL)
 	if !strings.HasPrefix(strings.ToLower(targetURL), "http://") && !strings.HasPrefix(strings.ToLower(targetURL), "https://") {
 		targetURL = "https://" + targetURL
@@ -784,7 +822,7 @@ func (b *BrowserController) Open(ctx context.Context, targetURL string, mobile *
 	if err := b.checkMemoryGuardLocked(false); err != nil {
 		return browserSnapshot{}, err
 	}
-	snap, err := b.snapshotLocked(ctx, 2600)
+	snap, err := b.snapshotLocked(ctx, maxChars, 0)
 	if err != nil && navTimedOut {
 		b.closeLocked("nav_timeout_unrecoverable")
 		return browserSnapshot{}, fmt.Errorf("目标页面加载超时且无响应（可能存在强反爬/登录墙或网络不通）")
@@ -792,8 +830,8 @@ func (b *BrowserController) Open(ctx context.Context, targetURL string, mobile *
 	return snap, err
 }
 
-// Snapshot 抓取当前页面快照。
-func (b *BrowserController) Snapshot(ctx context.Context, maxChars int) (browserSnapshot, error) {
+// Snapshot 抓取当前页面快照，支持 textOffset 分页续读长网页正文。
+func (b *BrowserController) Snapshot(ctx context.Context, maxChars, textOffset int) (browserSnapshot, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.isRunningLocked() {
@@ -802,7 +840,7 @@ func (b *BrowserController) Snapshot(ctx context.Context, maxChars int) (browser
 	if err := b.checkMemoryGuardLocked(false); err != nil {
 		return browserSnapshot{}, err
 	}
-	return b.snapshotLocked(ctx, maxChars)
+	return b.snapshotLocked(ctx, maxChars, textOffset)
 }
 
 func buildLocateExpr(ref int, selector string) string {
@@ -814,7 +852,11 @@ func buildLocateExpr(ref int, selector string) string {
 }
 
 // Click 点击指定 ref 或 CSS selector 元素并返回新快照。
-func (b *BrowserController) Click(ctx context.Context, ref int, selector string) (browserSnapshot, error) {
+func (b *BrowserController) Click(ctx context.Context, ref int, selector string, maxChars ...int) (browserSnapshot, error) {
+	limit := 0
+	if len(maxChars) > 0 {
+		limit = maxChars[0]
+	}
 	if ref <= 0 && strings.TrimSpace(selector) == "" {
 		return browserSnapshot{}, fmt.Errorf("请提供元素编号 ref（来自页面快照）或 CSS selector")
 	}
@@ -862,7 +904,7 @@ func (b *BrowserController) Click(ctx context.Context, ref int, selector string)
 	if err := b.checkMemoryGuardLocked(false); err != nil {
 		return browserSnapshot{}, err
 	}
-	return b.snapshotLocked(ctx, 2600)
+	return b.snapshotLocked(ctx, limit, 0)
 }
 
 // TypeText 向指定输入框填入文本，可选清空与回车提交。
@@ -922,11 +964,18 @@ func (b *BrowserController) TypeText(ctx context.Context, ref int, selector, tex
 	} else {
 		time.Sleep(250 * time.Millisecond)
 	}
-	return b.snapshotLocked(ctx, 2600)
+	return b.snapshotLocked(ctx, 0, 0)
 }
 
 // Scroll 滚动当前网页（down/up/top/bottom）并返回新快照。
-func (b *BrowserController) Scroll(ctx context.Context, direction string, amount int) (browserSnapshot, error) {
+func (b *BrowserController) Scroll(ctx context.Context, direction string, amount int, opts ...int) (browserSnapshot, error) {
+	maxChars, textOffset := 0, 0
+	if len(opts) > 0 {
+		maxChars = opts[0]
+	}
+	if len(opts) > 1 {
+		textOffset = opts[1]
+	}
 	if amount <= 0 {
 		amount = 600
 	}
@@ -956,7 +1005,7 @@ func (b *BrowserController) Scroll(ctx context.Context, direction string, amount
 		return browserSnapshot{}, err
 	}
 	time.Sleep(350 * time.Millisecond)
-	return b.snapshotLocked(ctx, 2600)
+	return b.snapshotLocked(ctx, maxChars, textOffset)
 }
 
 // Back 后退到上一页并返回快照。
@@ -972,7 +1021,7 @@ func (b *BrowserController) Back(ctx context.Context) (browserSnapshot, error) {
 	_ = b.evalJSONLocked(ctx, "window.history.back()", nil)
 	time.Sleep(500 * time.Millisecond)
 	b.waitPageReadyLocked(ctx, 6*time.Second)
-	return b.snapshotLocked(ctx, 2600)
+	return b.snapshotLocked(ctx, 0, 0)
 }
 
 // Screenshot 截取当前页面画面并保存为压缩 JPEG 到 output/browser_shots/。
@@ -1694,14 +1743,14 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 	ctrl := NewBrowserController(deps.ProjectRoot)
 	reg.Register(Spec{
 		Name:        "open_webpage",
-		Description: "打开公网网页或操作无头浏览器：默认 action=fetch 轻量极速直抓正文（零内存开销）；遇到动态渲染/反爬/需要点击填表/截网页图时，传 action=open/snapshot/click/type/scroll/back/screenshot/status/close 按需启停无头浏览器（空闲 180s 自动销毁防 OOM）。",
+		Description: "打开公网网页或操作无头浏览器：默认 action=fetch 轻量极速直抓正文（零内存开销）；遇到动态渲染/反爬/需要点击填表/截网页图时，传 action=open/snapshot/click/type/scroll/back/screenshot/status/close 按需启停无头浏览器（空闲 300s 自动销毁防 OOM）。长网页读全文请传较大 max_chars（默认 4500，上限 12000）或用 action=snapshot 配合 text_offset 分页续读，不要只靠 scroll 盲滚。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type":        "string",
 					"enum":        []string{"fetch", "open", "snapshot", "click", "type", "scroll", "back", "screenshot", "status", "close"},
-					"description": "动作：fetch(默认，轻量快速提取正文)、open(无头浏览器打开动态页)、snapshot(刷新页面与元素编号)、click(点击)、type(填字)、scroll(滚动)、back(后退)、screenshot(截网页图)、status(查浏览器状态内存)、close(关闭释放内存)",
+					"description": "动作：fetch(默认，轻量快速提取正文)、open(无头浏览器打开动态页)、snapshot(刷新页面与元素编号，支持 text_offset 分页续读长正文)、click(点击)、type(填字)、scroll(滚动加载或移视口)、back(后退)、screenshot(截网页图)、status(查浏览器状态内存)、close(关闭释放内存)",
 				},
 				"url":          map[string]any{"type": "string", "description": "action=fetch/open 时必填：目标公网 http/https 网址"},
 				"mobile":       map[string]any{"type": "boolean", "description": "action=open 时可选：是否使用手机端 UA 与视口（短链默认自动开启）"},
@@ -1714,7 +1763,8 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 				"amount":       map[string]any{"type": "integer", "description": "action=scroll 滚动像素，默认 600"},
 				"full_page":    map[string]any{"type": "boolean", "description": "action=screenshot 时是否截整页，默认 false"},
 				"send_to_chat": map[string]any{"type": "boolean", "description": "action=screenshot 时是否直接把截图发回当前聊天，默认 false"},
-				"max_chars":    map[string]any{"type": "integer", "description": "action=snapshot 时正文最大字数，默认 2600"},
+				"max_chars":    map[string]any{"type": "integer", "description": "open/click/snapshot/scroll 时正文最大字数，默认 4500，最高 12000（长套卷/长文档可直接传 8000~12000）"},
+				"text_offset":  map[string]any{"type": "integer", "description": "action=snapshot/scroll 时正文起始字符偏移（默认 0），用于分页续读超出 max_chars 的长网页后文"},
 			},
 		},
 		Handler: func(ctx context.Context, tc ToolContext, rawArgs string) ToolResult {
@@ -1732,6 +1782,7 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 				FullPage   bool            `json:"full_page"`
 				SendToChat bool            `json:"send_to_chat"`
 				MaxChars   int             `json:"max_chars"`
+				TextOffset int             `json:"text_offset"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
 			act := strings.ToLower(strings.TrimSpace(args.Action))
@@ -1759,21 +1810,21 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 				if strings.TrimSpace(args.URL) == "" {
 					return ToolResult{Success: false, Error: "missing_url", Content: "缺少要打开的网址 url"}
 				}
-				snap, err := ctrl.Open(ctx, args.URL, args.Mobile)
+				snap, err := ctrl.OpenWithLimit(ctx, args.URL, args.Mobile, args.MaxChars)
 				if err != nil {
 					return ToolResult{Success: false, Error: err.Error(), Content: "打开网页失败：" + err.Error()}
 				}
 				return ToolResult{Success: true, Content: formatBrowserSnapshot(snap)}
 
 			case "snapshot":
-				snap, err := ctrl.Snapshot(ctx, args.MaxChars)
+				snap, err := ctrl.Snapshot(ctx, args.MaxChars, args.TextOffset)
 				if err != nil {
 					return ToolResult{Success: false, Error: err.Error(), Content: "抓取页面快照失败：" + err.Error()}
 				}
 				return ToolResult{Success: true, Content: formatBrowserSnapshot(snap)}
 
 			case "click":
-				snap, err := ctrl.Click(ctx, ref, args.Selector)
+				snap, err := ctrl.Click(ctx, ref, args.Selector, args.MaxChars)
 				if err != nil {
 					return ToolResult{Success: false, Error: err.Error(), Content: "点击元素失败：" + err.Error()}
 				}
@@ -1787,7 +1838,7 @@ func RegisterBrowserTools(reg *Registry, deps ActionDeps) *BrowserController {
 				return ToolResult{Success: true, Content: formatBrowserSnapshot(snap)}
 
 			case "scroll":
-				snap, err := ctrl.Scroll(ctx, args.Direction, args.Amount)
+				snap, err := ctrl.Scroll(ctx, args.Direction, args.Amount, args.MaxChars, args.TextOffset)
 				if err != nil {
 					return ToolResult{Success: false, Error: err.Error(), Content: "滚动网页失败：" + err.Error()}
 				}

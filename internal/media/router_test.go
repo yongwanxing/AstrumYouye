@@ -180,3 +180,119 @@ func TestAnalyzeMediaThreeTierChannelRouting(t *testing.T) {
 		t.Fatalf("expected non-native audio fallback, got ch=%q err=%v", ch4, err)
 	}
 }
+
+func TestDualCoreMediaBorrowingAndSkipV1BetaForNonGemini(t *testing.T) {
+	var v1betaHits atomic.Int32
+	var openaiHits atomic.Int32
+	var lastV1Model atomic.Value
+	var lastOAIModel atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/v1beta/models/") {
+			v1betaHits.Add(1)
+			rest := strings.TrimPrefix(r.URL.Path, "/v1beta/models/")
+			if idx := strings.Index(rest, ":"); idx > 0 {
+				lastV1Model.Store(rest[:idx])
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{
+					{"content": map[string]any{
+						"parts": []map[string]any{{"text": "备线Gemini原生听音/看视频结论"}},
+					}},
+				},
+			})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			openaiHits.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if m, ok := body["model"].(string); ok {
+				lastOAIModel.Store(m)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": "OpenAI原生音频结论"}},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.API.LLMBaseURL = srv.URL + "/v1"
+	cfg.API.LLMAPIKey = "sk-main"
+	cfg.API.BackupBaseURL = srv.URL + "/v1"
+	cfg.API.BackupAPIKey = "sk-backup"
+	cfg.Model.LLM = "gpt-6.3-astra"
+	cfg.Model.LLMNativeVisionEnabled = true
+	cfg.Model.LLMNativeMediaEnabled = false
+	cfg.Model.Backup = "gemini-4-hydrogen-xhigh"
+	cfg.Model.BackupNativeVisionEnabled = true
+	cfg.Model.BackupNativeMediaEnabled = true
+
+	// 1. NativeMediaRoute 双核分工断言
+	visRoute, ok := cfg.NativeMediaRoute("vision")
+	if !ok || visRoute.Model != "gpt-6.3-astra" {
+		t.Fatalf("expected vision -> gpt-6.3-astra, got ok=%v model=%q", ok, visRoute.Model)
+	}
+	audRoute, ok := cfg.NativeMediaRoute("audio")
+	if !ok || audRoute.Model != "gemini-4-hydrogen-xhigh" {
+		t.Fatalf("expected audio -> gemini-4-hydrogen-xhigh, got ok=%v model=%q", ok, audRoute.Model)
+	}
+	vidRoute, ok := cfg.NativeMediaRoute("video")
+	if !ok || vidRoute.Model != "gemini-4-hydrogen-xhigh" {
+		t.Fatalf("expected video -> gemini-4-hydrogen-xhigh, got ok=%v model=%q", ok, vidRoute.Model)
+	}
+
+	// 2. 传入主线 (gpt-6.3-astra, NativeAudio=false, NativeVideo=false)，应自动借用备线 Gemini v1beta
+	primary, _ := cfg.PrimaryAndBackupRoutes()
+	an := NewVisionFallbackAnalyzer(cfg)
+
+	txtA, chA, err := an.AnalyzeMediaWithQuestion(context.Background(), MediaItem{Kind: "audio", Mime: "audio/mp3", Data: []byte("song-1")}, primary, "尾音有没有延迟")
+	if err != nil || chA != "备线Gemini原生(v1beta)" || !strings.Contains(txtA, "Gemini") {
+		t.Fatalf("expected borrowed backup audio via v1beta, got txt=%q ch=%q err=%v", txtA, chA, err)
+	}
+	if m, _ := lastV1Model.Load().(string); m != "gemini-4-hydrogen-xhigh" {
+		t.Fatalf("expected v1beta model gemini-4-hydrogen-xhigh, got %q", m)
+	}
+
+	txtV, chV, err := an.AnalyzeMediaWithQuestion(context.Background(), MediaItem{Kind: "video", Mime: "video/mp4", Data: []byte("clip-1")}, primary, "画面和配乐如何")
+	if err != nil || chV != "备线Gemini原生(v1beta)" || !strings.Contains(txtV, "Gemini") {
+		t.Fatalf("expected borrowed backup video via v1beta, got txt=%q ch=%q err=%v", txtV, chV, err)
+	}
+
+	// 3. A/B 双轨对比听音也应自动借用备线 Gemini
+	txtCmp, chCmp, err := an.AnalyzeAudioCompare(context.Background(), []AudioCompareEntry{
+		{Label: "A", Mime: "audio/mp3", Data: []byte("a1")},
+		{Label: "B", Mime: "audio/mp3", Data: []byte("b1")},
+	}, primary, "哪一版人声更清亮")
+	if err != nil || chCmp != "备线Gemini原生多轨对比(v1beta)" || !strings.Contains(txtCmp, "Gemini") {
+		t.Fatalf("expected borrowed backup A/B compare, got txt=%q ch=%q err=%v", txtCmp, chCmp, err)
+	}
+
+	// 4. 非 Gemini 原生模型（如直接给 gpt 开了 NativeAudio）应跳过 v1beta，直连 OpenAI 兼容端点
+	beforeV1 := v1betaHits.Load()
+	gptAudioRoute := config.ModelRoute{
+		Profile: "main",
+		Model:   "gpt-6.3-astra",
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-main",
+		Capabilities: config.ModelCapabilities{
+			NativeVision: true,
+			NativeAudio:  true,
+		},
+	}
+	txtGpt, chGpt, err := an.AnalyzeMediaWithQuestion(context.Background(), MediaItem{Kind: "audio", Mime: "audio/mp3", Data: []byte("voice-gpt")}, gptAudioRoute, "")
+	if err != nil || chGpt != "OpenAI原生兼容" || !strings.Contains(txtGpt, "OpenAI") {
+		t.Fatalf("expected non-gemini native audio to go straight to OpenAI, got txt=%q ch=%q err=%v", txtGpt, chGpt, err)
+	}
+	if v1betaHits.Load() != beforeV1 {
+		t.Fatalf("expected non-gemini model to skip v1beta, hits grew from %d to %d", beforeV1, v1betaHits.Load())
+	}
+	if m, _ := lastOAIModel.Load().(string); m != "gpt-6.3-astra" || openaiHits.Load() != 1 {
+		t.Fatalf("expected openai model gpt-6.3-astra hit=1, got model=%q hits=%d", m, openaiHits.Load())
+	}
+}

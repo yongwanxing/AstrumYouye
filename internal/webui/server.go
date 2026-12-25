@@ -187,6 +187,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/sandbox/chat", s.requireAuth(s.handleSandboxSend))
 	s.mux.HandleFunc("/api/maid/tasks", s.requireAuth(s.handleMaidTasks))
 	s.mux.HandleFunc("/api/maid/delegate", s.requireAuth(s.handleMaidDelegate))
+	s.mux.HandleFunc("/api/maid/cancel", s.requireAuth(s.handleMaidCancel))
+	s.mux.HandleFunc("/api/maid/resume", s.requireAuth(s.handleMaidResume))
+	s.mux.HandleFunc("/api/maid/detail", s.requireAuth(s.handleMaidDetail))
 	s.mux.HandleFunc("/api/diaries", s.requireAuth(s.handleDiaries))
 	s.mux.HandleFunc("/api/profiles", s.requireAuth(s.handleProfiles))
 	s.mux.HandleFunc("/api/profiles/persona_upload", s.requireAuth(s.handlePersonaUpload))
@@ -974,6 +977,76 @@ func (s *Server) handleMaidDelegate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task_id": id, "duplicate": dup})
+}
+
+func (s *Server) handleMaidCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if s.deps.Maid == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "maid harness unavailable"})
+		return
+	}
+	if s.deps.NoNapCat {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "纯沙盒模式下禁止操作真实宿主小女仆进程"})
+		return
+	}
+	var req struct {
+		TaskID string `json:"task_id"`
+	}
+	_ = readJSONBody(r, &req)
+	canceled, err := s.deps.Maid.Cancel(req.TaskID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": canceled})
+}
+
+func (s *Server) handleMaidResume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if s.deps.Maid == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "maid harness unavailable"})
+		return
+	}
+	if s.deps.NoNapCat {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "纯沙盒模式下禁止向宿主派发真实小女仆任务"})
+		return
+	}
+	var req struct {
+		TaskID string `json:"task_id"`
+		Goal   string `json:"goal"`
+		ChatID string `json:"chat_id"`
+		Mode   string `json:"mode"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	newID, sid, err := s.deps.Maid.Resume(req.TaskID, req.ChatID, req.Mode, req.Goal)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task_id": newID, "session_id": sid})
+}
+
+func (s *Server) handleMaidDetail(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Maid == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "maid harness unavailable"})
+		return
+	}
+	tid := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	detail, err := s.deps.Maid.ReadTaskDetail(tid)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task": detail})
 }
 
 func (s *Server) handleDiaries(w http.ResponseWriter, r *http.Request) {

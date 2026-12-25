@@ -13,9 +13,10 @@ import (
 
 var (
 	layoutTagRe       = regexp.MustCompile(`(?is)<\s*layout\s*>.*?</\s*layout\s*>`)
+	thinkTagRe        = regexp.MustCompile(`(?is)<\s*(?:think|thought|reasoning)\s*>.*?</\s*(?:think|thought|reasoning)\s*>`)
 	layoutBracketRe   = regexp.MustCompile(`(?is)[\[［【]\s*layout\s*[\]］】].*?[\[［【]\s*/\s*layout\s*[\]］】]`)
 	fullwidthMemeRe   = regexp.MustCompile(`(?s)[【［〔]\s*(?i:meme)\s*[:：]\s*(.+?)\s*[】］〕]`)
-	skipReplyRe       = regexp.MustCompile(`(?i)^\s*\W{0,3}\s*(?:<\s*skip\s*/?\s*>|[\[［【〔]\s*skip\s*[\]］】〕])`)
+	skipReplyRe       = regexp.MustCompile(`(?i)(?:<\s*skip\s*/?\s*>|[\[［【〔]\s*skip\s*[\]］】〕])`)
 	memeSplitRe       = regexp.MustCompile(`(?s)(\[MEME:.*?\])`)
 	memeFullRe        = regexp.MustCompile(`(?s)^\[MEME:(.+?)\]$`)
 )
@@ -27,14 +28,17 @@ func NormalizeReplyMarkup(raw string) string {
 	return s
 }
 
-// CleanVisibleReply 剥离 <layout> 内部思考块、归一化全角表情包标签并规整空白。
+// CleanVisibleReply 剥离 <layout>/<think> 内部思考块、归一化全角表情包标签并规整空白。
 func CleanVisibleReply(raw string) string {
 	s := NormalizeReplyMarkup(raw)
 	s = layoutTagRe.ReplaceAllString(s, "")
+	s = thinkTagRe.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.TrimSpace(s)
 }
 
+// IsSkipReply 判定回复是否包含 [SKIP]/<skip> 静默控制符（无论位于句首、句尾或夹带在泄露的内心独白里），
+// 一律静默吞掉，绝不把带 [SKIP] 的思考链广播到群里。
 func IsSkipReply(text string) bool {
 	t := strings.TrimSpace(text)
 	if t == "" {

@@ -26,26 +26,42 @@ const (
 )
 
 type runnerConfig struct {
-	Root        string
-	TasksDir    string
-	WorkRoot    string
-	LogFile     string
-	NodeBin     string
-	NodeVer     string
-	NodeHasMain bool
-	DSHBin      string
-	DSHHome     string
-	Profile     string
-	APIKey      string
-	PollEvery   time.Duration
-	DefaultWait time.Duration
+	Root           string
+	TasksDir       string
+	WorkRoot       string
+	LogFile        string
+	NodeBin        string
+	NodeVer        string
+	NodeHasMain    bool
+	DSHBin         string
+	DSHHome        string
+	TmpDir         string
+	Profile        string
+	PermissionMode string
+	APIKey         string
+	PollEvery      time.Duration
+	DefaultWait    time.Duration
 }
 
 type taskRequest struct {
-	TaskID    string `json:"task_id"`
-	Goal      string `json:"goal"`
-	SessionID string `json:"session_id"`
-	TimeoutS  int    `json:"timeout_s"`
+	TaskID     string `json:"task_id"`
+	Goal       string `json:"goal"`
+	SessionID  string `json:"session_id"`
+	WorkDir    string `json:"workdir"`
+	ResumeFrom string `json:"resume_from"`
+	TimeoutS   int    `json:"timeout_s"`
+}
+
+type taskProgress struct {
+	Status    string   `json:"status"`
+	TaskID    string   `json:"task_id"`
+	SessionID string   `json:"session_id,omitempty"`
+	WorkDir   string   `json:"workdir,omitempty"`
+	Steps     int      `json:"steps"`
+	LastTool  string   `json:"last_tool,omitempty"`
+	Tools     []string `json:"tools,omitempty"`
+	Elapsed   float64  `json:"elapsed"`
+	UpdatedAt string   `json:"updated_at"`
 }
 
 type taskResult struct {
@@ -53,6 +69,7 @@ type taskResult struct {
 	Result     string   `json:"result"`
 	Detail     string   `json:"detail"`
 	SessionID  string   `json:"session_id"`
+	WorkDir    string   `json:"workdir,omitempty"`
 	TaskID     string   `json:"task_id"`
 	Steps      int      `json:"steps"`
 	Tools      []string `json:"tools"`
@@ -68,8 +85,8 @@ func main() {
 
 	cfg := resolveConfig(*rootFlag)
 	if *printEnv {
-		fmt.Printf("ROOT=%s\nTASKS=%s\nWORKSPACE=%s\nNODE_BIN=%s (%s, import.meta.main=%v)\nDSH_BIN=%s\nDSH_HOME=%s\nPROFILE=%s\nAPI_KEY_SET=%v\n",
-			cfg.Root, cfg.TasksDir, cfg.WorkRoot, cfg.NodeBin, cfg.NodeVer, cfg.NodeHasMain, cfg.DSHBin, cfg.DSHHome, cfg.Profile, cfg.APIKey != "")
+		fmt.Printf("ROOT=%s\nTASKS=%s\nWORKSPACE=%s\nNODE_BIN=%s (%s, import.meta.main=%v)\nDSH_BIN=%s\nDSH_HOME=%s\nTMPDIR=%s\nPROFILE=%s\nPERMISSION_MODE=%s\nAPI_KEY_SET=%v\n",
+			cfg.Root, cfg.TasksDir, cfg.WorkRoot, cfg.NodeBin, cfg.NodeVer, cfg.NodeHasMain, cfg.DSHBin, cfg.DSHHome, cfg.TmpDir, cfg.Profile, cfg.PermissionMode, cfg.APIKey != "")
 		return
 	}
 
@@ -77,8 +94,8 @@ func main() {
 	_ = os.MkdirAll(cfg.WorkRoot, 0o755)
 	_ = os.MkdirAll(filepath.Dir(cfg.LogFile), 0o755)
 
-	logf(cfg.LogFile, "AstrumMaidRunner 启动 | root=%s tasks=%s node=%s(%s,main=%v) dsh=%s home=%s profile=%s key=%v",
-		cfg.Root, cfg.TasksDir, cfg.NodeBin, cfg.NodeVer, cfg.NodeHasMain, cfg.DSHBin, cfg.DSHHome, cfg.Profile, cfg.APIKey != "")
+	logf(cfg.LogFile, "AstrumMaidRunner 启动 | root=%s tasks=%s node=%s(%s,main=%v) dsh=%s home=%s profile=%s perm=%s env_key=%v",
+		cfg.Root, cfg.TasksDir, cfg.NodeBin, cfg.NodeVer, cfg.NodeHasMain, cfg.DSHBin, cfg.DSHHome, cfg.Profile, cfg.PermissionMode, cfg.APIKey != "")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -131,6 +148,7 @@ func resolveConfig(rootFlag string) runnerConfig {
 
 	dshHome := firstExistingDir(
 		strings.TrimSpace(os.Getenv("YUKI_DSH_HOME")),
+		"/root/dsh/home",
 		filepath.Join(root, "deploy", "dsh-home"),
 		"/root/Yuki-Chan-Bot/deploy/dsh-home",
 	)
@@ -142,6 +160,7 @@ func resolveConfig(rootFlag string) runnerConfig {
 
 	dshBin := firstExistingFile(
 		strings.TrimSpace(os.Getenv("YUKI_DSH_BIN")),
+		"/root/dsh/node_modules/.bin/dsh",
 		filepath.Join(root, "deploy", "dsh-runtime", "node_modules", ".bin", "dsh"),
 		"/root/Yuki-Chan-Bot/deploy/dsh-runtime/node_modules/.bin/dsh",
 	)
@@ -157,30 +176,46 @@ func resolveConfig(rootFlag string) runnerConfig {
 	if profile == "" {
 		profile = "yuki-maid"
 	}
-	// 如果目标 DSH_HOME 下不存在对应 profile 目录或配置，降级为空（使用默认 profile）
 	if profile != "" && dshHome != "" {
 		pDir := filepath.Join(dshHome, "profiles", profile)
 		if _, err := os.Stat(pDir); err != nil {
-			profile = ""
+			profile = "headless"
 		}
+	}
+
+	permMode := strings.TrimSpace(os.Getenv("YUKI_MAID_PERMISSION_MODE"))
+	if permMode == "" {
+		permMode = "workspace-write"
+	}
+	tmpDir := strings.TrimSpace(os.Getenv("TMPDIR"))
+	if tmpDir == "" && dshHome != "" {
+		tmpDir = filepath.Join(dshHome, "tmp")
 	}
 
 	nodeBin, nodeVer, nodeHasMain := resolveNodeBin()
 
+	apiKey := ""
+	hasCredFile := dshHome != "" && fileExists(filepath.Join(dshHome, ".credentials.yaml"))
+	if !hasCredFile || strings.TrimSpace(os.Getenv("YUKI_FORCE_API_KEY")) == "1" {
+		apiKey = readAPIKey(dshHome, root)
+	}
+
 	return runnerConfig{
-		Root:        root,
-		TasksDir:    filepath.Join(root, "tasks", "dsh"),
-		WorkRoot:    filepath.Join(root, "workspace"),
-		LogFile:     filepath.Join(root, "logs", "maid_runner.log"),
-		NodeBin:     nodeBin,
-		NodeVer:     nodeVer,
-		NodeHasMain: nodeHasMain,
-		DSHBin:      dshBin,
-		DSHHome:     dshHome,
-		Profile:     profile,
-		APIKey:      readAPIKey(dshHome, root),
-		PollEvery:   2 * time.Second,
-		DefaultWait: time.Duration(defaultTimeoutSec) * time.Second,
+		Root:           root,
+		TasksDir:       filepath.Join(root, "tasks", "dsh"),
+		WorkRoot:       filepath.Join(root, "workspace"),
+		LogFile:        filepath.Join(root, "logs", "maid_runner.log"),
+		NodeBin:        nodeBin,
+		NodeVer:        nodeVer,
+		NodeHasMain:    nodeHasMain,
+		DSHBin:         dshBin,
+		DSHHome:        dshHome,
+		TmpDir:         tmpDir,
+		Profile:        profile,
+		PermissionMode: permMode,
+		APIKey:         apiKey,
+		PollEvery:      2 * time.Second,
+		DefaultWait:    time.Duration(defaultTimeoutSec) * time.Second,
 	}
 }
 
@@ -208,11 +243,17 @@ func resolveNodeBin() (bin, ver string, hasMain bool) {
 	if envNode := strings.TrimSpace(os.Getenv("YUKI_NODE_BIN")); envNode != "" {
 		add(envNode)
 	}
+	for _, preferred := range []string{
+		"/root/.local/node24/bin/node",
+	} {
+		add(preferred)
+	}
 	if p, err := exec.LookPath("node"); err == nil {
 		add(p)
 	}
 	home, _ := os.UserHomeDir()
 	globs := []string{
+		"/root/.local/node*/bin/node",
 		"/root/.nvm/versions/node/*/bin/node",
 		"/root/.fnm/node-versions/*/installation/bin/node",
 		"/root/.local/share/fnm/node-versions/*/installation/bin/node",
@@ -282,6 +323,14 @@ func firstExistingDir(paths ...string) string {
 		}
 	}
 	return ""
+}
+
+func fileExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
 }
 
 func firstExistingFile(paths ...string) string {
@@ -414,17 +463,43 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 	started := time.Now()
 	goal := strings.TrimSpace(req.Goal)
 	resPath := filepath.Join(taskDir, "result.json")
+	statusPath := filepath.Join(taskDir, "status.json")
 	eventsPath := filepath.Join(taskDir, "events.jsonl")
 	stderrPath := filepath.Join(taskDir, "stderr.log")
 
+	workdir := strings.TrimSpace(req.WorkDir)
+	if workdir == "" {
+		workdir = cfg.WorkRoot
+	}
+	_ = os.MkdirAll(workdir, 0o755)
+
 	var (
-		sessionID string
+		sessionID = strings.TrimSpace(req.SessionID)
 		steps     int
 		toolsUsed []string
 		lastTexts []string
 		lastTool  string
 		finalText string
 	)
+
+	writeProgress := func(st string) {
+		tailTools := toolsUsed
+		if len(tailTools) > 12 {
+			tailTools = tailTools[len(tailTools)-12:]
+		}
+		elapsed := float64(int(time.Since(started).Seconds()*10)) / 10.0
+		_ = writeJSONAtomic(statusPath, taskProgress{
+			Status:    st,
+			TaskID:    taskID,
+			SessionID: sessionID,
+			WorkDir:   workdir,
+			Steps:     steps,
+			LastTool:  lastTool,
+			Tools:     tailTools,
+			Elapsed:   elapsed,
+			UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		})
+	}
 
 	finish := func(status, detail string) {
 		text := strings.TrimSpace(finalText)
@@ -468,6 +543,7 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 			Result:     text,
 			Detail:     detail,
 			SessionID:  sessionID,
+			WorkDir:    workdir,
 			TaskID:     taskID,
 			Steps:      steps,
 			Tools:      tailTools,
@@ -475,11 +551,12 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 			FinishedAt: time.Now().Format("2006-01-02T15:04:05"),
 		}
 		_ = writeJSONAtomic(resPath, payload)
+		writeProgress(status)
 		preview := text
 		if r := []rune(preview); len(r) > 120 {
 			preview = string(r[:120]) + "…"
 		}
-		logf(cfg.LogFile, "[%s] %s: %.1fs / %d步 | %s", taskID, status, elapsed, steps, strings.ReplaceAll(preview, "\n", " "))
+		logf(cfg.LogFile, "[%s] %s: %.1fs / %d步 (sid=%s) | %s", taskID, status, elapsed, steps, sessionID, strings.ReplaceAll(preview, "\n", " "))
 	}
 
 	if goal == "" {
@@ -493,17 +570,19 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 	if timeoutS > maxTimeoutSec {
 		timeoutS = maxTimeoutSec
 	}
-	workdir := filepath.Join(cfg.WorkRoot, "dsh_"+taskID)
-	_ = os.MkdirAll(workdir, 0o755)
+	writeProgress("running")
 
 	args := []string{}
 	if cfg.Profile != "" {
 		args = append(args, "--profile", cfg.Profile)
 	}
 	args = append(args, "--json")
+	if cfg.PermissionMode != "" {
+		args = append(args, "--permission-mode", cfg.PermissionMode, "--approval-policy", "never")
+	}
 	if rs := strings.TrimSpace(req.SessionID); rs != "" {
 		args = append(args, "--session-id", rs)
-		logf(cfg.LogFile, "[%s] 续做已有 session %s", taskID, rs)
+		logf(cfg.LogFile, "[%s] 续做已有 session %s (cwd=%s)", taskID, rs, workdir)
 	}
 	args = append(args, "-")
 
@@ -552,6 +631,10 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 	}
 	if cfg.DSHHome != "" {
 		env = append(env, "DSH_HOME="+cfg.DSHHome)
+	}
+	if cfg.TmpDir != "" {
+		_ = os.MkdirAll(cfg.TmpDir, 0o700)
+		env = append(env, "TMPDIR="+cfg.TmpDir)
 	}
 	if cfg.APIKey != "" {
 		env = append(env, "DEEPSEEK_API_KEY="+cfg.APIKey)
@@ -634,11 +717,13 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 		case "session":
 			if sid, ok := ev["sessionId"].(string); ok && sid != "" {
 				sessionID = sid
+				writeProgress("running")
 			}
 		case "status":
 			if phase, _ := ev["phase"].(string); phase == "step_start" {
 				if f, ok := ev["step"].(float64); ok && int(f) > steps {
 					steps = int(f)
+					writeProgress("running")
 				}
 			}
 		case "text":
@@ -656,14 +741,24 @@ func runTask(ctx context.Context, cfg runnerConfig, taskID, taskDir string, req 
 			if tn, ok := ev["tool"].(string); ok && tn != "" {
 				toolsUsed = append(toolsUsed, tn)
 				lastTool = tn
+				writeProgress("running")
 			}
 		case "final":
 			if t, ok := ev["text"].(string); ok && strings.TrimSpace(t) != "" {
 				finalText = t
 			}
+			if finalText == "" {
+				if reason, ok := ev["reason"].(map[string]any); ok && reason["kind"] == "error" {
+					finalText = fmt.Sprintf("[harness 报错] %v", reason["error"])
+				}
+			}
 		case "turn_end":
 			if reason, ok := ev["reason"].(map[string]any); ok && reason["kind"] == "error" && finalText == "" {
 				finalText = fmt.Sprintf("[harness 报错] %v", reason["error"])
+			}
+		case "error":
+			if msg, ok := ev["message"].(string); ok && strings.TrimSpace(msg) != "" && finalText == "" {
+				finalText = "[harness 报错] " + strings.TrimSpace(msg)
 			}
 		}
 	}

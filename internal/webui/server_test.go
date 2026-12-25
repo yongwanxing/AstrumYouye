@@ -388,7 +388,7 @@ func TestWebUIPromptsReturnsRealDefaultTemplates(t *testing.T) {
 		t.Fatalf("unexpected prompts response: %s", rec.Body.String())
 	}
 	wantSub := map[string]string{
-		"base":                "核心设定",
+		"base":                "身份与背景",
 		"yuki_group":          "QQ群聊",
 		"yuki_private":        "当前场景：私聊",
 		"yuki_master_private": "当前场景：主人私聊",
