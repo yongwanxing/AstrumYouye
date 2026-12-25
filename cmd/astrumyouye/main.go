@@ -607,6 +607,9 @@ func main() {
 			// 仅在私聊或群聊强呼（forceReply）时开启抢跑流式首句，彻底杜绝首句思考链抢跑社死。
 			if cfg.Timing.SentenceSplitEnabled && echoHint == "" && (mode != "group" || forceReply) {
 				streamer = llm.NewFirstSentenceStreamer(func(sCtx context.Context, first string) error {
+					if mode == "group" && !memStore.IsGroupActive(chatID) {
+						return context.Canceled
+					}
 					log.Printf("[StreamReply] [%s] 边生成边开口: %s", chatID, first)
 					return gw.SendText(sCtx, chatID, mode, first)
 				})
@@ -675,6 +678,10 @@ func main() {
 					OnMidTurnDrain: midTurnDrain,
 					OnToolThought: func(toSend, fullThought string) {
 						if strings.TrimSpace(toSend) != "" {
+							if mode == "group" && !memStore.IsGroupActive(chatID) {
+								log.Printf("[ToolThought] [%s] 会话已关闭，拦截阶段性台词发送", chatID)
+								return
+							}
 							log.Printf("[ToolThought] [%s] 实时发出阶段性台词: %s", chatID, toSend)
 							_ = gw.SendText(runCtx, chatID, mode, toSend)
 						}
@@ -687,13 +694,34 @@ func main() {
 			if streamer != nil {
 				streamer.Settle()
 			}
-			if err != nil {
-				log.Printf("[Pipeline] [%s] 生成失败: %v", chatID, err)
+			var streamedPrefix string
+			var streamedAt time.Time
+			if streamer != nil && streamer.HasCommitted() && streamer.SendErr() == nil {
+				streamedPrefix = streamer.Committed()
+				streamedAt = streamer.SentAt()
+			}
+			persistEarlyExit := func(partialAssistant string) {
+				var entries []chatctx.HistoryEntry
 				if !iceBreak && combinedText != "" {
-					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
+					entries = append(entries, chatctx.HistoryEntry{
 						Role: "user", Content: combinedText, Time: nowStr, ImageAttachments: curAtts,
 					})
 				}
+				if p := strings.TrimSpace(partialAssistant); p != "" {
+					if len(toolThoughts) > 0 {
+						p = strings.Join(append(toolThoughts, p), "\n")
+					}
+					entries = append(entries, chatctx.HistoryEntry{
+						Role: "assistant", Content: p, Time: nowStr,
+					})
+				}
+				if len(entries) > 0 {
+					_ = memStore.AppendHistory(chatID, entries...)
+				}
+			}
+			if err != nil {
+				log.Printf("[Pipeline] [%s] 生成失败: %v", chatID, err)
+				persistEarlyExit(streamedPrefix)
 				return
 			}
 
@@ -714,14 +742,13 @@ func main() {
 				chatRes.Usage.CompletionTokens, chatRes.Usage.ReasoningTokens(),
 			)
 
-			var streamedPrefix string
-			var streamedAt time.Time
-			if streamer != nil && streamer.HasCommitted() && streamer.SendErr() == nil {
-				streamedPrefix = streamer.Committed()
-				streamedAt = streamer.SentAt()
+			if mode == "group" && !memStore.IsGroupActive(chatID) {
+				log.Printf("[Pipeline] [%s] 群聊已关闭，丢弃本轮在途回复不发送", chatID)
+				persistEarlyExit(streamedPrefix)
+				return
 			}
 
-			skipped, sendErr := outSender.SendReply(runCtx, sender.SendParams{
+			sendRes := outSender.SendReplyResult(runCtx, sender.SendParams{
 				ChatID:         chatID,
 				Mode:           mode,
 				RawAnswer:      chatRes.Content,
@@ -730,16 +757,12 @@ func main() {
 				StreamedPrefix: streamedPrefix,
 				StreamedSentAt: streamedAt,
 			})
-			if sendErr != nil {
-				log.Printf("[Pipeline] [%s] 发送失败: %v", chatID, sendErr)
-				if !iceBreak && combinedText != "" {
-					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
-						Role: "user", Content: combinedText, Time: nowStr, ImageAttachments: curAtts,
-					})
-				}
+			if sendRes.Err != nil {
+				log.Printf("[Pipeline] [%s] 发送失败 (已发=%d段): %v", chatID, sendRes.SentCount, sendRes.Err)
+				persistEarlyExit(sendRes.SentText)
 				return
 			}
-			if skipped {
+			if sendRes.Skipped {
 				// 幽夜自己选择 [SKIP] 潜水时，仍必须把群友的发言与图片附件记入历史，绝不丢上下文
 				if !iceBreak && combinedText != "" {
 					_ = memStore.AppendHistory(chatID, chatctx.HistoryEntry{
@@ -971,7 +994,11 @@ func main() {
 				_ = gw.SendText(ctx, chatID, mode, "只有主人才能开关幽夜哦！")
 				return
 			}
-			_ = memStore.SetGroupActive(chatID, true)
+			if err := memStore.SetGroupActive(chatID, true); err != nil {
+				log.Printf("[Admin] 主人开启会话 %s 写库失败: %v", chatID, err)
+				_ = gw.SendText(ctx, chatID, mode, "开启状态保存失败了，等一下再试吧主人 (´・ω・`)")
+				return
+			}
 			log.Printf("[Admin] 主人开启会话 %s", chatID)
 			_ = gw.SendText(ctx, chatID, mode, "幽夜回来啦，这个群已重新开启回复～(｡•̀ᴗ-)✧")
 			return
@@ -980,11 +1007,16 @@ func main() {
 				_ = gw.SendText(ctx, chatID, mode, "只有主人才能让我安静哦！")
 				return
 			}
-			_ = memStore.SetGroupActive(chatID, false)
+			if err := memStore.SetGroupActive(chatID, false); err != nil {
+				log.Printf("[Admin] 主人关闭会话 %s 写库失败: %v", chatID, err)
+				_ = gw.SendText(ctx, chatID, mode, "闭麦状态保存失败了，等一下再试吧主人 (´・ω・`)")
+				return
+			}
 			if queue != nil {
 				queue.ClearBuffer(chatID)
+				queue.CancelInFlight(chatID)
 			}
-			log.Printf("[Admin] 主人关闭会话 %s", chatID)
+			log.Printf("[Admin] 主人关闭会话 %s（已清队列并取消在途任务）", chatID)
 			_ = gw.SendText(ctx, chatID, mode, "好哦主人，这个群先安静闭麦啦，想我了再发 /开启 叫我～")
 			return
 		case "/模型", "/切换模型":
@@ -1400,7 +1432,11 @@ func main() {
 			queue.Enqueue(ctx, msg, req.ChatID, req.Mode, false, true, false)
 			return
 		}
-		// 极端兜底：仅发精简一行结论
+		// 极端兜底：仅发精简一行结论（群聊已闭麦时静默跳过）
+		if req.Mode == "group" && !memStore.IsGroupActive(req.ChatID) {
+			log.Printf("[MaidCallback] 群 %s 已关闭，跳过后台任务兜底回执", req.ChatID)
+			return
+		}
 		_ = gw.SendText(ctx, req.ChatID, req.Mode, fmt.Sprintf("后台任务「%s」%s啦~", strings.TrimSpace(req.Goal), statusDesc))
 	})
 	go sched.Run(ctx)

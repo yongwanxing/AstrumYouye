@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"AstrumYouye/internal/config"
@@ -55,6 +56,9 @@ type Engine struct {
 	focusProcess     string
 	focusStreak      int
 	lifeGenInFlight  bool
+	heavyTickRunning atomic.Bool
+	sentGuardMu      sync.Mutex
+	sentGuard        map[string]bool
 }
 
 // SetExtras 挂载可选的群黑话自动矿工与每日群报海报渲染依赖。
@@ -157,19 +161,35 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-reminderTicker.C:
+			// 10 秒高频提醒保持独立轻量执行，绝不被耗时大模型任务阻塞
 			e.tickReminders(ctx, now)
 		case now := <-ticker.C:
-			e.tickAutoDiary(ctx, now)
-			e.tickIceBreak(ctx, now)
-			e.tickDailyJobs(ctx, now)
-			e.tickDailyPoster(ctx, now)
-			e.tickDailyLifeState(ctx, now)
-			e.tickMasterStatusCompanion(ctx, now)
-			e.tickBirthdayAndScheduleCare(ctx, now)
-			if e.jargonMiner != nil {
-				e.jargonMiner.Tick(ctx, now)
+			// 60 秒周期内含多项大模型/IO 重型任务：放入防重入后台协程并设上限超时，避免阻塞 reminderTicker
+			if !e.heavyTickRunning.CompareAndSwap(false, true) {
+				continue
 			}
+			tickTime := now
+			go func() {
+				defer e.heavyTickRunning.Store(false)
+				e.runHeavyTick(ctx, tickTime)
+			}()
 		}
+	}
+}
+
+// runHeavyTick 执行单轮 60s 周期任务；破冰异步入队必须继承程序级 appCtx，不随本轮 heavyCtx 结束被取消。
+func (e *Engine) runHeavyTick(appCtx context.Context, tickTime time.Time) {
+	heavyCtx, cancel := context.WithTimeout(appCtx, 4*time.Minute)
+	defer cancel()
+	e.tickAutoDiary(heavyCtx, tickTime)
+	e.tickIceBreak(appCtx, tickTime)
+	e.tickDailyJobs(heavyCtx, tickTime)
+	e.tickDailyPoster(heavyCtx, tickTime)
+	e.tickDailyLifeState(heavyCtx, tickTime)
+	e.tickMasterStatusCompanion(heavyCtx, tickTime)
+	e.tickBirthdayAndScheduleCare(heavyCtx, tickTime)
+	if e.jargonMiner != nil {
+		e.jargonMiner.Tick(heavyCtx, tickTime)
 	}
 }
 
@@ -237,13 +257,14 @@ func (e *Engine) tickAutoDiary(ctx context.Context, now time.Time) {
 		if j.mode != "group" {
 			scope = "private:" + j.chatID
 		}
-		if err := e.memory.UpsertDiary(memory.DiaryRecord{
+		if err := e.memory.CommitDiaryAndArchive(memory.DiaryRecord{
 			Scope:       scope,
 			Content:     strings.TrimSpace(res.Content),
 			SummaryTime: now.Format("2006-01-02 15:04"),
 			CreatedAt:   now.Unix(),
-		}); err == nil {
-			_ = e.memory.MarkHistoryArchivedIDs(histIDs)
+		}, histIDs); err != nil {
+			log.Printf("[AutoDiary] [%s] 事务提交日记与归档失败 (scope=%s): %v", j.chatID, scope, err)
+		} else {
 			log.Printf("[AutoDiary] [%s] 自动归档日记成功 (scope=%s, %d 条 -> %d 字)", j.chatID, scope, len(hist), len([]rune(res.Content)))
 		}
 	}
@@ -301,6 +322,51 @@ func (e *Engine) tickIceBreak(ctx context.Context, now time.Time) {
 	}
 }
 
+// withinDailyWindow 判断当前时间是否处于计划时间 targetHHMM（如 "08:00"）起往后 windowMin 分钟内的补偿窗口，
+// 防止重型调度轮次跨过精确分钟时导致每日打卡/点赞/海报漏执行。
+func withinDailyWindow(now time.Time, targetHHMM string, windowMin int) bool {
+	parts := strings.Split(strings.TrimSpace(targetHHMM), ":")
+	if len(parts) != 2 {
+		return false
+	}
+	th, err1 := strconv.Atoi(parts[0])
+	tm, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || th < 0 || th > 23 || tm < 0 || tm > 59 {
+		return false
+	}
+	if windowMin < 0 {
+		windowMin = 0
+	}
+	nowMin := now.Hour()*60 + now.Minute()
+	targetMin := th*60 + tm
+	diff := nowMin - targetMin
+	return diff >= 0 && diff <= windowMin
+}
+
+func (e *Engine) isDailyDone(key string) bool {
+	if e.isSentGuarded(key) {
+		return true
+	}
+	if e.memory != nil && e.memory.GetCompanionKV(key) != "" {
+		e.markSentGuard(key)
+		return true
+	}
+	return false
+}
+
+func (e *Engine) markDailyDone(key, today, tag string) {
+	e.markSentGuard(key)
+	if e.memory != nil {
+		if err := e.memory.SetCompanionKV(key, today); err != nil {
+			log.Printf("[%s] 持久化每日完成标记 %s 失败: %v（已启用进程内防重）", tag, key, err)
+		}
+	}
+}
+
+func isOneBotCallSuccess(resp gateway.OneBotEvent) bool {
+	return (resp.Status == "" || resp.Status == "ok") && resp.Retcode == 0
+}
+
 func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 	if e.gw == nil || !e.gw.IsConnected() {
 		return
@@ -310,33 +376,45 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 		return
 	}
 	today := now.Format("2006-01-02")
-	hhmm := now.Format("15:04")
 
-	if e.cfg.DailyJobs.SignEnabled && hhmm == strings.TrimSpace(e.cfg.DailyJobs.SignTime) && e.lastSignD != today {
-		e.lastSignD = today
+	if e.cfg.DailyJobs.SignEnabled && withinDailyWindow(now, e.cfg.DailyJobs.SignTime, 10) {
 		for _, gid := range e.cfg.DailyJobs.SignGroups {
+			signKey := fmt.Sprintf("daily_sign:%d:%s", gid, today)
+			if e.isDailyDone(signKey) {
+				continue
+			}
 			gidStr := strconv.FormatInt(gid, 10)
 			if e.gw.AllowSend != nil && !e.gw.AllowSend(gidStr, "group") {
 				continue
 			}
-			if _, err := e.gw.Call(ctx, "set_group_sign", map[string]any{"group_id": gid}, 10*time.Second); err != nil {
-				log.Printf("[DailyJobs] 群 %d 打卡失败: %v", gid, err)
-			} else {
-				log.Printf("[DailyJobs] 群 %d 每日打卡完成", gid)
+			resp, err := e.gw.Call(ctx, "set_group_sign", map[string]any{"group_id": gid}, 10*time.Second)
+			if err != nil {
+				log.Printf("[DailyJobs] 群 %d 打卡通信失败: %v", gid, err)
+				continue
 			}
+			if !isOneBotCallSuccess(resp) {
+				log.Printf("[DailyJobs] 群 %d 打卡业务失败: %s", gid, resp.ErrorDetail())
+				continue
+			}
+			e.markDailyDone(signKey, today, "DailyJobs")
+			log.Printf("[DailyJobs] 群 %d 每日打卡完成", gid)
 		}
 	}
 
-	if e.cfg.DailyJobs.LikeEnabled && hhmm == strings.TrimSpace(e.cfg.DailyJobs.LikeTime) && e.lastLikeD != today {
-		e.lastLikeD = today
-		if e.cfg.Target.QQ > 0 {
+	if e.cfg.DailyJobs.LikeEnabled && withinDailyWindow(now, e.cfg.DailyJobs.LikeTime, 10) && e.cfg.Target.QQ > 0 {
+		likeKey := fmt.Sprintf("daily_like:%d:%s", e.cfg.Target.QQ, today)
+		if !e.isDailyDone(likeKey) {
 			times := e.cfg.DailyJobs.LikesPerUser
 			if times <= 0 || times > 50 {
 				times = 10
 			}
-			if _, err := e.gw.Call(ctx, "send_like", map[string]any{"user_id": e.cfg.Target.QQ, "times": times}, 10*time.Second); err != nil {
-				log.Printf("[DailyJobs] 给主人点赞失败: %v", err)
+			resp, err := e.gw.Call(ctx, "send_like", map[string]any{"user_id": e.cfg.Target.QQ, "times": times}, 10*time.Second)
+			if err != nil {
+				log.Printf("[DailyJobs] 给主人点赞通信失败: %v", err)
+			} else if !isOneBotCallSuccess(resp) {
+				log.Printf("[DailyJobs] 给主人点赞业务失败: %s", resp.ErrorDetail())
 			} else {
+				e.markDailyDone(likeKey, today, "DailyJobs")
 				log.Printf("[DailyJobs] 给主人每日点赞 %d 次完成", times)
 			}
 		}
@@ -353,10 +431,9 @@ func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
 		targetTime = "23:30"
 	}
 	today := now.Format("2006-01-02")
-	if now.Format("15:04") != targetTime || e.lastPosterD == today {
+	if !withinDailyWindow(now, targetTime, 10) {
 		return
 	}
-	e.lastPosterD = today
 
 	groups := e.cfg.DailyPoster.Groups
 	if len(groups) == 0 {
@@ -368,6 +445,10 @@ func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
 	}
 	for _, gid := range groups {
 		gidStr := strconv.FormatInt(gid, 10)
+		posterKey := fmt.Sprintf("daily_poster:%s:%s", gidStr, today)
+		if e.isDailyDone(posterKey) {
+			continue
+		}
 		if e.gw.AllowSend != nil && !e.gw.AllowSend(gidStr, "group") {
 			continue
 		}
@@ -383,12 +464,14 @@ func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
 			continue
 		}
 		if outPath == "" {
+			e.markDailyDone(posterKey, today, "DailyPoster")
 			log.Printf("[DailyPoster] 群 %s 今日消息不足 (%d < %d)，跳过发送", gidStr, stats.HumanMessages, minMsgs)
 			continue
 		}
 		if err := e.gw.SendLocalImage(ctx, gidStr, "group", outPath, 0); err != nil {
 			log.Printf("[DailyPoster] 群 %s 发送群报失败: %v", gidStr, err)
 		} else {
+			e.markDailyDone(posterKey, today, "DailyPoster")
 			log.Printf("[DailyPoster] 群 %s 今日月夜群报发送成功（统计 %d 条消息）", gidStr, stats.HumanMessages)
 		}
 	}

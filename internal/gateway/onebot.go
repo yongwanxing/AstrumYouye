@@ -382,7 +382,12 @@ func (g *OneBotGateway) handleAsyncSentEcho(ev OneBotEvent) {
 		delete(g.sentTrack, ev.Echo)
 	}
 	g.sentMu.Unlock()
-	if !ok || (ev.Status != "ok" && ev.Retcode != 0) {
+	if !ok {
+		return
+	}
+	if (ev.Status != "" && ev.Status != "ok") || ev.Retcode != 0 {
+		log.Printf("[OneBot] 异步发送失败 [%s] mode=%s kind=%s (%s) preview=%q",
+			meta.chatID, meta.mode, meta.kind, ev.ErrorDetail(), meta.preview)
 		return
 	}
 	if msgID := extractOneBotMessageID(ev.Data); msgID != 0 {

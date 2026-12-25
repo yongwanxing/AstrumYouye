@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -293,11 +294,13 @@ func (s *Store) AppendHistory(chatID string, entries ...chatctx.HistoryEntry) er
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
+		log.Printf("[Memory] 开启对话历史事务失败 (chat=%s count=%d): %v", chatID, len(entries), err)
 		return err
 	}
 	stmt, err := tx.Prepare(`INSERT INTO chat_history(chat_id, role, content, msg_time, created_at, attachments_json, archived) VALUES(?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		_ = tx.Rollback()
+		log.Printf("[Memory] 预编译对话历史语句失败 (chat=%s count=%d): %v", chatID, len(entries), err)
 		return err
 	}
 	defer stmt.Close()
@@ -315,10 +318,15 @@ func (s *Store) AppendHistory(chatID string, entries ...chatctx.HistoryEntry) er
 		}
 		if _, err := stmt.Exec(chatID, e.Role, e.Content, e.Time, now, attJSON, arch); err != nil {
 			_ = tx.Rollback()
+			log.Printf("[Memory] 写入对话历史失败 (chat=%s role=%s): %v", chatID, e.Role, err)
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		log.Printf("[Memory] 提交对话历史事务失败 (chat=%s count=%d): %v", chatID, len(entries), err)
+		return err
+	}
+	return nil
 }
 
 func (s *Store) GetHistory(chatID string, limit int) ([]chatctx.HistoryEntry, error) {
@@ -540,6 +548,65 @@ func (s *Store) UpsertDiary(d DiaryRecord) error {
 			embedding=excluded.embedding, embed_dim=excluded.embed_dim, created_at=excluded.created_at
 	`, d.ID, d.Scope, d.Content, d.SummaryTime, vecBytes, dim, created)
 	return err
+}
+
+// CommitDiaryAndArchive 在单个 SQLite 事务内原子写入日记并标记对应历史已归档，
+// 防止写完日记后归档失败或进程中断导致下次重复总结同一批历史。
+func (s *Store) CommitDiaryAndArchive(d DiaryRecord, histIDs []int64) error {
+	if strings.TrimSpace(d.Content) == "" {
+		return fmt.Errorf("diary content is empty")
+	}
+	if d.ID == "" {
+		d.ID = fmt.Sprintf("diary_%d", time.Now().UnixNano())
+	}
+	if d.Scope == "" {
+		d.Scope = "global"
+	}
+	// 先在事务外计算向量，避免长时间持有 SQLite 写锁
+	var vecBytes []byte
+	var dim int
+	if len(d.Embedding) > 0 {
+		vecBytes = embed.EncodeVec(d.Embedding)
+		dim = len(d.Embedding)
+	} else if s.embedder != nil {
+		if vec, err := s.embedder.Embed(d.Content); err == nil && len(vec) > 0 {
+			vecBytes = embed.EncodeVec(vec)
+			dim = len(vec)
+		}
+	}
+	created := d.CreatedAt
+	if created <= 0 {
+		created = time.Now().Unix()
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO diaries(id, scope, content, summary_time, embedding, embed_dim, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			scope=excluded.scope, content=excluded.content, summary_time=excluded.summary_time,
+			embedding=excluded.embedding, embed_dim=excluded.embed_dim, created_at=excluded.created_at
+	`, d.ID, d.Scope, d.Content, d.SummaryTime, vecBytes, dim, created); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if len(histIDs) > 0 {
+		placeholders := make([]string, len(histIDs))
+		args := make([]any, len(histIDs))
+		for i, id := range histIDs {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		q := fmt.Sprintf(`UPDATE chat_history SET archived = 1 WHERE id IN (%s)`, strings.Join(placeholders, ","))
+		if _, err := tx.Exec(q, args...); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ListDiaries(scope, keyword string, limit int) ([]DiaryRecord, error) {
@@ -1994,6 +2061,9 @@ func (s *Store) SetNotebook(scope, content string) error {
 func (s *Store) IsGroupActive(chatID string) bool {
 	var active int
 	if err := s.db.QueryRow(`SELECT active FROM group_state WHERE chat_id = ?`, chatID).Scan(&active); err != nil {
+		if err != sql.ErrNoRows {
+			log.Printf("[Memory] 查询群聊开关状态失败 (chat=%s): %v", chatID, err)
+		}
 		return true
 	}
 	return active != 0

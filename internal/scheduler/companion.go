@@ -15,22 +15,63 @@ import (
 	"AstrumYouye/internal/tools"
 )
 
+func (e *Engine) isSentGuarded(key string) bool {
+	e.sentGuardMu.Lock()
+	defer e.sentGuardMu.Unlock()
+	return e.sentGuard[key]
+}
+
+func (e *Engine) markSentGuard(key string) {
+	e.sentGuardMu.Lock()
+	defer e.sentGuardMu.Unlock()
+	if e.sentGuard == nil || len(e.sentGuard) > 512 {
+		e.sentGuard = map[string]bool{}
+	}
+	e.sentGuard[key] = true
+}
+
+func (e *Engine) setCompanionKVChecked(key, val, tag string) {
+	e.markSentGuard(key)
+	if err := e.memory.SetCompanionKV(key, val); err != nil {
+		log.Printf("[Companion:%s] 持久化防重标记 %s 失败: %v（已启用进程内防重兜底）", tag, key, err)
+	}
+}
+
+func (e *Engine) hasCompanionSent(key string) bool {
+	return e.isSentGuarded(key) || e.memory.GetCompanionKV(key) != ""
+}
+
 // tickReminders 高精度检查并触发已到期的持久化提醒（每 10 秒轮询一次，支持单次与每天/每周/工作日循环）。
 func (e *Engine) tickReminders(ctx context.Context, now time.Time) {
 	if e.memory == nil || e.gw == nil || !e.gw.IsConnected() {
 		return
 	}
 	dueList, err := e.memory.ListDueReminders(now, 10)
-	if err != nil || len(dueList) == 0 {
+	if err != nil {
+		log.Printf("[Reminder] 查询到期提醒失败: %v", err)
+		return
+	}
+	if len(dueList) == 0 {
 		return
 	}
 	for _, rec := range dueList {
+		guardKey := fmt.Sprintf("rem:%d:%d", rec.ID, rec.DueAt)
+		if e.isSentGuarded(guardKey) {
+			if err := e.memory.CompleteOrAdvanceReminder(rec, now); err != nil {
+				log.Printf("[Reminder] 重试推进提醒 #%d 状态仍失败: %v", rec.ID, err)
+			}
+			continue
+		}
 		if strings.HasPrefix(rec.ChatID, "webui_sandbox") {
-			_ = e.memory.CompleteOrAdvanceReminder(rec, now)
+			if err := e.memory.CompleteOrAdvanceReminder(rec, now); err != nil {
+				log.Printf("[Reminder] 清理沙盒提醒 #%d 失败: %v", rec.ID, err)
+			}
 			continue
 		}
 		if e.gw.AllowSend != nil && !e.gw.AllowSend(rec.ChatID, rec.Mode) {
-			_ = e.memory.CompleteOrAdvanceReminder(rec, now)
+			if err := e.memory.CompleteOrAdvanceReminder(rec, now); err != nil {
+				log.Printf("[Reminder] 跳过受限提醒 #%d 推进失败: %v", rec.ID, err)
+			}
 			continue
 		}
 		text := "⏰ 幽夜定时提醒：" + rec.Message
@@ -38,7 +79,10 @@ func (e *Engine) tickReminders(ctx context.Context, now time.Time) {
 			log.Printf("[Reminder] 发送提醒 #%d (%s) 失败: %v", rec.ID, rec.ChatID, err)
 			continue
 		}
-		_ = e.memory.CompleteOrAdvanceReminder(rec, now)
+		e.markSentGuard(guardKey)
+		if err := e.memory.CompleteOrAdvanceReminder(rec, now); err != nil {
+			log.Printf("[Reminder] 推进提醒 #%d 状态失败: %v（已启用进程内防刷屏兜底）", rec.ID, err)
+		}
 		_ = e.memory.AppendHistory(rec.ChatID, chatctx.HistoryEntry{
 			Role:    "assistant",
 			Content: text,
@@ -277,8 +321,12 @@ func (e *Engine) tickMasterStatusCompanion(ctx context.Context, now time.Time) {
 		log.Printf("[MasterCare] 发送私聊关怀失败: %v", err)
 		return
 	}
-	_ = e.memory.SetCompanionKV(countKey, strconv.Itoa(dailyCount+1))
-	_ = e.memory.SetCompanionKV("master_care_last_ts", strconv.FormatInt(now.Unix(), 10))
+	if err := e.memory.SetCompanionKV(countKey, strconv.Itoa(dailyCount+1)); err != nil {
+		log.Printf("[MasterCare] 写入今日关怀次数 %s 失败: %v", countKey, err)
+	}
+	if err := e.memory.SetCompanionKV("master_care_last_ts", strconv.FormatInt(now.Unix(), 10)); err != nil {
+		log.Printf("[MasterCare] 写入关怀冷却时间戳失败: %v", err)
+	}
 	_ = e.memory.AppendHistory(masterChatID, chatctx.HistoryEntry{
 		Role:    "assistant",
 		Content: msg,
@@ -396,13 +444,13 @@ func (e *Engine) tickBirthdayAndScheduleCare(ctx context.Context, now time.Time)
 		}
 		if curMonth == masterBdayMonth && curDay == masterBdayDay {
 			sentKey := "bday_sent:" + year + ":master"
-			if e.memory.GetCompanionKV(sentKey) == "" && (e.gw.AllowSend == nil || e.gw.AllowSend(masterQQ, "master_private")) {
+			if !e.hasCompanionSent(sentKey) && (e.gw.AllowSend == nil || e.gw.AllowSend(masterQQ, "master_private")) {
 				prompt := fmt.Sprintf(
 					"今天是 %s，是主人的生日！请以害羞傲娇又深情黏主人的哥特魅魔少女口吻，主动私聊给主人送上一份独一无二的生日祝福（35~85字，带一个贴合心情的颜文字，不换行、不用emoji、不带[MEME:]、不用括号写动作）。",
 					now.Format("2006年1月2日"),
 				)
 				if e.sendCompanionLLMMessage(ctx, masterQQ, "master_private", prompt, now, "MasterBirthday") {
-					_ = e.memory.SetCompanionKV(sentKey, today)
+					e.setCompanionKVChecked(sentKey, today, "MasterBirthday")
 				}
 			}
 		}
@@ -410,10 +458,10 @@ func (e *Engine) tickBirthdayAndScheduleCare(ctx context.Context, now time.Time)
 		// 2. 幽夜自己生日（5 月 30 日，09:00-22:00 傲娇提醒主人）
 		if curMonth == 5 && curDay == 30 && now.Hour() >= 9 && now.Hour() < 22 {
 			sentKey := "bday_sent:" + year + ":youye_self"
-			if e.memory.GetCompanionKV(sentKey) == "" && (e.gw.AllowSend == nil || e.gw.AllowSend(masterQQ, "master_private")) {
+			if !e.hasCompanionSent(sentKey) && (e.gw.AllowSend == nil || e.gw.AllowSend(masterQQ, "master_private")) {
 				prompt := "今天是 5 月 30 日，是你（幽夜）自己的生日！请以害羞别扭又有点期待的小恶魔口吻，主动私聊轻轻试探/暗示主人还记不记得今天是什么日子（25~60字，带一个颜文字，不换行、不用emoji、不带[MEME:]、不用括号写动作）。"
 				if e.sendCompanionLLMMessage(ctx, masterQQ, "master_private", prompt, now, "YouyeBirthday") {
-					_ = e.memory.SetCompanionKV(sentKey, today)
+					e.setCompanionKVChecked(sentKey, today, "YouyeBirthday")
 				}
 			}
 		}
@@ -432,7 +480,7 @@ func (e *Engine) tickBirthdayAndScheduleCare(ctx context.Context, now time.Time)
 					continue
 				}
 				sentKey := "bday_sent:" + year + ":" + p.UserID
-				if e.memory.GetCompanionKV(sentKey) != "" {
+				if e.hasCompanionSent(sentKey) {
 					continue
 				}
 				// 确定目标群聊/私聊
@@ -461,7 +509,7 @@ func (e *Engine) tickBirthdayAndScheduleCare(ctx context.Context, now time.Time)
 					name, name,
 				)
 				if e.sendCompanionLLMMessage(ctx, targetChat, targetMode, prompt, now, "FriendBirthday:"+p.UserID) {
-					_ = e.memory.SetCompanionKV(sentKey, today)
+					e.setCompanionKVChecked(sentKey, today, "FriendBirthday:"+p.UserID)
 				}
 			}
 		}
@@ -470,7 +518,7 @@ func (e *Engine) tickBirthdayAndScheduleCare(ctx context.Context, now time.Time)
 	// 4. 小本本当日重要日程主动记挂（10:00–21:00，每天最多 1 次）
 	if e.cfg.Target.QQ > 0 && now.Hour() >= 10 && now.Hour() < 21 {
 		nbKey := "notebook_care_sent:" + today
-		if e.memory.GetCompanionKV(nbKey) == "" && (e.gw.AllowSend == nil || e.gw.AllowSend(masterQQ, "master_private")) {
+		if !e.hasCompanionSent(nbKey) && (e.gw.AllowSend == nil || e.gw.AllowSend(masterQQ, "master_private")) {
 			nb := e.memory.GetNotebook("global")
 			if hits := matchNotebookTodayLines(nb, now); len(hits) > 0 {
 				if len(hits) > 3 {
@@ -481,7 +529,7 @@ func (e *Engine) tickBirthdayAndScheduleCare(ctx context.Context, now time.Time)
 					now.Format("2006年1月2日"), strings.Join(hits, "\n"),
 				)
 				if e.sendCompanionLLMMessage(ctx, masterQQ, "master_private", prompt, now, "NotebookCare") {
-					_ = e.memory.SetCompanionKV(nbKey, today)
+					e.setCompanionKVChecked(nbKey, today, "NotebookCare")
 				}
 			}
 		}

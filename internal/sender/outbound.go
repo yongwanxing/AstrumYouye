@@ -63,13 +63,21 @@ func NewOutboundSender(cfg *config.Config, transport Transport) *OutboundSender 
 }
 
 type SendParams struct {
-	ChatID          string
-	Mode            string
-	RawAnswer       string
-	ForceReply      bool
-	SuppressMeme    bool
-	StreamedPrefix  string
-	StreamedSentAt  time.Time
+	ChatID         string
+	Mode           string
+	RawAnswer      string
+	ForceReply     bool
+	SuppressMeme   bool
+	StreamedPrefix string
+	StreamedSentAt time.Time
+}
+
+// SendResult 记录本轮出站的精确投递结果，便于在多气泡部分失败时如实将已发出内容记入历史。
+type SendResult struct {
+	SentText  string
+	SentCount int
+	Skipped   bool
+	Err       error
 }
 
 type sendItem struct {
@@ -79,18 +87,45 @@ type sendItem struct {
 
 // SendReply 统一处理 [SKIP]、流式首句扣除、0ms 规则续分、拟人敲字停顿与表情包发送。
 func (s *OutboundSender) SendReply(ctx context.Context, p SendParams) (skipped bool, err error) {
+	res := s.SendReplyResult(ctx, p)
+	return res.Skipped, res.Err
+}
+
+// SendReplyResult 与 SendReply 等价，额外返回实际已发出气泡的文本与条数（支持部分发送成功如实记账）。
+func (s *OutboundSender) SendReplyResult(ctx context.Context, p SendParams) SendResult {
+	var sentTexts []string
+	sentCount := 0
+	if sp := strings.TrimSpace(p.StreamedPrefix); sp != "" {
+		sentTexts = append(sentTexts, sp)
+		sentCount = 1
+	}
+	buildRes := func(skipped bool, err error) SendResult {
+		return SendResult{
+			SentText:  strings.Join(sentTexts, "\n"),
+			SentCount: sentCount,
+			Skipped:   skipped,
+			Err:       err,
+		}
+	}
+
 	answer := CleanVisibleReply(p.RawAnswer)
 	if p.Mode != "private" && p.Mode != "master_private" && IsSkipReply(answer) {
 		if p.ForceReply {
 			log.Printf("[Sender] [%s] 警告：被直接点名且重试后模型仍返回 [SKIP]，本轮保持沉默不敷衍", p.ChatID)
 		}
-		return true, nil
+		return buildRes(true, nil)
 	}
 	if answer == "" {
 		if p.StreamedPrefix != "" {
-			return false, nil
+			return buildRes(false, nil)
 		}
-		return false, s.transport.SendText(ctx, p.ChatID, p.Mode, s.cfg.RobotName+"回复了空字符")
+		fallback := s.cfg.RobotName + "回复了空字符"
+		if err := s.transport.SendText(ctx, p.ChatID, p.Mode, fallback); err != nil {
+			return buildRes(false, err)
+		}
+		sentTexts = append(sentTexts, fallback)
+		sentCount++
+		return buildRes(false, nil)
 	}
 
 	remaining := answer
@@ -160,7 +195,7 @@ func (s *OutboundSender) SendReply(ctx context.Context, p SendParams) (skipped b
 		}
 		select {
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return buildRes(false, ctx.Err())
 		case <-time.After(wait):
 		}
 	}
@@ -169,8 +204,9 @@ func (s *OutboundSender) SendReply(ctx context.Context, p SendParams) (skipped b
 		if it.kind == "meme" {
 			log.Printf("[Sender] [%s] 发送表情包 (%d/%d): [MEME:%s]", p.ChatID, i+1, len(items), it.payload)
 			if err := s.transport.SendStickerByTag(ctx, p.ChatID, p.Mode, it.payload, answer); err != nil {
-				return false, err
+				return buildRes(false, err)
 			}
+			sentCount++
 		} else {
 			prev := it.payload
 			if r := []rune(prev); len(r) > 60 {
@@ -178,8 +214,10 @@ func (s *OutboundSender) SendReply(ctx context.Context, p SendParams) (skipped b
 			}
 			log.Printf("[Sender] [%s] 发送气泡 (%d/%d): %s", p.ChatID, i+1, len(items), prev)
 			if err := s.transport.SendText(ctx, p.ChatID, p.Mode, it.payload); err != nil {
-				return false, err
+				return buildRes(false, err)
 			}
+			sentTexts = append(sentTexts, it.payload)
+			sentCount++
 		}
 		if i < len(items)-1 {
 			next := items[i+1]
@@ -189,12 +227,12 @@ func (s *OutboundSender) SendReply(ctx context.Context, p SendParams) (skipped b
 			)
 			select {
 			case <-ctx.Done():
-				return false, ctx.Err()
+				return buildRes(false, ctx.Err())
 			case <-time.After(gap):
 			}
 		}
 	}
-	return false, nil
+	return buildRes(false, nil)
 }
 
 func splitMemeAndText(s string) []string {

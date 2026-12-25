@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -32,14 +33,16 @@ type IncomingMessage struct {
 type BatchHandler func(ctx context.Context, chatID, mode string, batch []IncomingMessage, forceReply, iceBreak bool)
 
 type chatState struct {
-	mu           sync.Mutex // 保证同一群严格串行消费
-	bufMu        sync.Mutex
-	buffer       []IncomingMessage
-	pendingForce bool
-	firstAt      time.Time
-	firstForceAt time.Time
-	timer        *time.Timer
-	gen          uint64
+	mu             sync.Mutex // 保证同一群严格串行消费
+	bufMu          sync.Mutex
+	buffer         []IncomingMessage
+	pendingForce   bool
+	firstAt        time.Time
+	firstForceAt   time.Time
+	timer          *time.Timer
+	gen            uint64
+	inFlightCancel context.CancelFunc
+	inFlightToken  uint64
 }
 
 const (
@@ -96,6 +99,39 @@ func (q *DebounceQueue) ClearBuffer(chatID string) {
 	st.gen++
 }
 
+// CancelInFlight 立即取消指定会话正在运行中的推理/发送任务（例如主人发出 /关闭 时防止在途回复继续发群）。
+func (q *DebounceQueue) CancelInFlight(chatID string) {
+	if q == nil || chatID == "" {
+		return
+	}
+	st := q.state(chatID)
+	st.bufMu.Lock()
+	cancel := st.inFlightCancel
+	st.inFlightCancel = nil
+	st.bufMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (q *DebounceQueue) beginInFlight(st *chatState, parent context.Context) (context.Context, func()) {
+	taskCtx, cancel := context.WithCancel(parent)
+	st.bufMu.Lock()
+	st.inFlightToken++
+	tok := st.inFlightToken
+	st.inFlightCancel = cancel
+	st.bufMu.Unlock()
+	cleanup := func() {
+		cancel()
+		st.bufMu.Lock()
+		if st.inFlightToken == tok {
+			st.inFlightCancel = nil
+		}
+		st.bufMu.Unlock()
+	}
+	return taskCtx, cleanup
+}
+
 // HasPending 返回指定会话当前缓冲里是否有尚未消费的新消息。
 func (q *DebounceQueue) HasPending(chatID string) bool {
 	if q == nil || chatID == "" {
@@ -146,7 +182,7 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					_ = r
+					log.Printf("[Debounce] [%s] 破冰协程异常已恢复: %v\n%s", chatID, r, debug.Stack())
 				}
 			}()
 			if ctx.Err() != nil {
@@ -162,8 +198,10 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 				return
 			}
 			if q.Handler != nil {
+				taskCtx, cleanup := q.beginInFlight(st, ctx)
+				defer cleanup()
 				log.Printf("[Debounce] [%s] 触发破冰 | mode=%s", chatID, mode)
-				q.Handler(ctx, chatID, mode, nil, false, true)
+				q.Handler(taskCtx, chatID, mode, nil, false, true)
 			}
 		}()
 		return
@@ -270,8 +308,8 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 	run := func() {
 		defer func() {
 			if r := recover(); r != nil {
-				// 防止单条异常消息导致整个定时协程崩溃
-				_ = r
+				// 防止单条异常消息导致整个定时协程崩溃，同时完整记录堆栈便于排查
+				log.Printf("[Debounce] [%s] 批次处理异常已恢复: %v\n%s", chatID, r, debug.Stack())
 			}
 		}()
 		if ctx.Err() != nil {
@@ -306,8 +344,10 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 		}
 
 		if q.Handler != nil {
+			taskCtx, cleanup := q.beginInFlight(st, ctx)
+			defer cleanup()
 			log.Printf("[Debounce] [%s] 触发批次 | msgs=%d force=%v ice=%v mode=%s", chatID, len(batch), batchForce, iceBreak, mode)
-			q.Handler(ctx, chatID, mode, batch, batchForce, iceBreak)
+			q.Handler(taskCtx, chatID, mode, batch, batchForce, iceBreak)
 		}
 	}
 

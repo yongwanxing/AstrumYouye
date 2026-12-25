@@ -2,6 +2,8 @@ package sender
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,5 +72,53 @@ func TestOutboundSenderStreamContinuationAndSkip(t *testing.T) {
 	}
 	if len(tr.memes) != 1 || tr.memes[0] != "害羞|捂脸" {
 		t.Fatalf("expected multi-bubble meme capped to last 1, got %v", tr.memes)
+	}
+}
+
+type failOnSecondTransport struct {
+	sent []string
+}
+
+func (f *failOnSecondTransport) SendText(_ context.Context, _, _, text string) error {
+	if len(f.sent) >= 1 {
+		return errors.New("network timeout on bubble 2")
+	}
+	f.sent = append(f.sent, text)
+	return nil
+}
+func (f *failOnSecondTransport) SendStickerByTag(_ context.Context, _, _, _, _ string) error {
+	return nil
+}
+
+func TestSendReplyResultPartialFailure(t *testing.T) {
+	cfg := config.Default()
+	cfg.Timing.SentenceSplitEnabled = true
+	cfg.Timing.SentenceSplitMinLength = 4
+	cfg.Timing.BubbleDelayBase = 0.005
+	cfg.Timing.BubbleDelayPerChar = 0.001
+	cfg.Timing.BubbleDelayMax = 0.02
+	cfg.ReplyStyle.MaxTextBubbles = 3
+
+	tr := &failOnSecondTransport{}
+	s := NewOutboundSender(cfg, tr)
+
+	res := s.SendReplyResult(context.Background(), SendParams{
+		ChatID:         "G_PARTIAL",
+		Mode:           "group",
+		RawAnswer:      "先发出的流式首句。然后第一段续句在这里。第三段会撞超时失败！",
+		StreamedPrefix: "先发出的流式首句。",
+		StreamedSentAt: time.Now().Add(-100 * time.Millisecond),
+	})
+	if res.Err == nil {
+		t.Fatalf("expected error on second bubble")
+	}
+	if res.SentCount != 2 {
+		t.Fatalf("expected SentCount=2 (streamed prefix + 1st tail bubble), got %d", res.SentCount)
+	}
+	if !strings.Contains(res.SentText, "先发出的流式首句。") || !strings.Contains(res.SentText, "然后第一段续句在这里。") {
+		t.Fatalf("expected SentText to contain actually delivered bubbles, got %q", res.SentText)
+	}
+	if strings.Contains(res.SentText, "第三段会撞超时失败") {
+		t.Fatalf("failed bubble must not appear in SentText: %q", res.SentText)
 	}
 }

@@ -333,3 +333,76 @@ func TestProfileMergeAndSyncGroupMembers(t *testing.T) {
 		t.Fatalf("old alias:阿明 should be removed after migrate")
 	}
 }
+
+func TestCommitDiaryAndArchiveAtomic(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "atomic.db"), embed.NewHashedNgramEmbedder(64), "幽夜")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.AppendHistory("G_ATOMIC",
+		chatctx.HistoryEntry{Role: "user", Content: "第一句测试对话", Time: "2026-12-25 10:00"},
+		chatctx.HistoryEntry{Role: "assistant", Content: "第一句测试回复", Time: "2026-12-25 10:01"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	_, ids, err := st.GetUnarchivedDialogueBatch("G_ATOMIC", 10)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("expected 2 unarchived ids, got len=%d err=%v", len(ids), err)
+	}
+
+	// 空内容应报错且不误标历史为已归档
+	if err := st.CommitDiaryAndArchive(DiaryRecord{Scope: "group:G_ATOMIC", Content: "   "}, ids); err == nil {
+		t.Fatalf("expected error on empty diary content")
+	}
+	if cnt := st.UnarchivedDialogueCount("G_ATOMIC"); cnt != 2 {
+		t.Fatalf("history must remain unarchived on failure, got %d", cnt)
+	}
+
+	// 正常提交：日记写入与历史归档在同一事务内同时完成
+	if err := st.CommitDiaryAndArchive(DiaryRecord{
+		Scope:       "group:G_ATOMIC",
+		Content:     "今天和大家一起聊了测试话题，很开心。",
+		SummaryTime: "2026-12-25 10:10",
+		CreatedAt:   time.Now().Unix(),
+	}, ids); err != nil {
+		t.Fatalf("CommitDiaryAndArchive failed: %v", err)
+	}
+	if cnt := st.UnarchivedDialogueCount("G_ATOMIC"); cnt != 0 {
+		t.Fatalf("expected 0 unarchived after atomic commit, got %d", cnt)
+	}
+	diaries, err := st.ListDiaries("group:G_ATOMIC", "", 10)
+	if err != nil || len(diaries) != 1 {
+		t.Fatalf("expected 1 committed diary, got len=%d err=%v", len(diaries), err)
+	}
+
+	// 真实事务回滚验证：日记插入成功但归档更新触发 SQLite 报错时，整个事务必须回滚（日记不落盘、历史仍未归档）
+	if err := st.AppendHistory("G_ROLLBACK",
+		chatctx.HistoryEntry{Role: "user", Content: "回滚测试对话", Time: "2026-12-25 11:00"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	_, rbIDs, err := st.GetUnarchivedDialogueBatch("G_ROLLBACK", 10)
+	if err != nil || len(rbIDs) != 1 {
+		t.Fatalf("expected 1 rollback test id, got %d err=%v", len(rbIDs), err)
+	}
+	if _, err := st.db.Exec(`CREATE TRIGGER fail_archive_update BEFORE UPDATE OF archived ON chat_history BEGIN SELECT RAISE(ABORT, 'simulated archive failure'); END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if err := st.CommitDiaryAndArchive(DiaryRecord{
+		Scope:       "group:G_ROLLBACK",
+		Content:     "这条日记应该随归档失败一起回滚掉。",
+		SummaryTime: "2026-12-25 11:05",
+		CreatedAt:   time.Now().Unix(),
+	}, rbIDs); err == nil {
+		t.Fatalf("expected CommitDiaryAndArchive to fail when archive update aborts")
+	}
+	if cnt := st.UnarchivedDialogueCount("G_ROLLBACK"); cnt != 1 {
+		t.Fatalf("expected rollback history still unarchived (1), got %d", cnt)
+	}
+	rbDiaries, err := st.ListDiaries("group:G_ROLLBACK", "", 10)
+	if err != nil || len(rbDiaries) != 0 {
+		t.Fatalf("expected diary rolled back (0), got len=%d err=%v", len(rbDiaries), err)
+	}
+}
