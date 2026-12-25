@@ -213,7 +213,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/account/password", s.requireAuth(s.handleChangePassword))
 	s.mux.HandleFunc("/api/system/restart", s.requireAuth(s.handleRestart))
 	s.mux.HandleFunc("/api/audio", s.requireAuth(s.handleAudio))
-	s.mux.HandleFunc("/api/audio/ingest", s.handleAudioIngest)
+	s.mux.HandleFunc("/api/audio/ingest", s.requireAuth(s.handleAudioIngest))
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {

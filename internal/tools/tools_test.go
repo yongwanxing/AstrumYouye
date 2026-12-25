@@ -1230,19 +1230,29 @@ func TestPersistentSetReminderTool(t *testing.T) {
 		t.Fatalf("expected #2 removed and #1 kept, got %+v", ls2)
 	}
 
-	// 5. 群聊提醒归属：默认用 tc.UserID，显式传 target_user_id 时覆盖（避免多人防抖批次 @ 错人）
-	grpTC := ToolContext{ChatID: "G_REM_AT", Mode: "group", UserID: 111111}
+	// 5. 群聊提醒归属与防借刀 @ 骚扰护栏：
+	// - 非主人默认用 tc.UserID；
+	// - 非主人指定本批次内真实发言人（BatchUserIDs）允许纠偏；
+	// - 非主人指定无关路人 QQ 必须被拦截并安全回退为 tc.UserID；
+	// - 纯主人批次（IsMaster && !BatchHasNonMaster）允许指定任意群友 QQ。
+	grpTC := ToolContext{ChatID: "G_REM_AT", Mode: "group", UserID: 111111, BatchUserIDs: []int64{111111, 222222}}
 	addDefault := reg.Execute(context.Background(), grpTC, "set_reminder", `{"delay_seconds":600,"message":"默认提醒小明"}`)
-	addExplicit := reg.Execute(context.Background(), grpTC, "set_reminder", `{"delay_seconds":600,"message":"指定提醒小红","target_user_id":"222222"}`)
-	if !addDefault.Success || !addExplicit.Success {
-		t.Fatalf("group reminders failed: %+v / %+v", addDefault, addExplicit)
+	addInBatch := reg.Execute(context.Background(), grpTC, "set_reminder", `{"delay_seconds":600,"message":"批次内纠偏提醒小红","target_user_id":"222222"}`)
+	addHijack := reg.Execute(context.Background(), grpTC, "set_reminder", `{"delay_seconds":600,"message":"越权尝试艾特无关路人","target_user_id":"999999"}`)
+	masterTC := ToolContext{ChatID: "G_REM_AT", Mode: "group", IsMaster: true, BatchHasNonMaster: false, UserID: 100001}
+	addByMaster := reg.Execute(context.Background(), masterTC, "set_reminder", `{"delay_seconds":600,"message":"主人指定提醒群友","target_user_id":"888888"}`)
+	if !addDefault.Success || !addInBatch.Success || !addHijack.Success || !addByMaster.Success {
+		t.Fatalf("group reminders failed: %+v / %+v / %+v / %+v", addDefault, addInBatch, addHijack, addByMaster)
 	}
 	grpItems, err := st.ListPendingReminders("G_REM_AT", 10)
-	if err != nil || len(grpItems) != 2 {
-		t.Fatalf("expected 2 group reminders, got len=%d err=%v", len(grpItems), err)
+	if err != nil || len(grpItems) != 4 {
+		t.Fatalf("expected 4 group reminders, got len=%d err=%v", len(grpItems), err)
 	}
-	if grpItems[0].CreatorUserID != 111111 || grpItems[1].CreatorUserID != 222222 {
-		t.Fatalf("unexpected reminder creators: %+v", grpItems)
+	if grpItems[0].CreatorUserID != 111111 ||
+		grpItems[1].CreatorUserID != 222222 ||
+		grpItems[2].CreatorUserID != 111111 ||
+		grpItems[3].CreatorUserID != 888888 {
+		t.Fatalf("unexpected reminder creators (expected [111111, 222222, 111111, 888888]): %+v", grpItems)
 	}
 }
 

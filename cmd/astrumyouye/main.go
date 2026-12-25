@@ -324,10 +324,16 @@ func main() {
 			batchHasNonMaster := false
 			var primaryUserID int64
 			var calledUserID int64
+			var batchUserIDs []int64
+			seenBatchUID := map[int64]bool{}
 			for _, m := range batch {
 				rawTexts = append(rawTexts, m.RawText)
 				if m.UserID > 0 {
 					speakerIDs = append(speakerIDs, strconv.FormatInt(m.UserID, 10))
+					if !seenBatchUID[m.UserID] {
+						seenBatchUID[m.UserID] = true
+						batchUserIDs = append(batchUserIDs, m.UserID)
+					}
 					primaryUserID = m.UserID
 					if m.Called {
 						calledUserID = m.UserID
@@ -671,9 +677,10 @@ func main() {
 			}
 
 			var toolThoughts []string
+			var sentToolThoughts []string
 			chatRes, _, err := tools.RunLoopWithHooks(
 				runCtx, llmClient, reg,
-				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, BatchHasNonMaster: batchHasNonMaster, UserID: primaryUserID},
+				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, BatchHasNonMaster: batchHasNonMaster, UserID: primaryUserID, BatchUserIDs: batchUserIDs},
 				msgs, cfg.Timing.ToolCallMaxRounds, streamer,
 				tools.LoopHooks{
 					ForceReply: forceReply,
@@ -685,13 +692,15 @@ func main() {
 					},
 					OnMidTurnDrain: midTurnDrain,
 					OnToolThought: func(toSend, fullThought string) {
-						if strings.TrimSpace(toSend) != "" {
+						if trimmed := strings.TrimSpace(toSend); trimmed != "" {
 							if mode == "group" && !memStore.IsGroupActive(chatID) {
 								log.Printf("[ToolThought] [%s] 会话已关闭，拦截阶段性台词发送", chatID)
 								return
 							}
-							log.Printf("[ToolThought] [%s] 实时发出阶段性台词: %s", chatID, toSend)
-							_ = gw.SendText(runCtx, chatID, mode, toSend)
+							log.Printf("[ToolThought] [%s] 实时发出阶段性台词: %s", chatID, trimmed)
+							if serr := gw.SendText(runCtx, chatID, mode, trimmed); serr == nil {
+								sentToolThoughts = append(sentToolThoughts, trimmed)
+							}
 						}
 						if strings.TrimSpace(fullThought) != "" {
 							toolThoughts = append(toolThoughts, strings.TrimSpace(fullThought))
@@ -715,12 +724,16 @@ func main() {
 						Role: "user", Content: combinedText, Time: nowStr, ImageAttachments: curAtts,
 					})
 				}
+				var assistantParts []string
+				if len(sentToolThoughts) > 0 {
+					assistantParts = append(assistantParts, sentToolThoughts...)
+				}
 				if p := strings.TrimSpace(partialAssistant); p != "" {
-					if len(toolThoughts) > 0 {
-						p = strings.Join(append(toolThoughts, p), "\n")
-					}
+					assistantParts = append(assistantParts, p)
+				}
+				if len(assistantParts) > 0 {
 					entries = append(entries, chatctx.HistoryEntry{
-						Role: "assistant", Content: p, Time: nowStr,
+						Role: "assistant", Content: strings.Join(assistantParts, "\n"), Time: nowStr,
 					})
 				}
 				if len(entries) > 0 {

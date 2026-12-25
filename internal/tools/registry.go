@@ -29,6 +29,7 @@ type ToolContext struct {
 	IsMaster          bool
 	BatchHasNonMaster bool // 防抖窗口同批中若混有非主人消息，高危宿主机工具（如 run_bash/maid delegate）拒收以防搭顺风车注入
 	UserID            int64
+	BatchUserIDs      []int64 // 本批次实际发过言的成员 QQ（用于群聊定时提醒等防越权借刀 @ 无关人员）
 }
 
 // SessionAffinityKey 生成脱敏且同一会话稳定的亲和键，供多账号号池代理将同群/同私聊粘性路由至同一上游凭证以复用 KV-Cache。

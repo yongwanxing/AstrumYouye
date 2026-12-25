@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,7 +173,12 @@ func (e *Engine) Run(ctx context.Context) {
 			}
 			remTime := now
 			go func() {
-				defer e.reminderRunning.Store(false)
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[Scheduler] 定时提醒协程异常已恢复: %v\n%s", r, debug.Stack())
+					}
+					e.reminderRunning.Store(false)
+				}()
 				remCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 				defer cancel()
 				e.tickReminders(remCtx, remTime)
@@ -184,7 +190,12 @@ func (e *Engine) Run(ctx context.Context) {
 			}
 			tickTime := now
 			go func() {
-				defer e.heavyTickRunning.Store(false)
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[Scheduler] 重型调度协程异常已恢复: %v\n%s", r, debug.Stack())
+					}
+					e.heavyTickRunning.Store(false)
+				}()
 				e.runHeavyTick(ctx, tickTime)
 			}()
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -946,7 +947,24 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 				if len(args.TargetUserID) > 0 {
 					rawUID := strings.Trim(strings.TrimSpace(string(args.TargetUserID)), `"`)
 					if parsedUID, uerr := strconv.ParseInt(rawUID, 10, 64); uerr == nil && parsedUID > 0 {
-						creatorUID = parsedUID
+						allowed := false
+						if tc.IsMaster && !tc.BatchHasNonMaster {
+							allowed = true
+						} else if parsedUID == tc.UserID {
+							allowed = true
+						} else {
+							for _, buid := range tc.BatchUserIDs {
+								if buid == parsedUID {
+									allowed = true
+									break
+								}
+							}
+						}
+						if allowed {
+							creatorUID = parsedUID
+						} else {
+							log.Printf("[Reminder] 拦截非主人越权指定 target_user_id=%d (chat=%s caller=%d)，已安全回退为 %d", parsedUID, tc.ChatID, tc.UserID, tc.UserID)
+						}
 					}
 				}
 				if !isSandbox && deps.Memory != nil {
