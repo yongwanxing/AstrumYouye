@@ -10,15 +10,16 @@ import (
 
 // ReminderRecord 表示一条持久化在 SQLite 中的定时/循环提醒（重启永不丢失）。
 type ReminderRecord struct {
-	ID          int64  `json:"id"`
-	ChatID      string `json:"chat_id"`
-	Mode        string `json:"mode"`
-	Message     string `json:"message"`
-	DueAt       int64  `json:"due_at"`
-	RepeatRule  string `json:"repeat_rule"` // "" | "daily" | "weekly" | "weekday"
-	Status      string `json:"status"`      // "pending" | "done" | "canceled"
-	CreatedAt   int64  `json:"created_at"`
-	LastFiredAt int64  `json:"last_fired_at"`
+	ID            int64  `json:"id"`
+	ChatID        string `json:"chat_id"`
+	Mode          string `json:"mode"`
+	Message       string `json:"message"`
+	DueAt         int64  `json:"due_at"`
+	RepeatRule    string `json:"repeat_rule"` // "" | "daily" | "weekly" | "weekday"
+	Status        string `json:"status"`      // "pending" | "done" | "canceled"
+	CreatedAt     int64  `json:"created_at"`
+	LastFiredAt   int64  `json:"last_fired_at"`
+	CreatorUserID int64  `json:"creator_user_id"` // 设置提醒者 QQ（群聊触发时用于 @ 对应成员）
 }
 
 // NormalizeRepeatRule 规范化循环提醒规则。
@@ -77,17 +78,25 @@ func NextReminderDueAt(prevDue time.Time, rule string, now time.Time) (time.Time
 	return next, true
 }
 
-// CreateReminder 写入一条新的持久化提醒并返回自增 ID。
+// CreateReminder 写入一条新的持久化提醒并返回自增 ID（兼容旧签名，不指定创建者）。
 func (s *Store) CreateReminder(chatID, mode, message string, dueAt time.Time, repeatRule string) (int64, error) {
+	return s.CreateReminderWithCreator(chatID, mode, message, dueAt, repeatRule, 0)
+}
+
+// CreateReminderWithCreator 写入一条带设置者 QQ 的持久化提醒，群聊触发时可精准 @ 对应成员。
+func (s *Store) CreateReminderWithCreator(chatID, mode, message string, dueAt time.Time, repeatRule string, creatorUserID int64) (int64, error) {
 	msg := strings.TrimSpace(message)
 	if chatID == "" || msg == "" {
 		return 0, fmt.Errorf("chat_id or message empty")
 	}
+	if creatorUserID < 0 {
+		creatorUserID = 0
+	}
 	rule := NormalizeRepeatRule(repeatRule)
 	res, err := s.db.Exec(
-		`INSERT INTO reminders(chat_id, mode, message, due_at, repeat_rule, status, created_at, last_fired_at)
-		 VALUES(?, ?, ?, ?, ?, 'pending', ?, 0)`,
-		chatID, mode, msg, dueAt.Unix(), rule, time.Now().Unix(),
+		`INSERT INTO reminders(chat_id, mode, message, due_at, repeat_rule, status, created_at, last_fired_at, creator_user_id)
+		 VALUES(?, ?, ?, ?, ?, 'pending', ?, 0, ?)`,
+		chatID, mode, msg, dueAt.Unix(), rule, time.Now().Unix(), creatorUserID,
 	)
 	if err != nil {
 		return 0, err
@@ -101,7 +110,7 @@ func (s *Store) ListPendingReminders(chatID string, limit int) ([]ReminderRecord
 		limit = 20
 	}
 	rows, err := s.db.Query(
-		`SELECT id, chat_id, mode, message, due_at, repeat_rule, status, created_at, last_fired_at
+		`SELECT id, chat_id, mode, message, due_at, repeat_rule, status, created_at, last_fired_at, COALESCE(creator_user_id, 0)
 		 FROM reminders WHERE chat_id = ? AND status = 'pending'
 		 ORDER BY due_at ASC LIMIT ?`,
 		chatID, limit,
@@ -113,7 +122,7 @@ func (s *Store) ListPendingReminders(chatID string, limit int) ([]ReminderRecord
 	var out []ReminderRecord
 	for rows.Next() {
 		var r ReminderRecord
-		if err := rows.Scan(&r.ID, &r.ChatID, &r.Mode, &r.Message, &r.DueAt, &r.RepeatRule, &r.Status, &r.CreatedAt, &r.LastFiredAt); err == nil {
+		if err := rows.Scan(&r.ID, &r.ChatID, &r.Mode, &r.Message, &r.DueAt, &r.RepeatRule, &r.Status, &r.CreatedAt, &r.LastFiredAt, &r.CreatorUserID); err == nil {
 			out = append(out, r)
 		}
 	}
@@ -139,7 +148,7 @@ func (s *Store) ListDueReminders(now time.Time, limit int) ([]ReminderRecord, er
 		limit = 20
 	}
 	rows, err := s.db.Query(
-		`SELECT id, chat_id, mode, message, due_at, repeat_rule, status, created_at, last_fired_at
+		`SELECT id, chat_id, mode, message, due_at, repeat_rule, status, created_at, last_fired_at, COALESCE(creator_user_id, 0)
 		 FROM reminders WHERE status = 'pending' AND due_at <= ?
 		 ORDER BY due_at ASC LIMIT ?`,
 		now.Unix(), limit,
@@ -151,11 +160,20 @@ func (s *Store) ListDueReminders(now time.Time, limit int) ([]ReminderRecord, er
 	var out []ReminderRecord
 	for rows.Next() {
 		var r ReminderRecord
-		if err := rows.Scan(&r.ID, &r.ChatID, &r.Mode, &r.Message, &r.DueAt, &r.RepeatRule, &r.Status, &r.CreatedAt, &r.LastFiredAt); err == nil {
+		if err := rows.Scan(&r.ID, &r.ChatID, &r.Mode, &r.Message, &r.DueAt, &r.RepeatRule, &r.Status, &r.CreatedAt, &r.LastFiredAt, &r.CreatorUserID); err == nil {
 			out = append(out, r)
 		}
 	}
 	return out, nil
+}
+
+// IsReminderPending 在实际发送前复核提醒是否仍处于 pending 状态，避免刚刚取消的提醒在批量发送窗口内被误发。
+func (s *Store) IsReminderPending(id int64) bool {
+	var status string
+	if err := s.db.QueryRow(`SELECT status FROM reminders WHERE id = ?`, id).Scan(&status); err != nil {
+		return false
+	}
+	return status == "pending"
 }
 
 // CompleteOrAdvanceReminder 在提醒触发后更新状态：单次提醒标记 done，循环提醒平滑推进到下一次 due_at。
@@ -168,7 +186,7 @@ func (s *Store) CompleteOrAdvanceReminder(rec ReminderRecord, now time.Time) err
 		return err
 	}
 	_, err := s.db.Exec(
-		`UPDATE reminders SET status = 'done', last_fired_at = ? WHERE id = ?`,
+		`UPDATE reminders SET status = 'done', last_fired_at = ? WHERE id = ? AND status = 'pending'`,
 		now.Unix(), rec.ID,
 	)
 	return err
@@ -176,10 +194,22 @@ func (s *Store) CompleteOrAdvanceReminder(rec ReminderRecord, now time.Time) err
 
 // --- 陪伴系统通用持久化 KV（每日小日子状态、生日去重、主机主动关怀冷却等） ---
 
-func (s *Store) GetCompanionKV(key string) string {
+// GetCompanionKVChecked 区分“记录不存在”与真实 SQLite 查询异常，供防重关键路径做保守判定。
+func (s *Store) GetCompanionKVChecked(key string) (string, error) {
 	var val string
 	err := s.db.QueryRow(`SELECT value FROM companion_kv WHERE key = ?`, key).Scan(&val)
-	if err == sql.ErrNoRows || err != nil {
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return val, nil
+}
+
+func (s *Store) GetCompanionKV(key string) string {
+	val, err := s.GetCompanionKVChecked(key)
+	if err != nil {
 		return ""
 	}
 	return val

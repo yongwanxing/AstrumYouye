@@ -41,12 +41,54 @@ func (e *Engine) hasCompanionSent(key string) bool {
 	return e.isSentGuarded(key) || e.memory.GetCompanionKV(key) != ""
 }
 
+func reminderBackoffDuration(failCount int) time.Duration {
+	switch {
+	case failCount <= 1:
+		return 30 * time.Second
+	case failCount == 2:
+		return 1 * time.Minute
+	case failCount == 3:
+		return 5 * time.Minute
+	default:
+		return 15 * time.Minute
+	}
+}
+
+func (e *Engine) isReminderBackedOff(id int64, now time.Time) bool {
+	e.remRetryMu.Lock()
+	defer e.remRetryMu.Unlock()
+	if st, ok := e.remRetry[id]; ok && now.Before(st.nextTryAt) {
+		return true
+	}
+	return false
+}
+
+func (e *Engine) recordReminderFailure(id int64, now time.Time) (int, time.Duration) {
+	e.remRetryMu.Lock()
+	defer e.remRetryMu.Unlock()
+	if e.remRetry == nil {
+		e.remRetry = map[int64]reminderRetryState{}
+	}
+	st := e.remRetry[id]
+	st.failCount++
+	wait := reminderBackoffDuration(st.failCount)
+	st.nextTryAt = now.Add(wait)
+	e.remRetry[id] = st
+	return st.failCount, wait
+}
+
+func (e *Engine) clearReminderRetry(id int64) {
+	e.remRetryMu.Lock()
+	defer e.remRetryMu.Unlock()
+	delete(e.remRetry, id)
+}
+
 // tickReminders 高精度检查并触发已到期的持久化提醒（每 10 秒轮询一次，支持单次与每天/每周/工作日循环）。
 func (e *Engine) tickReminders(ctx context.Context, now time.Time) {
 	if e.memory == nil || e.gw == nil || !e.gw.IsConnected() {
 		return
 	}
-	dueList, err := e.memory.ListDueReminders(now, 10)
+	dueList, err := e.memory.ListDueReminders(now, 30)
 	if err != nil {
 		log.Printf("[Reminder] 查询到期提醒失败: %v", err)
 		return
@@ -55,11 +97,23 @@ func (e *Engine) tickReminders(ctx context.Context, now time.Time) {
 		return
 	}
 	for _, rec := range dueList {
+		if ctx.Err() != nil {
+			return
+		}
+		if e.isReminderBackedOff(rec.ID, now) {
+			continue
+		}
 		guardKey := fmt.Sprintf("rem:%d:%d", rec.ID, rec.DueAt)
 		if e.isSentGuarded(guardKey) {
 			if err := e.memory.CompleteOrAdvanceReminder(rec, now); err != nil {
 				log.Printf("[Reminder] 重试推进提醒 #%d 状态仍失败: %v", rec.ID, err)
+			} else {
+				e.clearReminderRetry(rec.ID)
 			}
+			continue
+		}
+		if !e.memory.IsReminderPending(rec.ID) {
+			e.clearReminderRetry(rec.ID)
 			continue
 		}
 		if strings.HasPrefix(rec.ChatID, "webui_sandbox") {
@@ -75,10 +129,22 @@ func (e *Engine) tickReminders(ctx context.Context, now time.Time) {
 			continue
 		}
 		text := "⏰ 幽夜定时提醒：" + rec.Message
-		if err := e.gw.SendText(ctx, rec.ChatID, rec.Mode, text); err != nil {
-			log.Printf("[Reminder] 发送提醒 #%d (%s) 失败: %v", rec.ID, rec.ChatID, err)
+		var sendErr error
+		if rec.Mode == "group" && rec.CreatorUserID > 0 {
+			if gid, gerr := strconv.ParseInt(rec.ChatID, 10, 64); gerr == nil && gid > 0 {
+				sendErr = e.gw.SendGroupAt(ctx, gid, []int64{rec.CreatorUserID}, text)
+			} else {
+				sendErr = e.gw.SendText(ctx, rec.ChatID, rec.Mode, text)
+			}
+		} else {
+			sendErr = e.gw.SendText(ctx, rec.ChatID, rec.Mode, text)
+		}
+		if sendErr != nil {
+			fails, wait := e.recordReminderFailure(rec.ID, now)
+			log.Printf("[Reminder] 发送提醒 #%d (%s) 失败 (第 %d 次，%s 后重试): %v", rec.ID, rec.ChatID, fails, wait, sendErr)
 			continue
 		}
+		e.clearReminderRetry(rec.ID)
 		e.markSentGuard(guardKey)
 		if err := e.memory.CompleteOrAdvanceReminder(rec, now); err != nil {
 			log.Printf("[Reminder] 推进提醒 #%d 状态失败: %v（已启用进程内防刷屏兜底）", rec.ID, err)

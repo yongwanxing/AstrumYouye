@@ -49,6 +49,11 @@ type OneBotEvent struct {
 	Data    map[string]any  `json:"-"`
 }
 
+// IsSuccess 判断 OneBot / NapCat 动作回执是否明确成功（status 为 ok 或兼容空串，且 retcode==0）。
+func (e OneBotEvent) IsSuccess() bool {
+	return (e.Status == "" || e.Status == "ok") && e.Retcode == 0
+}
+
 // ErrorDetail 提取 OneBot / NapCat 动作失败响应里的可读错误说明（wording / string message / retcode）。
 func (e OneBotEvent) ErrorDetail() string {
 	var parts []string
@@ -385,7 +390,7 @@ func (g *OneBotGateway) handleAsyncSentEcho(ev OneBotEvent) {
 	if !ok {
 		return
 	}
-	if (ev.Status != "" && ev.Status != "ok") || ev.Retcode != 0 {
+	if !ev.IsSuccess() {
 		log.Printf("[OneBot] 异步发送失败 [%s] mode=%s kind=%s (%s) preview=%q",
 			meta.chatID, meta.mode, meta.kind, ev.ErrorDetail(), meta.preview)
 		return
@@ -624,8 +629,8 @@ func (g *OneBotGateway) SendGroupAt(ctx context.Context, groupID int64, targetQQ
 	if err != nil {
 		return err
 	}
-	if resp.Status != "ok" && resp.Retcode != 0 {
-		return fmt.Errorf("onebot group at send failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	if !resp.IsSuccess() {
+		return fmt.Errorf("onebot group at send failed: %s", resp.ErrorDetail())
 	}
 	if mid := extractOneBotMessageID(resp.Data); mid != 0 {
 		g.RecordSentMessage(chatID, "group", mid, "at", "@群友 "+strings.TrimSpace(text))
@@ -691,6 +696,11 @@ func (g *OneBotGateway) SendPrivateMessage(ctx context.Context, userID int64, gr
 
 // Call 发送带 echo 的 OneBot 动作并等待响应（用于媒体发送等必须确认结果的动作）。
 func (g *OneBotGateway) Call(ctx context.Context, action string, params map[string]any, timeout time.Duration) (OneBotEvent, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return OneBotEvent{}, err
+		}
+	}
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
@@ -765,8 +775,8 @@ func (g *OneBotGateway) SendLocalImage(ctx context.Context, chatID, mode, localP
 	if err != nil {
 		return err
 	}
-	if resp.Status != "ok" && resp.Retcode != 0 {
-		return fmt.Errorf("onebot media send failed: status=%s retcode=%d", resp.Status, resp.Retcode)
+	if !resp.IsSuccess() {
+		return fmt.Errorf("onebot media send failed: %s", resp.ErrorDetail())
 	}
 	if mid := extractOneBotMessageID(resp.Data); mid != 0 {
 		kind := "image"

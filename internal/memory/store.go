@@ -240,7 +240,8 @@ CREATE TABLE IF NOT EXISTS reminders (
 	repeat_rule TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'pending',
 	created_at INTEGER NOT NULL,
-	last_fired_at INTEGER NOT NULL DEFAULT 0
+	last_fired_at INTEGER NOT NULL DEFAULT 0,
+	creator_user_id INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);
 
@@ -253,16 +254,38 @@ CREATE TABLE IF NOT EXISTS companion_kv (
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err
 	}
-	// 幂等兼容老库：自动补齐 jargon.evidence_json、user_profiles.persona_images_json 与 chat_history.attachments_json / archived 列，绝不丢失已有数据
+	// 幂等兼容老库：自动补齐 jargon.evidence_json、user_profiles.persona_images_json、chat_history.attachments_json / archived 与 reminders.creator_user_id 列，绝不丢失已有数据
 	_, _ = s.db.Exec(`ALTER TABLE jargon ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE user_profiles ADD COLUMN persona_images_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE chat_history ADD COLUMN attachments_json TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE reminders ADD COLUMN creator_user_id INTEGER NOT NULL DEFAULT 0`)
+	if !s.tableHasColumn("reminders", "creator_user_id") {
+		return fmt.Errorf("reminders table migration failed: missing creator_user_id column")
+	}
 	if _, aerr := s.db.Exec(`ALTER TABLE chat_history ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`); aerr == nil {
 		// 首次迁移老库时把 1 小时前的陈旧历史标记为已归档，避免把几周前写过日记的记录重复总结一遍
 		cutoff := time.Now().Add(-1 * time.Hour).Unix()
 		_, _ = s.db.Exec(`UPDATE chat_history SET archived = 1 WHERE created_at > 0 AND created_at < ?`, cutoff)
 	}
 	return nil
+}
+
+func (s *Store) tableHasColumn(table, column string) bool {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil && strings.EqualFold(name, column) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- 统计信息（供控制台大盘展示） ---

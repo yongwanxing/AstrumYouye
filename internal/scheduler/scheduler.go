@@ -47,9 +47,6 @@ type Engine struct {
 
 	mu               sync.Mutex
 	chats            map[string]*chatActivity
-	lastSignD        string
-	lastLikeD        string
-	lastPosterD      string
 	lastStatusPollAt time.Time
 	lastBdayCheckAt  time.Time
 	lastMasterSnap   tools.MasterStatusSnapshot
@@ -57,8 +54,16 @@ type Engine struct {
 	focusStreak      int
 	lifeGenInFlight  bool
 	heavyTickRunning atomic.Bool
+	reminderRunning  atomic.Bool
 	sentGuardMu      sync.Mutex
 	sentGuard        map[string]bool
+	remRetryMu       sync.Mutex
+	remRetry         map[int64]reminderRetryState
+}
+
+type reminderRetryState struct {
+	failCount int
+	nextTryAt time.Time
 }
 
 // SetExtras 挂载可选的群黑话自动矿工与每日群报海报渲染依赖。
@@ -161,8 +166,17 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-reminderTicker.C:
-			// 10 秒高频提醒保持独立轻量执行，绝不被耗时大模型任务阻塞
-			e.tickReminders(ctx, now)
+			// 10 秒高频提醒独立防重入异步执行：避免群 @ 提醒同步等待回执时阻塞调度主循环
+			if !e.reminderRunning.CompareAndSwap(false, true) {
+				continue
+			}
+			remTime := now
+			go func() {
+				defer e.reminderRunning.Store(false)
+				remCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				defer cancel()
+				e.tickReminders(remCtx, remTime)
+			}()
 		case now := <-ticker.C:
 			// 60 秒周期内含多项大模型/IO 重型任务：放入防重入后台协程并设上限超时，避免阻塞 reminderTicker
 			if !e.heavyTickRunning.CompareAndSwap(false, true) {
@@ -183,12 +197,27 @@ func (e *Engine) runHeavyTick(appCtx context.Context, tickTime time.Time) {
 	defer cancel()
 	e.tickAutoDiary(heavyCtx, tickTime)
 	e.tickIceBreak(appCtx, tickTime)
+	if heavyCtx.Err() != nil {
+		return
+	}
 	e.tickDailyJobs(heavyCtx, tickTime)
+	if heavyCtx.Err() != nil {
+		return
+	}
 	e.tickDailyPoster(heavyCtx, tickTime)
+	if heavyCtx.Err() != nil {
+		return
+	}
 	e.tickDailyLifeState(heavyCtx, tickTime)
+	if heavyCtx.Err() != nil {
+		return
+	}
 	e.tickMasterStatusCompanion(heavyCtx, tickTime)
+	if heavyCtx.Err() != nil {
+		return
+	}
 	e.tickBirthdayAndScheduleCare(heavyCtx, tickTime)
-	if e.jargonMiner != nil {
+	if heavyCtx.Err() == nil && e.jargonMiner != nil {
 		e.jargonMiner.Tick(heavyCtx, tickTime)
 	}
 }
@@ -347,9 +376,16 @@ func (e *Engine) isDailyDone(key string) bool {
 	if e.isSentGuarded(key) {
 		return true
 	}
-	if e.memory != nil && e.memory.GetCompanionKV(key) != "" {
-		e.markSentGuard(key)
-		return true
+	if e.memory != nil {
+		val, err := e.memory.GetCompanionKVChecked(key)
+		if err != nil {
+			log.Printf("[DailyTask] 查询持久化完成标记 %s 失败: %v（本轮保守跳过，待下次补偿重试）", key, err)
+			return true
+		}
+		if val != "" {
+			e.markSentGuard(key)
+			return true
+		}
 	}
 	return false
 }
@@ -361,10 +397,6 @@ func (e *Engine) markDailyDone(key, today, tag string) {
 			log.Printf("[%s] 持久化每日完成标记 %s 失败: %v（已启用进程内防重）", tag, key, err)
 		}
 	}
-}
-
-func isOneBotCallSuccess(resp gateway.OneBotEvent) bool {
-	return (resp.Status == "" || resp.Status == "ok") && resp.Retcode == 0
 }
 
 func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
@@ -379,6 +411,9 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 
 	if e.cfg.DailyJobs.SignEnabled && withinDailyWindow(now, e.cfg.DailyJobs.SignTime, 10) {
 		for _, gid := range e.cfg.DailyJobs.SignGroups {
+			if ctx.Err() != nil {
+				return
+			}
 			signKey := fmt.Sprintf("daily_sign:%d:%s", gid, today)
 			if e.isDailyDone(signKey) {
 				continue
@@ -392,7 +427,7 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 				log.Printf("[DailyJobs] 群 %d 打卡通信失败: %v", gid, err)
 				continue
 			}
-			if !isOneBotCallSuccess(resp) {
+			if !resp.IsSuccess() {
 				log.Printf("[DailyJobs] 群 %d 打卡业务失败: %s", gid, resp.ErrorDetail())
 				continue
 			}
@@ -402,6 +437,9 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 	}
 
 	if e.cfg.DailyJobs.LikeEnabled && withinDailyWindow(now, e.cfg.DailyJobs.LikeTime, 10) && e.cfg.Target.QQ > 0 {
+		if ctx.Err() != nil {
+			return
+		}
 		likeKey := fmt.Sprintf("daily_like:%d:%s", e.cfg.Target.QQ, today)
 		if !e.isDailyDone(likeKey) {
 			times := e.cfg.DailyJobs.LikesPerUser
@@ -411,7 +449,7 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 			resp, err := e.gw.Call(ctx, "send_like", map[string]any{"user_id": e.cfg.Target.QQ, "times": times}, 10*time.Second)
 			if err != nil {
 				log.Printf("[DailyJobs] 给主人点赞通信失败: %v", err)
-			} else if !isOneBotCallSuccess(resp) {
+			} else if !resp.IsSuccess() {
 				log.Printf("[DailyJobs] 给主人点赞业务失败: %s", resp.ErrorDetail())
 			} else {
 				e.markDailyDone(likeKey, today, "DailyJobs")
@@ -466,6 +504,13 @@ func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
 		if outPath == "" {
 			e.markDailyDone(posterKey, today, "DailyPoster")
 			log.Printf("[DailyPoster] 群 %s 今日消息不足 (%d < %d)，跳过发送", gidStr, stats.HumanMessages, minMsgs)
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if e.memory != nil && !e.memory.IsGroupActive(gidStr) {
+			log.Printf("[DailyPoster] 群 %s 在海报生成期间已闭麦，取消发送", gidStr)
 			continue
 		}
 		if err := e.gw.SendLocalImage(ctx, gidStr, "group", outPath, 0); err != nil {

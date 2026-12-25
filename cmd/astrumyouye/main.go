@@ -323,11 +323,15 @@ func main() {
 			isMaster := false
 			batchHasNonMaster := false
 			var primaryUserID int64
+			var calledUserID int64
 			for _, m := range batch {
 				rawTexts = append(rawTexts, m.RawText)
 				if m.UserID > 0 {
 					speakerIDs = append(speakerIDs, strconv.FormatInt(m.UserID, 10))
 					primaryUserID = m.UserID
+					if m.Called {
+						calledUserID = m.UserID
+					}
 				}
 				if m.IsMaster {
 					isMaster = true
@@ -337,6 +341,10 @@ func main() {
 				if m.Called {
 					forceReply = true
 				}
+			}
+			// 多人合并消息时优先归属明确呼唤幽夜的成员，避免被窗口内后续无关插话抢走主发言人归属
+			if calledUserID > 0 {
+				primaryUserID = calledUserID
 			}
 			plainBatch := strings.Join(rawTexts, " ")
 			// 1:1 复刻 Python：按发言人隔离判定，绝不因另一群友叫其他 bot 而连坐静默主人

@@ -855,19 +855,21 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 				"action":        map[string]any{"type": "string", "enum": []string{"add", "list", "cancel"}, "description": "add(创建，默认)、list(查看待触发提醒)、cancel(取消提醒)"},
 				"delay_seconds": map[string]any{"type": "integer", "description": "相对延迟秒数（5 到 2592000，即 30 天内；与 due_at 二选一）"},
 				"due_at":        map[string]any{"type": "string", "description": "绝对触发时间，如 '2026-12-18 09:00'、'12-18 09:00'、'明天 08:30'、'23:00'（与 delay_seconds 二选一）"},
-				"repeat":        map[string]any{"type": "string", "enum": []string{"none", "daily", "weekly", "weekday"}, "description": "可选循环规则：none(单次，默认)、daily(每天)、weekly(每周)、weekday(工作日)"},
-				"message":       map[string]any{"type": "string", "description": "action=add 时必填：到点提醒的内容"},
-				"reminder_id":   map[string]any{"type": "integer", "description": "action=cancel 时必填：要取消的提醒 ID"},
+				"repeat":         map[string]any{"type": "string", "enum": []string{"none", "daily", "weekly", "weekday"}, "description": "可选循环规则：none(单次，默认)、daily(每天)、weekly(每周)、weekday(工作日)"},
+				"message":        map[string]any{"type": "string", "description": "action=add 时必填：到点提醒的内容"},
+				"target_user_id": map[string]any{"type": "string", "description": "可选：群聊到点时要 @ 的目标成员 QQ 号（多人同时发言或替某人设提醒时，直接填对方消息里的 user_id；不填则默认 @ 本轮呼唤幽夜的成员）"},
+				"reminder_id":    map[string]any{"type": "integer", "description": "action=cancel 时必填：要取消的提醒 ID"},
 			},
 		},
 		Handler: func(_ context.Context, tc ToolContext, rawArgs string) ToolResult {
 			var args struct {
-				Action       string `json:"action"`
-				DelaySeconds int    `json:"delay_seconds"`
-				DueAt        string `json:"due_at"`
-				Repeat       string `json:"repeat"`
-				Message      string `json:"message"`
-				ReminderID   int64  `json:"reminder_id"`
+				Action       string          `json:"action"`
+				DelaySeconds int             `json:"delay_seconds"`
+				DueAt        string          `json:"due_at"`
+				Repeat       string          `json:"repeat"`
+				Message      string          `json:"message"`
+				TargetUserID json.RawMessage `json:"target_user_id"`
+				ReminderID   int64           `json:"reminder_id"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
 			act := strings.ToLower(strings.TrimSpace(args.Action))
@@ -940,8 +942,15 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 				if rule != "" {
 					repeatNote = "（" + memory.RepeatRuleLabel(rule) + "循环）"
 				}
+				creatorUID := tc.UserID
+				if len(args.TargetUserID) > 0 {
+					rawUID := strings.Trim(strings.TrimSpace(string(args.TargetUserID)), `"`)
+					if parsedUID, uerr := strconv.ParseInt(rawUID, 10, 64); uerr == nil && parsedUID > 0 {
+						creatorUID = parsedUID
+					}
+				}
 				if !isSandbox && deps.Memory != nil {
-					id, err := deps.Memory.CreateReminder(tc.ChatID, tc.Mode, msg, due, rule)
+					id, err := deps.Memory.CreateReminderWithCreator(tc.ChatID, tc.Mode, msg, due, rule, creatorUID)
 					if err != nil {
 						return ToolResult{Success: false, Error: err.Error(), Content: "写入提醒数据库失败：" + err.Error()}
 					}
@@ -953,7 +962,14 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 				if !isSandbox && deps.Gateway != nil {
 					chatID, mode := tc.ChatID, tc.Mode
 					time.AfterFunc(time.Until(due), func() {
-						_ = deps.Gateway.SendText(context.Background(), chatID, mode, "⏰ 幽夜定时提醒："+msg)
+						remindText := "⏰ 幽夜定时提醒：" + msg
+						if mode == "group" && creatorUID > 0 {
+							if gid, gerr := strconv.ParseInt(chatID, 10, 64); gerr == nil && gid > 0 {
+								_ = deps.Gateway.SendGroupAt(context.Background(), gid, []int64{creatorUID}, remindText)
+								return
+							}
+						}
+						_ = deps.Gateway.SendText(context.Background(), chatID, mode, remindText)
 					})
 				}
 				return ToolResult{

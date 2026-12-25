@@ -1229,6 +1229,21 @@ func TestPersistentSetReminderTool(t *testing.T) {
 	if strings.Contains(ls2.Content, "十分钟后看锅") || !strings.Contains(ls2.Content, "记得吃早饭") {
 		t.Fatalf("expected #2 removed and #1 kept, got %+v", ls2)
 	}
+
+	// 5. 群聊提醒归属：默认用 tc.UserID，显式传 target_user_id 时覆盖（避免多人防抖批次 @ 错人）
+	grpTC := ToolContext{ChatID: "G_REM_AT", Mode: "group", UserID: 111111}
+	addDefault := reg.Execute(context.Background(), grpTC, "set_reminder", `{"delay_seconds":600,"message":"默认提醒小明"}`)
+	addExplicit := reg.Execute(context.Background(), grpTC, "set_reminder", `{"delay_seconds":600,"message":"指定提醒小红","target_user_id":"222222"}`)
+	if !addDefault.Success || !addExplicit.Success {
+		t.Fatalf("group reminders failed: %+v / %+v", addDefault, addExplicit)
+	}
+	grpItems, err := st.ListPendingReminders("G_REM_AT", 10)
+	if err != nil || len(grpItems) != 2 {
+		t.Fatalf("expected 2 group reminders, got len=%d err=%v", len(grpItems), err)
+	}
+	if grpItems[0].CreatorUserID != 111111 || grpItems[1].CreatorUserID != 222222 {
+		t.Fatalf("unexpected reminder creators: %+v", grpItems)
+	}
 }
 
 

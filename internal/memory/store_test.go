@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -404,5 +405,71 @@ func TestCommitDiaryAndArchiveAtomic(t *testing.T) {
 	rbDiaries, err := st.ListDiaries("group:G_ROLLBACK", "", 10)
 	if err != nil || len(rbDiaries) != 0 {
 		t.Fatalf("expected diary rolled back (0), got len=%d err=%v", len(rbDiaries), err)
+	}
+}
+
+func TestReminderCreatorMigrationFromLegacyDB(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_rem.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 创建不含 creator_user_id 列的旧版 reminders 表并写入老记录
+	legacyDDL := `
+CREATE TABLE reminders (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	chat_id TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	message TEXT NOT NULL,
+	due_at INTEGER NOT NULL,
+	repeat_rule TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'pending',
+	created_at INTEGER NOT NULL,
+	last_fired_at INTEGER NOT NULL DEFAULT 0
+);`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	past := time.Now().Add(-10 * time.Second).Unix()
+	if _, err := rawDB.Exec(
+		`INSERT INTO reminders(chat_id, mode, message, due_at, repeat_rule, status, created_at, last_fired_at)
+		 VALUES('123456', 'group', '老版本提醒', ?, '', 'pending', ?, 0)`,
+		past, past,
+	); err != nil {
+		t.Fatalf("insert legacy reminder: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// 使用当前 Store 打开老库，应自动迁移出 creator_user_id 且保留老提醒
+	st, err := Open(dbPath, nil, "幽夜")
+	if err != nil {
+		t.Fatalf("open legacy db failed: %v", err)
+	}
+	defer st.Close()
+
+	due, err := st.ListDueReminders(time.Now(), 10)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("expected 1 migrated legacy reminder, got len=%d err=%v", len(due), err)
+	}
+	if due[0].Message != "老版本提醒" || due[0].CreatorUserID != 0 {
+		t.Fatalf("unexpected legacy reminder after migration: %+v", due[0])
+	}
+
+	// 新建带设置者 QQ 的提醒应完整保留 creator_user_id
+	newID, err := st.CreateReminderWithCreator("123456", "group", "新版本带艾特提醒", time.Now().Add(-5*time.Second), "", 77777777)
+	if err != nil || newID <= 0 {
+		t.Fatalf("CreateReminderWithCreator err: %v", err)
+	}
+	// 取消后 IsReminderPending 应为 false，且 CompleteOrAdvanceReminder 不应把 canceled 覆盖成 done
+	if ok, err := st.CancelReminder("123456", newID); err != nil || !ok {
+		t.Fatalf("CancelReminder failed: ok=%v err=%v", ok, err)
+	}
+	if st.IsReminderPending(newID) {
+		t.Fatalf("canceled reminder must not report pending")
+	}
+	_ = st.CompleteOrAdvanceReminder(ReminderRecord{ID: newID, DueAt: past}, time.Now())
+	var status string
+	if err := st.db.QueryRow(`SELECT status FROM reminders WHERE id = ?`, newID).Scan(&status); err != nil || status != "canceled" {
+		t.Fatalf("canceled status must not be overwritten, got %q err=%v", status, err)
 	}
 }
