@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -35,23 +36,55 @@ type ChatOptions struct {
 	Tools            []map[string]any
 	ToolChoice       any
 	Stream           bool
+	ChatID           string        // 可选：会话 ID（群号/私聊 QQ），用于支持多群独立模型路由
 	SessionID        string        // 可选：会话亲和标识（通过 HTTP X-Session-Id 供 CLIProxyAPI 等号池代理粘性复用同一凭证与 KV-Cache）
 	IdleTimeout      time.Duration // 可选：覆盖默认 sock_read 静默超时（如长视频多模态解读传 120s）
 	DisableBackup    bool          // 可选：禁止自动降级备线与触发主线熔断（如备线不支持原生视频）
+	Background       bool          // 可选：标记为后台低优先级任务（自动写日记/黑话/空间/陪伴/定时群报），独立并发限流、优先让路主聊、独立连接池且失败不污染主线熔断
 	OnTextDelta      func(string)
 	HasCommitted     func() bool
 	OnStreamReset    func()
 }
 
-// Client 负责长连接池、块间静默超时看门狗、主备自动熔断与全模型方言适配。
+type bgLaneCtxKey struct{}
+
+// WithBackground 返回携带后台低优先级 LLM 通道标记的上下文（适用于跨函数透传如定时群报）。
+func WithBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, bgLaneCtxKey{}, true)
+}
+
+// IsBackgroundContext 判断上下文是否标记为后台低优先级 LLM 通道。
+func IsBackgroundContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bgLaneCtxKey{}).(bool)
+	return v
+}
+
+// Client 负责长连接池、块间静默超时看门狗、主备自动熔断、前后台并发/连接隔离与全模型方言适配。
 type Client struct {
-	cfg        *config.Config
-	httpClient *http.Client
+	cfg          *config.Config
+	httpClient   *http.Client
+	bgHTTPClient *http.Client
+
+	bgSem      chan struct{} // 后台任务并发信号量（默认 1，避免日记/黑话/空间/海报同时打满上游）
+	bgYieldMax time.Duration // 前台活跃时后台单次最多让路时长（避免持续聊天导致后台永久饿死）
+
+	fgMu     sync.Mutex
+	fgActive int
+	fgIdleCh chan struct{}
 
 	mu              sync.Mutex
-	degraded        bool
-	lastFailTime    time.Time
+	degradedUntil   map[string]time.Time // 按线路 (baseURL|model) 独立熔断，避免 A 群的 Gemini 503 连坐 B 群的 GPT
 	recoverySeconds float64
+}
+
+func routeCircuitKey(r config.ModelRoute) string {
+	return strings.TrimRight(strings.TrimSpace(r.BaseURL), "/") + "|" + strings.TrimSpace(r.Model)
 }
 
 func NewClient(cfg *config.Config) *Client {
@@ -59,45 +92,175 @@ func NewClient(cfg *config.Config) *Client {
 	transport.MaxIdleConns = 32
 	transport.MaxIdleConnsPerHost = 16
 	transport.IdleConnTimeout = 90 * time.Second
+
+	bgTransport := http.DefaultTransport.(*http.Transport).Clone()
+	bgTransport.MaxIdleConns = 8
+	bgTransport.MaxIdleConnsPerHost = 2
+	bgTransport.IdleConnTimeout = 60 * time.Second
+
+	idleCh := make(chan struct{})
+	close(idleCh)
+
 	return &Client{
 		cfg: cfg,
 		// 不设总 Client.Timeout：由块间静默看门狗保护，绝不误杀长流式生成
 		httpClient:      &http.Client{Transport: transport},
+		bgHTTPClient:    &http.Client{Transport: bgTransport},
+		bgSem:           make(chan struct{}, 1),
+		bgYieldMax:      8 * time.Second,
+		fgIdleCh:        idleCh,
+		degradedUntil:   map[string]time.Time{},
 		recoverySeconds: 120.0,
 	}
 }
 
-func (c *Client) IsDegraded() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.degraded {
+func (c *Client) fgEnter() {
+	c.fgMu.Lock()
+	if c.fgActive == 0 {
+		c.fgIdleCh = make(chan struct{})
+	}
+	c.fgActive++
+	c.fgMu.Unlock()
+}
+
+func (c *Client) fgLeave() {
+	c.fgMu.Lock()
+	c.fgActive--
+	if c.fgActive == 0 {
+		close(c.fgIdleCh)
+	}
+	c.fgMu.Unlock()
+}
+
+func (c *Client) acquireBackgroundLane(ctx context.Context) (func(), error) {
+	if c.bgSem != nil {
+		select {
+		case c.bgSem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	release := func() {
+		if c.bgSem != nil {
+			<-c.bgSem
+		}
+	}
+
+	c.fgMu.Lock()
+	idleCh := c.fgIdleCh
+	c.fgMu.Unlock()
+
+	if idleCh != nil {
+		select {
+		case <-idleCh:
+			// 前台当前空闲，后台立刻放行
+		default:
+			yieldMax := c.bgYieldMax
+			if yieldMax <= 0 {
+				yieldMax = 8 * time.Second
+			}
+			timer := time.NewTimer(yieldMax)
+			select {
+			case <-idleCh:
+				timer.Stop()
+			case <-timer.C:
+				// 达到有界让路上限，放行以防后台任务在热聊期永久饿死
+			case <-ctx.Done():
+				timer.Stop()
+				release()
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return release, nil
+}
+
+func (c *Client) isRouteDegraded(r config.ModelRoute) bool {
+	key := routeCircuitKey(r)
+	if key == "|" {
 		return false
 	}
-	if time.Since(c.lastFailTime).Seconds() >= c.recoverySeconds {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until, ok := c.degradedUntil[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(c.degradedUntil, key)
 		return false
 	}
 	return true
 }
 
+func (c *Client) markRouteDegraded(r config.ModelRoute) {
+	key := routeCircuitKey(r)
+	if key == "|" {
+		return
+	}
+	rec := c.recoverySeconds
+	if rec <= 0 {
+		rec = 120.0
+	}
+	c.mu.Lock()
+	if c.degradedUntil == nil {
+		c.degradedUntil = map[string]time.Time{}
+	}
+	c.degradedUntil[key] = time.Now().Add(time.Duration(rec * float64(time.Second)))
+	c.mu.Unlock()
+}
+
+func (c *Client) clearRouteDegraded(r config.ModelRoute) {
+	key := routeCircuitKey(r)
+	c.mu.Lock()
+	delete(c.degradedUntil, key)
+	c.mu.Unlock()
+}
+
+func (c *Client) IsDegraded() bool {
+	return c.IsDegradedForChat("")
+}
+
+func (c *Client) IsDegradedForChat(chatID string) bool {
+	primary, _ := c.cfg.PrimaryAndBackupRoutesForChat(chatID)
+	return c.isRouteDegraded(primary)
+}
+
 func (c *Client) ResetCircuitBreaker() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.degraded = false
-	c.lastFailTime = time.Time{}
+	c.degradedUntil = map[string]time.Time{}
+	c.mu.Unlock()
 }
 
 func (c *Client) ActiveRoute() config.ModelRoute {
-	primary, backup := c.cfg.PrimaryAndBackupRoutes()
-	if c.IsDegraded() && strings.TrimSpace(backup.Model) != "" {
+	return c.ActiveRouteForChat("")
+}
+
+func (c *Client) ActiveRouteForChat(chatID string) config.ModelRoute {
+	primary, backup := c.cfg.PrimaryAndBackupRoutesForChat(chatID)
+	if c.isRouteDegraded(primary) && strings.TrimSpace(backup.Model) != "" {
 		return backup
 	}
 	return primary
 }
 
-// Chat 支持主线路优先、失败自动熔断切换备用线路（但一旦流式首句已发出，严禁重试/切线）。
+// Chat 支持多群独立模型路由、主线路优先、按线路独立熔断切换备用线路（但一旦流式首句已发出，严禁重试/切线）。
+// 后台任务（opts.Background 或 llm.WithBackground(ctx)）自动走独立并发信号量、前台让路与独立连接池，且失败不会污染前台主线熔断器。
 func (c *Client) Chat(ctx context.Context, messages []ChatMessage, opts ChatOptions) (*ChatResult, error) {
-	primary, backup := c.cfg.PrimaryAndBackupRoutes()
-	useBackupFirst := c.IsDegraded() && strings.TrimSpace(backup.Model) != ""
+	isBG := opts.Background || IsBackgroundContext(ctx)
+	if isBG {
+		release, err := c.acquireBackgroundLane(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	} else {
+		c.fgEnter()
+		defer c.fgLeave()
+	}
+
+	primary, backup := c.cfg.PrimaryAndBackupRoutesForChat(opts.ChatID)
+	useBackupFirst := c.isRouteDegraded(primary) && strings.TrimSpace(backup.Model) != ""
 
 	route := primary
 	altRoute := backup
@@ -106,10 +269,10 @@ func (c *Client) Chat(ctx context.Context, messages []ChatMessage, opts ChatOpti
 		altRoute = primary
 	}
 
-	res, err := c.callRoute(ctx, route, messages, opts)
+	res, err := c.callRoute(ctx, route, messages, opts, isBG)
 	if err == nil {
-		if !useBackupFirst {
-			c.ResetCircuitBreaker()
+		if !isBG && !useBackupFirst {
+			c.clearRouteDegraded(primary)
 		}
 		res.IsFallback = useBackupFirst
 		return res, nil
@@ -130,21 +293,23 @@ func (c *Client) Chat(ctx context.Context, messages []ChatMessage, opts ChatOpti
 		return nil, err
 	}
 
-	if !useBackupFirst {
-		c.mu.Lock()
-		c.degraded = true
-		c.lastFailTime = time.Now()
-		c.mu.Unlock()
+	// 后台任务失败绝不污染前台主线熔断状态（避免一次写日记/空间超时把主聊强制切到备线）
+	breakerNote := ""
+	if !isBG && !useBackupFirst {
+		c.markRouteDegraded(primary)
+		breakerNote = fmt.Sprintf("（已为 %s 熔断 %.0fs）", primary.Model, c.recoverySeconds)
 	}
 
 	if strings.TrimSpace(altRoute.Model) == "" || strings.TrimSpace(altRoute.BaseURL) == "" {
 		return nil, err
 	}
+	log.Printf("[LLM] 线路 %s(%s) 调用失败 (%v)，自动降级切往 %s(%s)%s",
+		route.Model, route.Profile, err, altRoute.Model, altRoute.Profile, breakerNote)
 	if opts.OnStreamReset != nil {
 		opts.OnStreamReset()
 	}
 
-	res2, err2 := c.callRoute(ctx, altRoute, messages, opts)
+	res2, err2 := c.callRoute(ctx, altRoute, messages, opts, isBG)
 	if err2 != nil {
 		return nil, fmt.Errorf("primary (%v) and backup (%v) both failed", err, err2)
 	}
@@ -152,7 +317,7 @@ func (c *Client) Chat(ctx context.Context, messages []ChatMessage, opts ChatOpti
 	return res2, nil
 }
 
-func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, messages []ChatMessage, opts ChatOptions) (*ChatResult, error) {
+func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, messages []ChatMessage, opts ChatOptions, isBG bool) (*ChatResult, error) {
 	baseURL := strings.TrimRight(strings.TrimSpace(route.BaseURL), "/")
 	if strings.HasSuffix(baseURL, "/chat/completions") {
 		baseURL = strings.TrimSuffix(baseURL, "/chat/completions")
@@ -191,7 +356,7 @@ func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, message
 		}
 	}
 
-	if effort := strings.ToLower(strings.TrimSpace(route.ReasoningEffort)); effort != "" {
+	if effort := strings.ToLower(strings.TrimSpace(route.ReasoningEffort)); effort != "" && !config.ModelHasExplicitEffortSuffix(route.Model) {
 		switch effort {
 		case "none", "low", "medium", "high", "xhigh":
 			payload["reasoning_effort"] = effort
@@ -235,7 +400,11 @@ func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, message
 	}
 
 	started := time.Now()
-	resp, err := c.httpClient.Do(req)
+	httpCli := c.httpClient
+	if isBG && c.bgHTTPClient != nil {
+		httpCli = c.bgHTTPClient
+	}
+	resp, err := httpCli.Do(req)
 	if err != nil {
 		if wd.fired() {
 			return nil, fmt.Errorf("llm idle timeout (%s)", idleTimeout)

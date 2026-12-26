@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -398,5 +399,206 @@ func TestClientFailoverAndNoRetryAfterCommit(t *testing.T) {
 	}
 	if backupHits.Load() != before2 {
 		t.Fatalf("backup must NOT be called when DisableBackup=true")
+	}
+}
+
+func TestBackgroundLaneIsolationYieldAndCircuitBreaker(t *testing.T) {
+	// 1. 后台并发信号量：同时发 3 个后台任务，实际并发必须严格 <= 1
+	var bgInFlight atomic.Int32
+	var bgMaxSeen atomic.Int32
+	fgEntered := make(chan struct{})
+	fgRelease := make(chan struct{})
+	var fgDone atomic.Bool
+	var bgStartedDuringFG atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		content := ""
+		if len(msgs) > 0 {
+			if m, ok := msgs[0].(map[string]any); ok {
+				content, _ = m["content"].(string)
+			}
+		}
+		if content == "fg-hold" {
+			close(fgEntered)
+			<-fgRelease
+			fgDone.Store(true)
+		} else if strings.HasPrefix(content, "bg-yield") {
+			if !fgDone.Load() {
+				bgStartedDuringFG.Store(true)
+			}
+		} else if strings.HasPrefix(content, "bg-conc") {
+			cur := bgInFlight.Add(1)
+			for {
+				prev := bgMaxSeen.Load()
+				if cur <= prev || bgMaxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+			bgInFlight.Add(-1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.API.LLMBaseURL = srv.URL
+	cfg.Model.LLM = "gpt-6.3-astra"
+	client := NewClient(cfg)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := client.Chat(context.Background(), []ChatMessage{{Role: "user", Content: fmt.Sprintf("bg-conc-%d", idx)}}, ChatOptions{
+				Stream:     false,
+				Background: true,
+			})
+			if err != nil || res == nil || res.Content != "ok" {
+				t.Errorf("bg-conc-%d failed: res=%+v err=%v", idx, res, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got := bgMaxSeen.Load(); got != 1 {
+		t.Fatalf("expected background concurrency <= 1, got max=%d", got)
+	}
+
+	// 2. 前台优先让路：前台占线期间，WithBackground(ctx) 必须等前台结束后才发起上游请求
+	fgErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "fg-hold"}}, ChatOptions{Stream: false})
+		fgErrCh <- err
+	}()
+	<-fgEntered
+
+	bgErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.Chat(WithBackground(context.Background()), []ChatMessage{{Role: "user", Content: "bg-yield"}}, ChatOptions{Stream: false})
+		bgErrCh <- err
+	}()
+	time.Sleep(80 * time.Millisecond)
+	close(fgRelease)
+
+	if err := <-fgErrCh; err != nil {
+		t.Fatalf("foreground chat failed: %v", err)
+	}
+	if err := <-bgErrCh; err != nil {
+		t.Fatalf("background yield chat failed: %v", err)
+	}
+	if bgStartedDuringFG.Load() {
+		t.Fatalf("expected background task to yield until foreground finished")
+	}
+
+	// 3. 熔断隔离：后台任务主线失败绝不能触发前台主线熔断器
+	failPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bg upstream error", http.StatusInternalServerError)
+	}))
+	defer failPrimary.Close()
+	okBackup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"backup-ok"}}]}`))
+	}))
+	defer okBackup.Close()
+
+	cfgCB := config.Default()
+	cfgCB.API.LLMBaseURL = failPrimary.URL
+	cfgCB.API.BackupBaseURL = okBackup.URL
+	cfgCB.Model.LLM = "gpt-6.3-astra"
+	cfgCB.Model.Backup = "gemini-4-hydrogen-xhigh"
+	cbClient := NewClient(cfgCB)
+
+	res, err := cbClient.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "diary"}}, ChatOptions{
+		Stream:     false,
+		Background: true,
+	})
+	if err != nil || res == nil || !res.IsFallback || res.Content != "backup-ok" {
+		t.Fatalf("expected background task to gracefully fallback without poisoning primary, got res=%+v err=%v", res, err)
+	}
+	if cbClient.IsDegraded() {
+		t.Fatalf("background failure must NOT trip foreground circuit breaker")
+	}
+}
+
+func TestPerChatModelRoutingAndRouteCircuitBreaker(t *testing.T) {
+	var mu sync.Mutex
+	var gotModels []string
+	var geminiEfforts []any
+	var gptEfforts []any
+	var failGemini atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		model, _ := body["model"].(string)
+		mu.Lock()
+		gotModels = append(gotModels, model)
+		if strings.Contains(model, "gemini") {
+			geminiEfforts = append(geminiEfforts, body["reasoning_effort"])
+		} else {
+			gptEfforts = append(gptEfforts, body["reasoning_effort"])
+		}
+		mu.Unlock()
+
+		if strings.Contains(model, "gemini") && failGemini.Load() {
+			http.Error(w, "503 capacity exhausted", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":"reply-from-%s"}}]}`, model)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.API.LLMBaseURL = srv.URL
+	cfg.API.BackupBaseURL = srv.URL
+	cfg.Model.LLM = "gpt-6.3-astra"
+	cfg.Model.Backup = "gemini-4-hydrogen-xhigh"
+	cfg.Model.ReasoningEffort = "low"
+	cfg.Model.DisableThinking = false
+	if err := cfg.SetChatProfile("group_gemini", "backup"); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(cfg)
+
+	// 1. group_gpt 走主线 gpt（带 reasoning_effort=low），group_gemini 走备线 gemini-4-hydrogen-xhigh（绝不带 reasoning_effort=low）
+	resGPT, err := client.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "hi"}}, ChatOptions{ChatID: "group_gpt"})
+	if err != nil || resGPT.Model != "gpt-6.3-astra" {
+		t.Fatalf("expected group_gpt on gpt-6.3-astra, got res=%+v err=%v", resGPT, err)
+	}
+	resGem, err := client.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "hi"}}, ChatOptions{ChatID: "group_gemini"})
+	if err != nil || resGem.Model != "gemini-4-hydrogen-xhigh" {
+		t.Fatalf("expected group_gemini on gemini-4-hydrogen-xhigh, got res=%+v err=%v", resGem, err)
+	}
+
+	mu.Lock()
+	if len(gptEfforts) != 1 || gptEfforts[0] != "low" {
+		t.Fatalf("expected gpt reasoning_effort=low, got %+v", gptEfforts)
+	}
+	if len(geminiEfforts) != 1 || geminiEfforts[0] != nil {
+		t.Fatalf("expected gemini-4-hydrogen-xhigh to omit reasoning_effort, got %+v", geminiEfforts)
+	}
+	mu.Unlock()
+
+	// 2. 按线路独立熔断：group_gemini 遇 503 仅熔断 gemini，绝不影响 group_gpt 正常走 gpt
+	failGemini.Store(true)
+	resFallback, err := client.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "hi"}}, ChatOptions{ChatID: "group_gemini"})
+	if err != nil || !resFallback.IsFallback || resFallback.Model != "gpt-6.3-astra" {
+		t.Fatalf("expected group_gemini failover to gpt, got res=%+v err=%v", resFallback, err)
+	}
+	if !client.IsDegradedForChat("group_gemini") {
+		t.Fatalf("expected group_gemini degraded")
+	}
+	if client.IsDegradedForChat("group_gpt") {
+		t.Fatalf("expected group_gpt NOT degraded when only gemini failed")
+	}
+	resGPT2, err := client.Chat(context.Background(), []ChatMessage{{Role: "user", Content: "hi"}}, ChatOptions{ChatID: "group_gpt"})
+	if err != nil || resGPT2.IsFallback || resGPT2.Model != "gpt-6.3-astra" {
+		t.Fatalf("expected group_gpt unaffected, got res=%+v err=%v", resGPT2, err)
 	}
 }

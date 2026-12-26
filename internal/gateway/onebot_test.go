@@ -196,3 +196,88 @@ func TestGatewayTrackAndRecallOwnMessage(t *testing.T) {
 		t.Fatalf("expected delete_msg(9001), got %+v", deletedIDs)
 	}
 }
+
+func TestReplyMessageIDsAndIsReplyToSelf(t *testing.T) {
+	// 1. JSON reply 段与 CQ:reply 均能提取且去重
+	ev := OneBotEvent{
+		RawMessage: `[CQ:reply,id=2043558019] 怎么说 [CQ:reply,id=2043558019]`,
+		Message:    json.RawMessage(`[{"type":"reply","data":{"id":"2043558019"}},{"type":"reply","data":{"id":998877}},{"type":"text","data":{"text":"怎么说"}}]`),
+	}
+	ids := ev.ReplyMessageIDs()
+	if len(ids) != 2 || ids[0] != 2043558019 || ids[1] != 998877 {
+		t.Fatalf("unexpected ReplyMessageIDs: %+v", ids)
+	}
+
+	// 2. Tier 1: 本地近期发送缓存 0ms 命中（无需 WS 连接）
+	offlineGW := NewOneBotGateway("ws://127.0.0.1:0", "", nil)
+	offlineGW.RecordSentMessage("1057020972", "group", 2043558019, "text", "我给你拆开分析一下～")
+	if !offlineGW.IsReplyToSelf(context.Background(), "1057020972", 3828104223, []int64{2043558019}) {
+		t.Fatalf("expected Tier-1 sentMsgs cache hit to return true")
+	}
+	if offlineGW.IsReplyToSelf(context.Background(), "other_group", 3828104223, []int64{2043558019}) {
+		t.Fatalf("expected cross-chat cache lookup to miss when offline")
+	}
+
+	// 3. Tier 2: 缓存未命中时走 get_msg 兜底（区分幽夜本人 vs 他人）
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				Action string         `json:"action"`
+				Params map[string]any `json:"params"`
+				Echo   string         `json:"echo"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			if req.Action == "get_msg" {
+				mid := int64(req.Params["message_id"].(float64))
+				senderUID := int64(2364852749)
+				if mid == 77777 {
+					senderUID = 3828104223
+				}
+				_ = conn.WriteJSON(map[string]any{
+					"status":  "ok",
+					"retcode": 0,
+					"echo":    req.Echo,
+					"data": map[string]any{
+						"message_id": mid,
+						"sender":     map[string]any{"user_id": senderUID, "nickname": "test"},
+					},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	gw := NewOneBotGateway(wsURL, "", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gw.Run(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		gw.connMu.Lock()
+		connected := gw.conn != nil
+		gw.connMu.Unlock()
+		if connected {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if !gw.IsReplyToSelf(ctx, "1057020972", 3828104223, []int64{77777}) {
+		t.Fatalf("expected Tier-2 get_msg hit for selfQQ to return true")
+	}
+	if gw.IsReplyToSelf(ctx, "1057020972", 3828104223, []int64{88888}) {
+		t.Fatalf("expected Tier-2 get_msg for other user to return false")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -139,6 +140,7 @@ func main() {
 	log.Printf("[Memory] SQLite 已就绪 (%s) | 日记=%d 表情=%d 画像=%d 黑话=%d 历史消息=%d",
 		absDBPath, ms.Diaries, ms.Stickers, ms.Profiles, ms.Jargon, ms.Messages)
 
+	cfg.LoadChatProfiles(filepath.Join(dataDir, "chat_models.json"))
 	promptMgr := prompts.NewManager(cfg, configDir, dataDir)
 	stickerMgr := sticker.NewManager(memStore, projectRoot)
 	stickerMgr.SetCooldown(25 * time.Second)
@@ -456,7 +458,7 @@ func main() {
 			var allImgTags []string
 			perMsgSuffix := make([]string, len(batch))
 			if !iceBreak {
-				activeRoute := llmClient.ActiveRoute()
+				activeRoute := llmClient.ActiveRouteForChat(chatID)
 				turnQuestion := strings.TrimSpace(plainBatch)
 				seenMediaKeys := map[string]bool{}
 				for idx, m := range batch {
@@ -613,7 +615,7 @@ func main() {
 					})
 				}
 				if len(allTurnMedia) > 0 {
-					activeRoute := llmClient.ActiveRoute()
+					activeRoute := llmClient.ActiveRouteForChat(chatID)
 					msgs = mediaRouter.ApplyCapabilities(runCtx, msgs, allTurnMedia, activeRoute.Capabilities)
 					log.Printf("[Media] [%s] 已路由多轮图片: 本轮=%d 历史=%d (model=%s native_vision=%v tags=%v)",
 						chatID, len(curImages), histLoaded, activeRoute.Model, activeRoute.Capabilities.NativeVision, allImgTags)
@@ -774,7 +776,8 @@ func main() {
 			if iceBreak {
 				source = "ice_break"
 			}
-			snapshots.Record(chatID, mode, source, cfg.ActiveProfile(), msgs, *chatRes)
+			activeChatRoute := llmClient.ActiveRouteForChat(chatID)
+			snapshots.Record(chatID, mode, source, activeChatRoute.Profile, msgs, *chatRes)
 
 			cachePct := 0.0
 			if chatRes.Usage.PromptTokens > 0 && chatRes.Usage.CachedTokens() > 0 {
@@ -1037,8 +1040,17 @@ func main() {
 			return
 		}
 
-		// 管理员指令（仅限主人真实 QQ）：/开启 /关闭 /模型 /切换模型
-		switch raw {
+		// 管理员指令（仅限主人真实 QQ）：/开启 /关闭 /模型 /切换模型（支持按群独立切模型 + 全局切换）
+		cmdFields := strings.Fields(raw)
+		cmdHead := ""
+		cmdArg := ""
+		if len(cmdFields) > 0 {
+			cmdHead = cmdFields[0]
+		}
+		if len(cmdFields) > 1 {
+			cmdArg = strings.TrimSpace(strings.Join(cmdFields[1:], " "))
+		}
+		switch cmdHead {
 		case "/开启", "/开机":
 			if !isMaster {
 				_ = gw.SendText(ctx, chatID, mode, "只有主人才能开关幽夜哦！")
@@ -1069,24 +1081,47 @@ func main() {
 			log.Printf("[Admin] 主人关闭会话 %s（已清队列并取消在途任务）", chatID)
 			_ = gw.SendText(ctx, chatID, mode, "好哦主人，这个群先安静闭麦啦，想我了再发 /开启 叫我～")
 			return
-		case "/模型", "/切换模型":
+		case "/模型", "/切换模型", "/全局切换模型":
 			if !isMaster {
 				_ = gw.SendText(ctx, chatID, mode, "只有主人才能换模型哦！")
 				return
 			}
-			if raw == "/切换模型" {
-				// 以当前实际生效路由（含熔断降级态）为准：正在用 backup 时一次切回 main 并清熔断
+			if cmdHead == "/全局切换模型" || (cmdHead == "/切换模型" && (cmdArg == "全局" || strings.EqualFold(cmdArg, "global"))) {
 				next := "backup"
 				if llmClient.ActiveRoute().Profile == "backup" {
 					next = "main"
 				}
 				cfg.SetActiveProfile(next)
 				llmClient.ResetCircuitBreaker()
-				log.Printf("[Admin] 主人切换模型 -> profile=%s", next)
+				log.Printf("[Admin] 主人切换全局默认模型 -> profile=%s", next)
+			} else if cmdHead == "/切换模型" {
+				if cmdArg == "" {
+					// 默认仅切换当前会话（群/私聊），不影响其他群！
+					next := "backup"
+					if llmClient.ActiveRouteForChat(chatID).Profile == "backup" {
+						next = "main"
+					}
+					if err := cfg.SetChatProfile(chatID, next); err != nil {
+						log.Printf("[Admin] 保存会话 %s 模型配置失败: %v", chatID, err)
+					}
+					llmClient.ResetCircuitBreaker()
+					log.Printf("[Admin] 主人切换会话 [%s] 独立模型 -> %s", chatID, next)
+				} else {
+					if err := cfg.SetChatProfile(chatID, cmdArg); err != nil {
+						log.Printf("[Admin] 保存会话 %s 模型配置失败: %v", chatID, err)
+					}
+					llmClient.ResetCircuitBreaker()
+					log.Printf("[Admin] 主人设置会话 [%s] 独立模型 -> %s", chatID, cmdArg)
+				}
 			}
-			active := llmClient.ActiveRoute()
+			active := llmClient.ActiveRouteForChat(chatID)
+			globalRoute := llmClient.ActiveRoute()
+			scopeHint := "跟随全局"
+			if ov := cfg.ChatProfile(chatID); ov != "" {
+				scopeHint = "本会话独立"
+			}
 			degradedHint := ""
-			if llmClient.IsDegraded() {
+			if llmClient.IsDegradedForChat(chatID) {
 				degradedHint = ", 熔断降级中"
 			}
 			mediaHint := fmt.Sprintf("%v", active.Capabilities.NativeAudio)
@@ -1095,8 +1130,27 @@ func main() {
 					mediaHint = "借用备线 " + mr.Model
 				}
 			}
-			_ = gw.SendText(ctx, chatID, mode, fmt.Sprintf("现在用 %s（profile=%s%s, 识图=%v, 音视频=%s）",
-				active.Model, active.Profile, degradedHint, active.Capabilities.NativeVision, mediaHint))
+			extra := ""
+			if cmdHead == "/模型" {
+				overrides := cfg.ListChatProfiles()
+				if len(overrides) > 0 {
+					var keys []string
+					for k := range overrides {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					var parts []string
+					for _, k := range keys {
+						r, _ := cfg.PrimaryAndBackupRoutesForChat(k)
+						parts = append(parts, fmt.Sprintf("%s=%s", k, r.Model))
+					}
+					extra = fmt.Sprintf(" | 全局=%s | 独立指定: %s", globalRoute.Model, strings.Join(parts, ", "))
+				} else {
+					extra = fmt.Sprintf(" | 全局=%s（可用 /切换模型 仅切本群、/切换模型 默认 恢复跟随全局、/切换模型 全局 切全局）", globalRoute.Model)
+				}
+			}
+			_ = gw.SendText(ctx, chatID, mode, fmt.Sprintf("当前会话用 %s（%s, profile=%s%s, 识图=%v, 音视频=%s）%s",
+				active.Model, scopeHint, active.Profile, degradedHint, active.Capabilities.NativeVision, mediaHint, extra))
 			return
 		}
 
@@ -1168,6 +1222,18 @@ func main() {
 
 		groupBotCall := mode == "group" && !isKnownBot && cfg.CallsGroupBots(chatID, cleanText)
 		directAtMe := ev.MentionsQQ(cfg.Connection.QQ)
+		replyToMe := false
+		if mode == "group" && !isKnownBot {
+			if rids := ev.ReplyMessageIDs(); len(rids) > 0 {
+				selfQQ := ev.SelfID
+				if selfQQ <= 0 {
+					selfQQ = cfg.Connection.QQ
+				}
+				if gw.IsReplyToSelf(ctx, chatID, selfQQ, rids) {
+					replyToMe = true
+				}
+			}
+		}
 		lowClean := strings.ToLower(strings.TrimSpace(cleanText))
 		lowRobot := strings.ToLower(strings.TrimSpace(msgRobotName))
 		mentionedMyName := lowRobot != "" && strings.Contains(lowClean, lowRobot)
@@ -1177,8 +1243,13 @@ func main() {
 			!strings.HasPrefix(lowClean, lowRobot) && cfg.IsCallingOtherBot(chatID, raw, ev.Message) {
 			mentionedMyName = false
 		}
+		// 若引用幽夜消息只是为了使唤/呼叫其他 Bot（如引用幽夜发言并 @月白），不抢答，交由避让逻辑处理。
+		if mode == "group" && replyToMe && !directAtMe && !groupBotCall && !mentionedMyName &&
+			cfg.IsCallingOtherBot(chatID, raw, ev.Message) {
+			replyToMe = false
+		}
 		called := mode != "group" ||
-			(!isKnownBot && (mentionedMyName || directAtMe || groupBotCall))
+			(!isKnownBot && (mentionedMyName || directAtMe || groupBotCall || replyToMe))
 		bareFollowUp := false
 		if mode == "group" && !isKnownBot {
 			if called {
@@ -1197,7 +1268,11 @@ func main() {
 		if r := []rune(prevLog); len(r) > 50 {
 			prevLog = string(r[:50]) + "…"
 		}
-		log.Printf("[NapCat] 收到%s消息 [%s] %s(%d) bot=%v master=%v called=%v | %s", mode, chatID, name, ev.UserID, isKnownBot, isMaster, called, prevLog)
+		replyTag := ""
+		if replyToMe {
+			replyTag = " reply_me=true"
+		}
+		log.Printf("[NapCat] 收到%s消息 [%s] %s(%d) bot=%v master=%v called=%v%s | %s", mode, chatID, name, ev.UserID, isKnownBot, isMaster, called, replyTag, prevLog)
 
 		msg := &pipeline.IncomingMessage{
 			ChatID:           chatID,
@@ -1537,7 +1612,7 @@ func main() {
 				if req.IceBreak {
 					src = "ice_break"
 				}
-				snap := snapshots.Record(req.ChatID, req.Mode, src, cfg.ActiveProfile(), msgs, *chatRes)
+				snap := snapshots.Record(req.ChatID, req.Mode, src, llmClient.ActiveRouteForChat(req.ChatID).Profile, msgs, *chatRes)
 				cleanReply := sender.CleanVisibleReply(chatRes.Content)
 
 				if !req.IceBreak && currentText != "" {
@@ -1840,33 +1915,64 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 
 	reg.Register(tools.Spec{
 		Name:        "switch_model",
-		Description: "查看或切换当前对话模型（main / backup）。",
+		Description: "查看或切换对话模型：默认仅切换当前群/私聊的独立模型（scope=\"chat\"，不影响其他群），也可传 scope=\"global\" 切全局，或传 target=\"main\"/\"backup\"/\"default\"/具体模型名。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{"type": "string", "enum": []string{"status", "switch"}},
+				"scope":  map[string]any{"type": "string", "enum": []string{"chat", "global"}, "description": "默认 chat（仅切当前群/私聊）；传 global 切换全局默认"},
+				"target": map[string]any{"type": "string", "description": "可选：main / backup / default（恢复跟随全局）或具体模型名；留空则在主备之间切换"},
 			},
 		},
 		Handler: func(_ context.Context, tc tools.ToolContext, rawArgs string) tools.ToolResult {
 			var args struct {
 				Action string `json:"action"`
+				Scope  string `json:"scope"`
+				Target string `json:"target"`
 			}
 			_ = json.Unmarshal([]byte(rawArgs), &args)
+			scope := strings.ToLower(strings.TrimSpace(args.Scope))
+			if scope == "" {
+				scope = "chat"
+			}
 			if args.Action == "switch" {
 				if !tc.IsMaster {
 					return tools.ToolResult{Success: false, Error: "forbidden", Content: "只有主人才能切换模型。"}
 				}
-				if client.ActiveRoute().Profile == "backup" {
-					cfg.SetActiveProfile("main")
+				target := strings.TrimSpace(args.Target)
+				if scope == "global" || tc.ChatID == "" {
+					next := target
+					if next == "" {
+						if client.ActiveRoute().Profile == "backup" {
+							next = "main"
+						} else {
+							next = "backup"
+						}
+					}
+					cfg.SetActiveProfile(next)
 				} else {
-					cfg.SetActiveProfile("backup")
+					next := target
+					if next == "" {
+						if client.ActiveRouteForChat(tc.ChatID).Profile == "backup" {
+							next = "main"
+						} else {
+							next = "backup"
+						}
+					}
+					if err := cfg.SetChatProfile(tc.ChatID, next); err != nil {
+						return tools.ToolResult{Success: false, Error: err.Error(), Content: "保存当前会话模型失败：" + err.Error()}
+					}
 				}
 				client.ResetCircuitBreaker()
 			}
-			r := client.ActiveRoute()
+			r := client.ActiveRouteForChat(tc.ChatID)
+			scopeLabel := "跟随全局"
+			if cfg.ChatProfile(tc.ChatID) != "" {
+				scopeLabel = "本会话独立"
+			}
 			return tools.ToolResult{
 				Success: true,
-				Content: fmt.Sprintf("当前模型：%s（profile=%s）", r.Model, r.Profile),
+				Content: fmt.Sprintf("当前会话模型：%s（%s, profile=%s）", r.Model, scopeLabel, r.Profile),
 			}
 		},
 	})

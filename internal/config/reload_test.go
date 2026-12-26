@@ -290,3 +290,65 @@ jargon:
 	close(stop)
 	wg.Wait()
 }
+
+func TestChatProfilesAndExplicitEffortSuffix(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "chat_models.json")
+
+	cfg := Default()
+	cfg.API.LLMBaseURL = "http://127.0.0.1:8317/v1"
+	cfg.API.BackupBaseURL = "http://127.0.0.1:8317/v1"
+	cfg.Model.LLM = "gpt-6.3-astra"
+	cfg.Model.Backup = "gemini-4-hydrogen-xhigh"
+	cfg.Model.ReasoningEffort = "low"
+	cfg.LoadChatProfiles(storePath)
+
+	// 1. 带显式档位后缀的模型（gemini-4-hydrogen-xhigh）绝不被 gpt 的 reasoning_effort=low 劫持
+	mainR, backupR := cfg.PrimaryAndBackupRoutes()
+	if mainR.ReasoningEffort != "low" {
+		t.Fatalf("expected gpt-6.3-astra to inherit reasoning_effort=low, got %q", mainR.ReasoningEffort)
+	}
+	if backupR.ReasoningEffort != "" {
+		t.Fatalf("expected gemini-4-hydrogen-xhigh NOT to inherit reasoning_effort=low, got %q", backupR.ReasoningEffort)
+	}
+
+	// 2. 多群独立切模型 + 持久化 + 重载保留
+	if err := cfg.SetChatProfile("1057020972", "backup"); err != nil {
+		t.Fatalf("SetChatProfile backup failed: %v", err)
+	}
+	if err := cfg.SetChatProfile("1057196613", "gemini-3.8-flash"); err != nil {
+		t.Fatalf("SetChatProfile custom failed: %v", err)
+	}
+
+	rA, _ := cfg.PrimaryAndBackupRoutesForChat("1057020972")
+	rB, _ := cfg.PrimaryAndBackupRoutesForChat("1057196613")
+	rC, _ := cfg.PrimaryAndBackupRoutesForChat("309168793")
+	if rA.Model != "gemini-4-hydrogen-xhigh" || rA.Profile != "backup" || rA.ReasoningEffort != "" {
+		t.Fatalf("unexpected route for 1057020972: %+v", rA)
+	}
+	if rB.Model != "gemini-3.8-flash" || rB.Profile != "custom" {
+		t.Fatalf("unexpected route for 1057196613: %+v", rB)
+	}
+	if rC.Model != "gpt-6.3-astra" || rC.Profile != "main" {
+		t.Fatalf("expected 309168793 to follow global main, got %+v", rC)
+	}
+
+	// 3. 重新从磁盘加载持久化文件
+	cfg2 := Default()
+	cfg2.Model.LLM = "gpt-6.3-astra"
+	cfg2.Model.Backup = "gemini-4-hydrogen-xhigh"
+	cfg2.LoadChatProfiles(storePath)
+	rA2, _ := cfg2.PrimaryAndBackupRoutesForChat("1057020972")
+	rB2, _ := cfg2.PrimaryAndBackupRoutesForChat("1057196613")
+	if rA2.Model != "gemini-4-hydrogen-xhigh" || rB2.Model != "gemini-3.8-flash" {
+		t.Fatalf("expected persisted chat profiles restored, got A=%s B=%s", rA2.Model, rB2.Model)
+	}
+
+	// 4. 恢复跟随全局
+	if err := cfg2.SetChatProfile("1057020972", "默认"); err != nil {
+		t.Fatalf("reset chat profile failed: %v", err)
+	}
+	if cfg2.ChatProfile("1057020972") != "" {
+		t.Fatalf("expected override cleared, got %q", cfg2.ChatProfile("1057020972"))
+	}
+}

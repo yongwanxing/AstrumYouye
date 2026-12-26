@@ -463,11 +463,16 @@ func (m *QZoneMonitor) decideAutonomousMood(ctx context.Context, now time.Time, 
 	}
 
 	prompt := fmt.Sprintf(
-		"你是%s（害羞傲娇又温柔的哥特魅魔少女）。现在没有任何人催你，完全由你自己决定此刻想不想发一条 QQ 空间说说。\n\n"+
+		"你是%s。现在没有任何人催你，完全由你自己决定此刻想不想随手发一条 QQ 空间说说。\n\n"+
 			"%s\n\n"+
-			"请按你此刻真实的心情做决定：\n"+
-			"- 如果有感而发（想分享此刻的心情、天气/夜色、听歌/摸鱼日常、悄悄念叨主人或刚冒出来的小念头），就设 should_post=true 并写出自然真实的说说正文（15~85字，可带一个贴合心情的颜文字，不带[MEME:]，不换行，绝不泄露具体群号、QQ号或群友私密信息）；\n"+
-			"- 如果觉得现在没什么特别想发、或者跟刚发过的太像，就诚实设 should_post=false，绝不要为了发而硬凑水文。\n"+
+			"写作铁律（让动态像真人随手一发，而不是角色日记作文）：\n"+
+			"1. **做减法、只抓一个点**：上面只是随手翻到的灵感池，**最多只挑其中 1 个最好玩的小念头、冷幽默、小发现或生活碎片来写**，其余全扔掉；绝不要把时间、心情、日记和小本本硬拼成一整段汇报。\n"+
+			"2. **简短留白**：**12~45 字**，一两句短句说完、留点让人想来评论的话口；可按心情自然带 0~1 个贴合情绪的颜文字，不带 [MEME:]、不用 emoji、不换行、绝不泄露具体群号/QQ号或他人隐私。\n"+
+			"3. **严禁套话日记腔**：不要写「缩在被窝里」「毯子有点凉」「夜深了翻来覆去」「某人记得按时吃饭」「哼…才不是…真是的」这类刻意演傲娇的模板句。\n"+
+			"4. **语感参考（只学松弛留白与小幽默节奏，严禁照搬原句）**：\n"+
+			"   · 「突然发现刚泡好的茶放凉了，又懒得重新烧水，就当冰茶喝吧 (´-ω-`)」\n"+
+			"   · 「翻相册才发现存了一堆乱七八糟的表情包，下次斗图感觉稳赢了 (￣▽￣*)」\n"+
+			"5. 如果觉得此刻没什么有意思的点、或者跟最近发过的太像，诚实设 should_post=false，绝不凑水文。\n"+
 			"只输出严格 JSON：{\"should_post\":true或false,\"content\":\"说说正文(不发则留空)\",\"reason\":\"一句话心声\"}",
 		m.cfg.GetRobotName(), strings.Join(ctxParts, "\n\n"),
 	)
@@ -477,7 +482,7 @@ func (m *QZoneMonitor) decideAutonomousMood(ctx context.Context, now time.Time, 
 	res, err := m.llm.Chat(rCtx, []llm.ChatMessage{
 		{Role: "system", Content: m.prompts.BaseSetting()},
 		{Role: "user", Content: prompt},
-	}, llm.ChatOptions{MaxTokens: 240, Stream: false})
+	}, llm.ChatOptions{MaxTokens: 512, Stream: false, Background: true})
 	if err != nil {
 		return autonomousMoodDecision{ShouldPost: false, Reason: "请求超时跳过"}
 	}
@@ -500,12 +505,12 @@ func (m *QZoneMonitor) decideFeedInteraction(ctx context.Context, author, feedTe
 	}
 
 	prompt := fmt.Sprintf(
-		"你是%s（害羞傲娇又温柔的哥特魅魔少女）。你正在自己闲逛 QQ 空间，刷到了%s刚发的一条动态：\n「%s」\n\n"+
+		"你是%s。你正在自己闲逛 QQ 空间，刷到了%s刚发的一条动态：\n「%s」\n\n"+
 			"请完全按你自己的心意决定怎么互动：\n"+
 			"1. 要不要点赞（like）：喜欢/想支持/是主人的动态通常可以赞；如果是无聊广告、转发抽奖或你不感兴趣的内容就 false；\n"+
 			"2. 要不要评论（comment）：只有真的有话说、想接梗、关心对方或想粘一下主人时才 true；普通日常划过或没啥好接的就 false（不要每条都硬评！）；\n"+
 			"3. 当前权限允许：点赞=%v，评论=%v；若不允许请把对应项设为 false；\n"+
-			"4. 评论正文（comment_text）：28字以内，自然简短贴合你人设，不换行、不带[MEME:]、不用括号写动作，可带一个颜文字。\n"+
+			"4. 评论正文（comment_text）：25字以内，像真人刷到动态随口留一句自然接梗或暖心短评（不要刻意演「哼/才不是」模板腔），不换行、不带[MEME:]、不用emoji和括号动作，可自然带一个颜文字。\n"+
 			"只输出严格 JSON：{\"like\":true或false,\"comment\":true或false,\"comment_text\":\"评论内容(不评留空)\",\"reason\":\"一句话想法\"}",
 		m.cfg.GetRobotName(), who, desc, allowLike, allowComment,
 	)
@@ -515,7 +520,7 @@ func (m *QZoneMonitor) decideFeedInteraction(ctx context.Context, author, feedTe
 	res, err := m.llm.Chat(rCtx, []llm.ChatMessage{
 		{Role: "system", Content: m.prompts.BaseSetting()},
 		{Role: "user", Content: prompt},
-	}, llm.ChatOptions{MaxTokens: 180, Stream: false})
+	}, llm.ChatOptions{MaxTokens: 384, Stream: false, Background: true})
 	if err != nil {
 		return feedDecision{Like: isMaster && allowLike, Reason: "决策超时"}
 	}
@@ -609,8 +614,8 @@ func (m *QZoneMonitor) generateCommentReply(ctx context.Context, moodText, comme
 		who = "主人"
 	}
 	prompt := fmt.Sprintf(
-		"你是%s（害羞傲娇又温柔的哥特魅魔少女）。你发的QQ空间说说「%s」收到了%s的评论：「%s」。\n"+
-			"请用你的口吻写一句简短自然的空间回复（30字以内，不换行，不带[MEME:]，不要用括号写动作，可以自然带一个颜文字）。",
+		"你是%s。你发的QQ空间说说「%s」收到了%s的评论：「%s」。\n"+
+			"像真人一样随口回一句简短俏皮的空间回复（25字以内，少用「哼…才不是」模板腔，不换行、不用emoji、不带[MEME:]、不用括号写动作，可自然带一个颜文字）。",
 		m.cfg.GetRobotName(), moodText, who, commentText,
 	)
 	rCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -618,7 +623,7 @@ func (m *QZoneMonitor) generateCommentReply(ctx context.Context, moodText, comme
 	res, err := m.llm.Chat(rCtx, []llm.ChatMessage{
 		{Role: "system", Content: m.prompts.BaseSetting()},
 		{Role: "user", Content: prompt},
-	}, llm.ChatOptions{MaxTokens: 120})
+	}, llm.ChatOptions{MaxTokens: 256, Background: true})
 	if err != nil {
 		return ""
 	}

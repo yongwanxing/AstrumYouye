@@ -450,6 +450,7 @@ func RunLoopWithHooks(
 				Temperature: &retryTemp,
 				TopP:        &defaultTopP,
 				Stream:      true,
+				ChatID:      tc.ChatID,
 				SessionID:   sessionID,
 			})
 			if err != nil {
@@ -476,6 +477,7 @@ func RunLoopWithHooks(
 			Tools:            schemas,
 			ToolChoice:       "auto",
 			Stream:           true,
+			ChatID:           tc.ChatID,
 			SessionID:        sessionID,
 		}
 		if streamer != nil && !streamer.HasCommitted() {
@@ -741,6 +743,7 @@ func RunLoopWithHooks(
 		Temperature: &retryTemp,
 		TopP:        &defaultTopP,
 		Stream:      true,
+		ChatID:      tc.ChatID,
 		SessionID:   sessionID,
 	})
 	if err != nil {

@@ -113,6 +113,53 @@ func (e *OneBotEvent) DisplayName() string {
 	return "路人"
 }
 
+var replyCQPattern = regexp.MustCompile(`\[CQ:reply,[^\]]*id=(-?\d+)[^\]]*\]`)
+
+// ReplyMessageIDs 提取事件中引用的消息 ID 列表（兼容 OneBot JSON 消息段与 CQ 码，已去重）。
+func (e *OneBotEvent) ReplyMessageIDs() []int64 {
+	if e == nil {
+		return nil
+	}
+	seen := map[int64]bool{}
+	var out []int64
+	addID := func(raw string) {
+		if id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && id != 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if len(e.Message) > 0 {
+		var segs []struct {
+			Type string         `json:"type"`
+			Data map[string]any `json:"data"`
+		}
+		if json.Unmarshal(e.Message, &segs) == nil {
+			for _, seg := range segs {
+				if seg.Type == "reply" && seg.Data != nil {
+					if v, ok := seg.Data["id"]; ok && v != nil {
+						switch n := v.(type) {
+						case float64:
+							addID(strconv.FormatInt(int64(n), 10))
+						case int64:
+							addID(strconv.FormatInt(n, 10))
+						case json.Number:
+							addID(n.String())
+						default:
+							addID(fmt.Sprint(v))
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, m := range replyCQPattern.FindAllStringSubmatch(e.RawMessage, -1) {
+		if len(m) >= 2 {
+			addID(m[1])
+		}
+	}
+	return out
+}
+
 func (e *OneBotEvent) MentionsQQ(selfQQ int64) bool {
 	if selfQQ <= 0 {
 		return false
@@ -423,6 +470,87 @@ func (g *OneBotGateway) RecordSentMessage(chatID, mode string, messageID int64, 
 		list = list[len(list)-30:]
 	}
 	g.sentMsgs[chatID] = list
+}
+
+// HasSentMessage 零延迟内存检索指定 messageID 是否为幽夜自己在本会话发出的近期消息。
+func (g *OneBotGateway) HasSentMessage(chatID string, messageID int64) bool {
+	if g == nil || chatID == "" || messageID == 0 {
+		return false
+	}
+	g.sentMu.Lock()
+	defer g.sentMu.Unlock()
+	for _, item := range g.sentMsgs[chatID] {
+		if item.MessageID == messageID {
+			return true
+		}
+	}
+	return false
+}
+
+func extractMsgSenderUserID(data map[string]any) int64 {
+	if data == nil {
+		return 0
+	}
+	parseUID := func(v any) int64 {
+		if v == nil {
+			return 0
+		}
+		switch n := v.(type) {
+		case float64:
+			return int64(n)
+		case int64:
+			return n
+		case int:
+			return int64(n)
+		case json.Number:
+			id, _ := n.Int64()
+			return id
+		case string:
+			id, _ := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+			return id
+		default:
+			id, _ := strconv.ParseInt(strings.TrimSpace(fmt.Sprint(v)), 10, 64)
+			return id
+		}
+	}
+	if sender, ok := data["sender"].(map[string]any); ok && sender != nil {
+		if uid := parseUID(sender["user_id"]); uid > 0 {
+			return uid
+		}
+	}
+	return parseUID(data["user_id"])
+}
+
+// IsReplyToSelf 判断群消息引用的消息 ID 是否属于幽夜本人发出：
+// 优先 0ms 查本会话近期发送缓存，未命中再以 1.5s 短超时走 get_msg 兜底（兼容重启前或较早消息）。
+func (g *OneBotGateway) IsReplyToSelf(ctx context.Context, chatID string, selfQQ int64, replyIDs []int64) bool {
+	if g == nil || len(replyIDs) == 0 {
+		return false
+	}
+	for _, rid := range replyIDs {
+		if g.HasSentMessage(chatID, rid) {
+			return true
+		}
+	}
+	if selfQQ <= 0 {
+		return false
+	}
+	limit := len(replyIDs)
+	if limit > 2 {
+		limit = 2
+	}
+	for _, rid := range replyIDs[:limit] {
+		qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		data, err := g.GetMsg(qCtx, rid)
+		cancel()
+		if err != nil || data == nil {
+			continue
+		}
+		if extractMsgSenderUserID(data) == selfQQ {
+			return true
+		}
+	}
+	return false
 }
 
 // ListSentMessages 按从新到旧返回本会话中幽夜自己发出的未撤回消息列表。

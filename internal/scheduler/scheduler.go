@@ -325,7 +325,7 @@ func (e *Engine) tickAutoDiary(ctx context.Context, now time.Time) {
 		res, err := e.llm.Chat(ctx, []llm.ChatMessage{
 			{Role: "system", Content: e.prompts.SummaryPrompt()},
 			{Role: "user", Content: strings.Join(lines, "\n")},
-		}, llm.ChatOptions{MaxTokens: modelCfg.DiaryMaxTokens, Stream: false})
+		}, llm.ChatOptions{MaxTokens: modelCfg.DiaryMaxTokens, Stream: false, Background: true})
 		if err != nil || strings.TrimSpace(res.Content) == "" {
 			log.Printf("[AutoDiary] [%s] 自动写日记失败: %v", j.chatID, err)
 			continue
@@ -549,7 +549,7 @@ func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
 			continue
 		}
 		outPath, _, stats, err := poster.GenerateGroupPoster(
-			ctx, e.cfg, e.llm, e.memory, e.imageStore, e.projectRoot,
+			llm.WithBackground(ctx), e.cfg, e.llm, e.memory, e.imageStore, e.projectRoot,
 			gidStr, "", posterCfg.Theme, minMsgs, false,
 		)
 		if err != nil {

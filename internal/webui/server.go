@@ -671,10 +671,48 @@ func (s *Server) handleModelSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		ChatID  string `json:"chat_id"`
 		Profile string `json:"profile"`
+		Target  string `json:"target"`
 	}
 	_ = readJSONBody(r, &req)
-	next := req.Profile
+	choice := strings.TrimSpace(req.Target)
+	if choice == "" {
+		choice = strings.TrimSpace(req.Profile)
+	}
+	chatID := strings.TrimSpace(req.ChatID)
+	if chatID != "" {
+		next := choice
+		if next == "" || next == "toggle" {
+			cur, _ := s.deps.Config.PrimaryAndBackupRoutesForChat(chatID)
+			if cur.Profile == "backup" {
+				next = "main"
+			} else {
+				next = "backup"
+			}
+		}
+		if err := s.deps.Config.SetChatProfile(chatID, next); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if s.deps.LLMClient != nil {
+			s.deps.LLMClient.ResetCircuitBreaker()
+		}
+		active, _ := s.deps.Config.PrimaryAndBackupRoutesForChat(chatID)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"chat_id":        chatID,
+			"profile":        active.Profile,
+			"chat_override":  s.deps.Config.ChatProfile(chatID),
+			"active_model":   active.Model,
+			"model":          active.Model,
+			"capabilities":   active.Capabilities,
+			"chat_overrides": s.deps.Config.ListChatProfiles(),
+		})
+		return
+	}
+
+	next := choice
 	if next == "" || next == "toggle" {
 		if s.deps.Config.ActiveProfile() == "backup" {
 			next = "main"
@@ -686,17 +724,14 @@ func (s *Server) handleModelSwitch(w http.ResponseWriter, r *http.Request) {
 	if s.deps.LLMClient != nil {
 		s.deps.LLMClient.ResetCircuitBreaker()
 	}
-	primary, backup := s.deps.Config.PrimaryAndBackupRoutes()
-	active := primary
-	if s.deps.Config.ActiveProfile() == "backup" {
-		active = backup
-	}
+	active, _ := s.deps.Config.PrimaryAndBackupRoutes()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"profile":      s.deps.Config.ActiveProfile(),
-		"active_model": active.Model,
-		"model":        active.Model,
-		"capabilities": active.Capabilities,
+		"ok":             true,
+		"profile":        s.deps.Config.ActiveProfile(),
+		"active_model":   active.Model,
+		"model":          active.Model,
+		"capabilities":   active.Capabilities,
+		"chat_overrides": s.deps.Config.ListChatProfiles(),
 	})
 }
 

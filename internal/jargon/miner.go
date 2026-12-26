@@ -219,7 +219,7 @@ func (m *Miner) MineGroup(ctx context.Context, chatID string) (int, error) {
 	res, err := m.llm.Chat(mineCtx, []llm.ChatMessage{
 		{Role: "system", Content: sysPrompt},
 		{Role: "user", Content: strings.Join(lines, "\n")},
-	}, llm.ChatOptions{MaxTokens: 512, Stream: false})
+	}, llm.ChatOptions{MaxTokens: 512, Stream: false, Background: true})
 	if err != nil {
 		return 0, err
 	}
@@ -360,7 +360,7 @@ func (m *Miner) InferPending(ctx context.Context, batchSize int) (int, error) {
 	res, err := m.llm.Chat(inferCtx, []llm.ChatMessage{
 		{Role: "system", Content: sysPrompt},
 		{Role: "user", Content: strings.Join(itemBlocks, "\n\n")},
-	}, llm.ChatOptions{MaxTokens: 800, Stream: false})
+	}, llm.ChatOptions{MaxTokens: 800, Stream: false, Background: true})
 	if err != nil {
 		return 0, err
 	}

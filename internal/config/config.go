@@ -300,8 +300,10 @@ type Config struct {
 	StatusPullCacheTTL      float64          `yaml:"status_pull_cache_ttl"`
 	Debug                   bool             `yaml:"debug"`
 
-	mu            sync.RWMutex
-	activeProfile string // "main" | "backup"
+	mu             sync.RWMutex
+	activeProfile  string            // "main" | "backup"
+	chatProfiles   map[string]string // chatID -> "main" | "backup" | "<自定义模型名>"（持久化在 data/chat_models.json）
+	chatModelsPath string
 }
 
 func Default() *Config {
@@ -429,6 +431,7 @@ func Default() *Config {
 		},
 		Debug:         true,
 		activeProfile: "main",
+		chatProfiles:  map[string]string{},
 	}
 }
 
@@ -467,6 +470,124 @@ func (c *Config) SetActiveProfile(profile string) {
 	} else {
 		c.activeProfile = "main"
 	}
+}
+
+// LoadChatProfiles 从本地 JSON（如 data/chat_models.json）加载各群/会话独立模型配置并绑定持久化路径。
+func (c *Config) LoadChatProfiles(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.chatModelsPath = strings.TrimSpace(path)
+	if c.chatProfiles == nil {
+		c.chatProfiles = map[string]string{}
+	}
+	if c.chatModelsPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(c.chatModelsPath)
+	if err != nil {
+		return
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return
+	}
+	for k, v := range parsed {
+		cid := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if cid != "" && val != "" {
+			c.chatProfiles[cid] = val
+		}
+	}
+}
+
+// ChatProfile 返回指定会话的独立模型覆盖（"" 表示跟随全局默认，"main"/"backup"/自定义模型名）。
+func (c *Config) ChatProfile(chatID string) string {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return strings.TrimSpace(c.chatProfiles[chatID])
+}
+
+// ListChatProfiles 返回所有已单独指定模型的会话映射副本（chatID -> choice）。
+func (c *Config) ListChatProfiles() map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]string, len(c.chatProfiles))
+	for k, v := range c.chatProfiles {
+		if strings.TrimSpace(v) != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// SetChatProfile 线程安全地为指定群/私聊设置独立模型，并原子落盘到 chat_models.json。
+// choice 支持：""/"default"/"全局"/"跟随全局"（恢复跟随全局）、"main"、"backup"、或任意具体模型名。
+func (c *Config) SetChatProfile(chatID, choice string) error {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return fmt.Errorf("chat_id 不能为空")
+	}
+	norm := strings.TrimSpace(choice)
+	low := strings.ToLower(norm)
+
+	c.mu.Lock()
+	if c.chatProfiles == nil {
+		c.chatProfiles = map[string]string{}
+	}
+	switch low {
+	case "", "default", "global", "全局", "默认", "跟随全局", "恢复", "reset":
+		delete(c.chatProfiles, chatID)
+	case "main", "primary", "主", "主线", "主模型":
+		c.chatProfiles[chatID] = "main"
+	case "backup", "secondary", "备", "备线", "备用", "副模型":
+		c.chatProfiles[chatID] = "backup"
+	default:
+		if strings.EqualFold(norm, strings.TrimSpace(c.Model.LLM)) {
+			c.chatProfiles[chatID] = "main"
+		} else if strings.EqualFold(norm, strings.TrimSpace(c.Model.Backup)) {
+			c.chatProfiles[chatID] = "backup"
+		} else {
+			c.chatProfiles[chatID] = norm
+		}
+	}
+	savePath := c.chatModelsPath
+	snap := make(map[string]string, len(c.chatProfiles))
+	for k, v := range c.chatProfiles {
+		snap[k] = v
+	}
+	c.mu.Unlock()
+
+	if savePath == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(savePath), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := savePath + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, savePath)
+}
+
+// ModelHasExplicitEffortSuffix 判断模型名本身是否已带显式思考挡位后缀（如 gemini-4-hydrogen-xhigh / -low）。
+// 带显式挡位后缀的模型绝不能被另一条线路的 reasoning_effort 覆盖，否则 CPA 会把 xhigh 改写为 low 导致 503。
+func ModelHasExplicitEffortSuffix(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, sfx := range []string{"-xhigh", "-high", "-medium", "-low", "-none", "-minimal"} {
+		if strings.HasSuffix(m, sfx) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetQZoneConfig 线程安全读取 QQ 空间自主动态与社交互动开关（支持 WebUI 运行时热切换）。
@@ -588,18 +709,30 @@ func (c *Config) ReloadFromFile(path string, testGroup int64) (ReloadReport, err
 	}, nil
 }
 
-// PrimaryAndBackupRoutes 按当前激活的 profile 返回 (首选线路, 备用线路)。
+// PrimaryAndBackupRoutes 按全局激活的 profile 返回 (首选线路, 备用线路)。
 func (c *Config) PrimaryAndBackupRoutes() (ModelRoute, ModelRoute) {
+	return c.PrimaryAndBackupRoutesForChat("")
+}
+
+// PrimaryAndBackupRoutesForChat 按指定会话（群/私聊）返回 (首选线路, 备用线路)。
+// 若该会话设置了独立模型（"main" / "backup" / 自定义模型名），优先使用独立线路，其余会话仍遵循全局 activeProfile。
+func (c *Config) PrimaryAndBackupRoutesForChat(chatID string) (ModelRoute, ModelRoute) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	effort := strings.ToLower(strings.TrimSpace(c.Model.ReasoningEffort))
+	effortFor := func(modelName string) string {
+		if effort == "" || ModelHasExplicitEffortSuffix(modelName) {
+			return ""
+		}
+		return effort
+	}
 	mainRoute := ModelRoute{
 		Profile:         "main",
 		BaseURL:         c.API.LLMBaseURL,
 		APIKey:          c.API.LLMAPIKey,
 		Model:           c.Model.LLM,
 		Thinking:        c.Model.MainChatThinking,
-		ReasoningEffort: effort,
+		ReasoningEffort: effortFor(c.Model.LLM),
 		MaxTokens:       c.Model.MainChatMaxTokens,
 		Capabilities: ModelCapabilities{
 			NativeVision:  c.Model.LLMNativeVisionEnabled,
@@ -614,7 +747,7 @@ func (c *Config) PrimaryAndBackupRoutes() (ModelRoute, ModelRoute) {
 		APIKey:          c.API.BackupAPIKey,
 		Model:           c.Model.Backup,
 		Thinking:        c.Model.MainChatThinking,
-		ReasoningEffort: effort,
+		ReasoningEffort: effortFor(c.Model.Backup),
 		MaxTokens:       c.Model.MainChatMaxTokens,
 		Capabilities: ModelCapabilities{
 			NativeVision:  c.Model.BackupNativeVisionEnabled,
@@ -623,6 +756,38 @@ func (c *Config) PrimaryAndBackupRoutes() (ModelRoute, ModelRoute) {
 			SupportsTools: true,
 		},
 	}
+
+	override := ""
+	if cid := strings.TrimSpace(chatID); cid != "" && c.chatProfiles != nil {
+		override = strings.TrimSpace(c.chatProfiles[cid])
+	}
+	switch {
+	case override == "main":
+		return mainRoute, backupRoute
+	case override == "backup":
+		if strings.TrimSpace(backupRoute.Model) != "" {
+			return backupRoute, mainRoute
+		}
+		return mainRoute, backupRoute
+	case override != "":
+		// 自定义模型名：优先匹配同家族线路的网关地址、密钥与媒体能力
+		low := strings.ToLower(override)
+		useBackupHost := (strings.Contains(low, "gemini") || strings.Contains(low, "gemma")) &&
+			strings.Contains(strings.ToLower(backupRoute.Model), "gemini") &&
+			strings.TrimSpace(backupRoute.BaseURL) != ""
+		base := mainRoute
+		alt := backupRoute
+		if useBackupHost {
+			base = backupRoute
+			alt = mainRoute
+		}
+		customRoute := base
+		customRoute.Profile = "custom"
+		customRoute.Model = override
+		customRoute.ReasoningEffort = effortFor(override)
+		return customRoute, alt
+	}
+
 	if c.activeProfile == "backup" && strings.TrimSpace(backupRoute.Model) != "" {
 		return backupRoute, mainRoute
 	}

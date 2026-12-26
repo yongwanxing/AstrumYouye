@@ -217,7 +217,7 @@ func (e *Engine) tickDailyLifeState(ctx context.Context, now time.Time) {
 	res, err := e.llm.Chat(rCtx, []llm.ChatMessage{
 		{Role: "system", Content: e.prompts.BaseSetting()},
 		{Role: "user", Content: strings.Join(contextLines, "\n") + "\n\n" + prompt},
-	}, llm.ChatOptions{MaxTokens: 120, Stream: false})
+	}, llm.ChatOptions{MaxTokens: 120, Stream: false, Background: true})
 	if err != nil {
 		log.Printf("[LifeState] 生成 %s:%s 状态失败: %v", today, slot, err)
 		return
@@ -380,7 +380,7 @@ func (e *Engine) tickMasterStatusCompanion(ctx context.Context, now time.Time) {
 	res, err := e.llm.Chat(rCtx, []llm.ChatMessage{
 		{Role: "system", Content: e.prompts.BaseSetting()},
 		{Role: "user", Content: goalPrompt},
-	}, llm.ChatOptions{MaxTokens: 160, Stream: false})
+	}, llm.ChatOptions{MaxTokens: 160, Stream: false, Background: true})
 	if err != nil {
 		log.Printf("[MasterCare] 生成关怀消息失败 (%s): %v", scene, err)
 		return
@@ -615,7 +615,7 @@ func (e *Engine) sendCompanionLLMMessage(ctx context.Context, chatID, mode, user
 	res, err := e.llm.Chat(rCtx, []llm.ChatMessage{
 		{Role: "system", Content: e.prompts.BaseSetting()},
 		{Role: "user", Content: userPrompt},
-	}, llm.ChatOptions{MaxTokens: 180, Stream: false})
+	}, llm.ChatOptions{MaxTokens: 180, Stream: false, Background: true})
 	if err != nil {
 		log.Printf("[Companion:%s] 生成消息失败: %v", tag, err)
 		return false
