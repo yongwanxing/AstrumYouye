@@ -24,6 +24,7 @@
 <a href="#-主人常用指令">🎛️ 常用指令</a> ·
 <a href="#-技术底座">⚙️ 技术底座</a> ·
 <a href="#-快速开始">🚀 快速开始</a> ·
+<a href="#-备份与灾难恢复">💾 备份与恢复</a> ·
 <a href="#-小窝结构">🗂️ 小窝结构</a> ·
 <a href="#-偷偷致谢">🌙 偷偷致谢</a>
 </p>
@@ -41,6 +42,7 @@
 - [🎛️ 主人常用指令](#-主人常用指令)
 - [⚙️ 技术底座](#️-技术底座)
 - [🚀 快速开始](#-快速开始)
+- [💾 备份与灾难恢复](#-备份与灾难恢复)
 - [🗂️ 小窝结构](#️-小窝结构)
 - [🌙 偷偷致谢](#-偷偷致谢)
 
@@ -217,6 +219,46 @@ bash deploy/install-systemd.sh
 go vet ./...
 go test -race -count=1 ./...
 ```
+
+---
+
+## 💾 备份与灾难恢复
+
+> 幽夜的全部记忆都在单文件 `data/youye.db`、人设目录（`assets/youye/`、`data/user_personas/`）和 `configs/config.yaml` 里。**千万只把备份推送到 Private（私有）Git 仓库**，切勿推到公开仓库！
+
+### 推荐双分支备份策略（防 Git 膨胀）
+- **`main` 分支**：纯文本增量归档（9 张表 JSONL / 按月分片 `chat_history/YYYY-MM.jsonl` + 人设资产 + `configs/config.yaml`），每天仅产生极小 diff，永久保留任意一天的历史版本；
+- **`db-snapshot` 分支**：每日使用 `sqlite3 .backup` 在线热备并校验 `PRAGMA integrity_check`，压缩成 `youye.db.gz` 以单提交覆盖推送，远端恒定只占 1 份体积，用于秒级整库恢复；
+- **三地容灾**：服务器每日定时推送（`systemd timer`）+ GitHub 私有仓库 + 个人电脑定期 `git pull` 留存本地冷备。
+
+### 完整灾难恢复步骤（新机器 / 崩盘复活）
+
+```bash
+# 1. 停止当前运行中的服务（全新服务器可略过）
+systemctl stop astrumyouye 2>/dev/null || true
+
+# 2. 拉取私有备份仓库的 main（配置/人设）与 db-snapshot（完整数据库）
+git clone --branch main --depth 1 <你的私有备份仓库SSH或HTTPS地址> /tmp/youye-restore-main
+git clone --branch db-snapshot --depth 1 <你的私有备份仓库SSH或HTTPS地址> /tmp/youye-restore-db
+
+# 3. 恢复完整 SQLite 记忆库（先清理旧 WAL/SHM，避免残留事务污染）
+mkdir -p data configs assets
+rm -f data/youye.db-wal data/youye.db-shm
+gunzip -c /tmp/youye-restore-db/youye.db.gz > data/youye.db
+sqlite3 data/youye.db "PRAGMA integrity_check;"
+
+# 4. 恢复配置、人设与运行态
+cp -a /tmp/youye-restore-main/configs/. configs/
+cp -a /tmp/youye-restore-main/persona/youye assets/
+cp -a /tmp/youye-restore-main/persona/user_personas data/ 2>/dev/null || true
+cp -a /tmp/youye-restore-main/export/state/*.json data/ 2>/dev/null || true
+
+# 5. 清理临时目录并重启服务
+rm -rf /tmp/youye-restore-main /tmp/youye-restore-db
+systemctl start astrumyouye
+```
+
+> **仅回溯某一天误改的配置或日记**：直接在私有备份仓库的 `main` 分支执行 `git log -- configs/config.yaml` 或查看 `export/diaries.jsonl` 的历史提交即可精确找回。
 
 ---
 
