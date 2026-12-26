@@ -39,6 +39,7 @@ model:
   llm_max_retries: 3
   diary_max_tokens: 1024
   main_chat_thinking: false
+  reasoning_effort: low # 留空按上游默认；可选 none | low | medium | high | xhigh（支持热重载）
   main_chat_max_tokens: 2048
   sticker_pool_dir: ''
   sticker_online_enabled: false
@@ -67,10 +68,13 @@ diary:
   shared_scope: false
 
 search:
-  provider: tavily # tavily（默认优先Tavily） | deepseek | tavily_only | deepseek_only
+  provider: tavily # tavily | google（Gemini Google Search Grounding 优先） | google_only | deepseek | tavily_only | deepseek_only
   amap_api_key: ''
   tavily_api_key: ''
   deepseek_api_key: ''
+  gemini_base_url: '' # 可选，留空自动复用 api.backup_base_url / api.llm_base_url
+  gemini_api_key: ''  # 可选，留空自动复用 api.backup_api_key / api.llm_api_key
+  gemini_model: gemini-3.8-flash
 
 rag:
   enabled: true
@@ -139,7 +143,7 @@ paths:
   kg_download_dir: ./output/kg
 
 timing:
-  debounce_time: 32
+  debounce_time: 20
   force_reply_debounce_seconds: 4.5
   tool_call_delay_seconds: 1.2
   tool_call_max_rounds: 8

@@ -208,9 +208,11 @@ func (a *VisionFallbackAnalyzer) AnalyzeStickerMeta(ctx context.Context, imgByte
 	}
 
 	// 1. 优先走独立视觉模型通道（与原版 VISION_MODEL 保持一致）
-	vURL := strings.TrimRight(strings.TrimSpace(a.cfg.API.ImageProcessURL), "/")
-	vKey := strings.TrimSpace(a.cfg.API.ImageProcessAPIKey)
-	vModel := strings.TrimSpace(a.cfg.Model.Vision)
+	apiCfg := a.cfg.GetAPIConfig()
+	modelCfg := a.cfg.GetModelConfig()
+	vURL := strings.TrimRight(strings.TrimSpace(apiCfg.ImageProcessURL), "/")
+	vKey := strings.TrimSpace(apiCfg.ImageProcessAPIKey)
+	vModel := strings.TrimSpace(modelCfg.Vision)
 	if vURL != "" && vKey != "" && vModel != "" {
 		res, err := tryOpenAI(vURL, vKey, vModel)
 		if err == nil {

@@ -357,8 +357,8 @@ func findMemberPersonaImages(deps ActionDeps, targetUser string) []string {
 			addPath(pi.Path)
 		}
 		lowTU := strings.ToLower(tu)
-		if (lowTU == "主人" || lowTU == "master") && deps.Config != nil && deps.Config.Target.QQ > 0 {
-			for _, pi := range deps.Memory.FindPersonaImagesByTarget(fmt.Sprint(deps.Config.Target.QQ)) {
+		if (lowTU == "主人" || lowTU == "master") && deps.Config != nil && deps.Config.GetMasterQQ() > 0 {
+			for _, pi := range deps.Memory.FindPersonaImagesByTarget(fmt.Sprint(deps.Config.GetMasterQQ())) {
 				addPath(pi.Path)
 			}
 		}
@@ -462,7 +462,7 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 	}
 
 	// 3. 幽夜自设场景强制挂载 assets/youye/1.jpg（多图改图场景下区分分工，避免强行拽回 2D 全身立绘）
-	isPersona := IsPersonaPrompt(rawPrompt, deps.Config.RobotName)
+	isPersona := IsPersonaPrompt(rawPrompt, deps.Config.GetRobotName())
 	if isPersona {
 		if selfRef := personaRefImagePath(deps.ProjectRoot); selfRef != "" {
 			hasSelf := false
@@ -546,9 +546,11 @@ func runGenerateImage(ctx context.Context, deps ActionDeps, tc ToolContext, rawA
 		prompt = prompt + "\n" + buildMultiRefMemberAnchor(memberRefOrder, args.TargetUser)
 	}
 
-	apiKey := strings.TrimSpace(deps.Config.API.ImageGenAPIKey)
-	baseURL := strings.TrimRight(strings.TrimSpace(deps.Config.API.ImageGenURL), "/")
-	model := strings.TrimSpace(deps.Config.Model.ImageGen)
+	apiCfg := deps.Config.GetAPIConfig()
+	modelCfg := deps.Config.GetModelConfig()
+	apiKey := strings.TrimSpace(apiCfg.ImageGenAPIKey)
+	baseURL := strings.TrimRight(strings.TrimSpace(apiCfg.ImageGenURL), "/")
+	model := strings.TrimSpace(modelCfg.ImageGen)
 	if apiKey == "" || baseURL == "" || model == "" {
 		return ToolResult{Success: false, Error: "missing_image_gen_config", Content: "未配置画图接口或模型"}
 	}

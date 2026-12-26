@@ -51,7 +51,7 @@ func (d *DecisionEngine) getOrCreateLocked(chatID string, now time.Time) *GroupM
 	st, ok := d.groups[chatID]
 	if !ok {
 		st = &GroupMoodState{
-			Energy:          d.cfg.Energy.Initial,
+			Energy:          d.cfg.GetEnergyConfig().Initial,
 			Activity:        0,
 			TopicHormone:    0,
 			LastUpdate:      now,
@@ -96,32 +96,35 @@ func SmoothTimeWeight(now time.Time) float64 {
 
 // RecoverEnergy 按经过的分钟数平滑恢复精力（上限 cfg.Energy.Max）。
 func (d *DecisionEngine) RecoverEnergy(chatID string, now time.Time) float64 {
+	eCfg := d.cfg.GetEnergyConfig()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := d.getOrCreateLocked(chatID, now)
 	mins := now.Sub(st.LastUpdate).Minutes()
 	if mins > 0 {
-		st.Energy = math.Min(d.cfg.Energy.Max, st.Energy+mins*d.cfg.Energy.RecoveryPerMin)
+		st.Energy = math.Min(eCfg.Max, st.Energy+mins*eCfg.RecoveryPerMin)
 		st.LastUpdate = now
 	}
 	return st.Energy
 }
 
 func (d *DecisionEngine) ConsumeEnergy(chatID string) float64 {
+	eCfg := d.cfg.GetEnergyConfig()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := d.getOrCreateLocked(chatID, time.Now())
-	st.Energy = math.Max(0, st.Energy-d.cfg.Energy.CostPerReply)
+	st.Energy = math.Max(0, st.Energy-eCfg.CostPerReply)
 	return st.Energy
 }
 
 // BoostActivity 1:1 复刻非线性活跃度增量：increment = (10.0 - current) * sensitivity，永不超过 10.0。
 func (d *DecisionEngine) BoostActivity(chatID string, count float64) float64 {
+	attCfg := d.cfg.GetAttentionConfig()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
 	st := d.getOrCreateLocked(chatID, now)
-	sens := d.cfg.Attention.Sensitivity
+	sens := attCfg.Sensitivity
 	if sens <= 0 || sens >= 1 {
 		sens = 0.12
 	}
@@ -135,9 +138,10 @@ func (d *DecisionEngine) BoostActivity(chatID string, count float64) float64 {
 
 // DecayAllActivities 每 10 分钟执行一次恒定半衰降温（匹配 brain.py decay_heartbeat）。
 func (d *DecisionEngine) DecayAllActivities() {
+	attCfg := d.cfg.GetAttentionConfig()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	decay := d.cfg.Attention.DecayLevel
+	decay := attCfg.DecayLevel
 	if decay <= 0 || decay >= 1 {
 		decay = 0.65
 	}
@@ -225,11 +229,12 @@ func (d *DecisionEngine) updateDesireLocked(st *GroupMoodState, now time.Time) (
 	bioWeight = SmoothTimeWeight(now)
 	totalDesire := math.Max(followDesire, iceBreakDesire) * bioWeight
 
-	alpha := d.cfg.Attention.SigmoidAlpha
+	attCfg := d.cfg.GetAttentionConfig()
+	alpha := attCfg.SigmoidAlpha
 	if alpha <= 0 {
 		alpha = 0.08
 	}
-	centre := d.cfg.Attention.SigmoidCentre
+	centre := attCfg.SigmoidCentre
 	if centre <= 0 {
 		centre = 50.0
 	}
@@ -251,6 +256,7 @@ type GroupMoodSnapshot struct {
 
 func (d *DecisionEngine) Snapshot() []GroupMoodSnapshot {
 	now := time.Now()
+	eCfg := d.cfg.GetEnergyConfig()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := make([]GroupMoodSnapshot, 0, len(d.groups))
@@ -259,7 +265,7 @@ func (d *DecisionEngine) Snapshot() []GroupMoodSnapshot {
 		mins := now.Sub(st.LastUpdate).Minutes()
 		energy := st.Energy
 		if mins > 0 {
-			energy = math.Min(d.cfg.Energy.Max, energy+mins*d.cfg.Energy.RecoveryPerMin)
+			energy = math.Min(eCfg.Max, energy+mins*eCfg.RecoveryPerMin)
 		}
 		tmp := *st
 		tmp.Energy = energy
@@ -284,7 +290,7 @@ func (d *DecisionEngine) RatiosForReplyWatch(chatID string) (energyRatio, bioRat
 	st := d.getOrCreateLocked(chatID, now)
 	act := st.Activity
 	d.mu.Unlock()
-	maxE := d.cfg.Energy.Max
+	maxE := d.cfg.GetEnergyConfig().Max
 	if maxE <= 0 {
 		maxE = 100
 	}
@@ -351,6 +357,8 @@ func (d *DecisionEngine) Decide(
 		evalBatch = batch
 	}
 
+	attCfg := d.cfg.GetAttentionConfig()
+	eCfg := d.cfg.GetEnergyConfig()
 	for _, m := range batch {
 		if !m.IsBot {
 			hasHuman = true
@@ -359,7 +367,7 @@ func (d *DecisionEngine) Decide(
 		}
 		if !m.IsBot {
 			low := strings.ToLower(m.RawText)
-			for _, kw := range d.cfg.Attention.Keywords {
+			for _, kw := range attCfg.Keywords {
 				if kw != "" && strings.Contains(low, strings.ToLower(kw)) {
 					humanCalling = true
 					break
@@ -419,7 +427,7 @@ func (d *DecisionEngine) Decide(
 			Energy: energy, DesirePct: desire, Hormone: hormone, BioWeight: bioWeight, Activity: activity,
 		})
 	}
-	if energy < d.cfg.Energy.MinActive && !hasMaster {
+	if energy < eCfg.MinActive && !hasMaster {
 		return finish(DecisionResult{
 			ShouldReply: false, Reason: "low_energy_no_master",
 			Energy: energy, DesirePct: desire, Hormone: hormone, BioWeight: bioWeight, Activity: activity,

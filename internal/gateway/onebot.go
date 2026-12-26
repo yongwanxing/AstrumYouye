@@ -501,6 +501,13 @@ func (g *OneBotGateway) IsConnected() bool {
 }
 
 func (g *OneBotGateway) writeJSON(v any) error {
+	return g.writeJSONWithCtx(context.Background(), v)
+}
+
+func (g *OneBotGateway) writeJSONWithCtx(ctx context.Context, v any) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	g.connMu.Lock()
 	conn := g.conn
 	g.connMu.Unlock()
@@ -509,6 +516,9 @@ func (g *OneBotGateway) writeJSON(v any) error {
 	}
 	g.writeMu.Lock()
 	defer g.writeMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	return conn.WriteJSON(v)
 }
@@ -552,7 +562,7 @@ func parseGroupMessageSegments(text string) []map[string]any {
 }
 
 // SendText 流式回复专用：发完即返回，零额外等待（经出站防火墙校验，同时异步捕获回执 message_id 供撤回使用）。
-func (g *OneBotGateway) SendText(_ context.Context, chatID, mode, text string) error {
+func (g *OneBotGateway) SendText(ctx context.Context, chatID, mode, text string) error {
 	if g.AllowSend != nil && !g.AllowSend(chatID, mode) {
 		log.Printf("[OneBot][FIREWALL] 拦截未授权文本发信 chat=%s mode=%s", chatID, mode)
 		return fmt.Errorf("outbound blocked by target firewall: chat=%s mode=%s", chatID, mode)
@@ -581,7 +591,7 @@ func (g *OneBotGateway) SendText(_ context.Context, chatID, mode, text string) e
 	}
 	echo := fmt.Sprintf("send_text_%d", g.echoSeq.Add(1))
 	g.registerAsyncSentTrack(echo, chatID, mode, "text", text)
-	if err := g.writeJSON(map[string]any{"action": action, "params": params, "echo": echo}); err != nil {
+	if err := g.writeJSONWithCtx(ctx, map[string]any{"action": action, "params": params, "echo": echo}); err != nil {
 		g.sentMu.Lock()
 		delete(g.sentTrack, echo)
 		g.sentMu.Unlock()
@@ -715,7 +725,7 @@ func (g *OneBotGateway) Call(ctx context.Context, action string, params map[stri
 		g.pendMu.Unlock()
 	}()
 
-	if err := g.writeJSON(map[string]any{"action": action, "params": params, "echo": echo}); err != nil {
+	if err := g.writeJSONWithCtx(ctx, map[string]any{"action": action, "params": params, "echo": echo}); err != nil {
 		return OneBotEvent{}, err
 	}
 	timer := time.NewTimer(timeout)

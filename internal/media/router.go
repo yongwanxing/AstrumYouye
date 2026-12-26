@@ -53,6 +53,7 @@ type Analyzer interface {
 // - DeepSeek（原生识图、无原生音视频）：图片原生直传，仅音视频按需二次解析；
 // - 纯文本模型：图片优先读哈希缓存，未命中则并发转写。
 type Router struct {
+	mu           sync.RWMutex
 	MaxImages    int
 	HistoryTurns int
 	Analyzer     Analyzer
@@ -72,6 +73,23 @@ func NewRouter(maxImages, historyTurns int, analyzer Analyzer) *Router {
 	}
 }
 
+// UpdateLimits 线程安全热更新单轮最多直传图片数与历史图保留轮次（无需重启）。
+func (r *Router) UpdateLimits(maxImages, historyTurns int) {
+	if r == nil {
+		return
+	}
+	if maxImages <= 0 {
+		maxImages = 12
+	}
+	if historyTurns <= 0 {
+		historyTurns = 4
+	}
+	r.mu.Lock()
+	r.MaxImages = maxImages
+	r.HistoryTurns = historyTurns
+	r.mu.Unlock()
+}
+
 // ApplyCapabilities 把附件按 caps 注入到 messages 副本中（绝不修改原切片）。
 func (r *Router) ApplyCapabilities(
 	ctx context.Context,
@@ -85,11 +103,16 @@ func (r *Router) ApplyCapabilities(
 		return out
 	}
 
+	r.mu.RLock()
+	maxImages := r.MaxImages
+	historyTurns := r.HistoryTurns
+	r.mu.RUnlock()
+
 	// 只保留最近 HistoryTurns 个含图/媒体的轮次
 	allowed := map[int]TurnMedia{}
 	start := 0
-	if len(turns) > r.HistoryTurns {
-		start = len(turns) - r.HistoryTurns
+	if len(turns) > historyTurns {
+		start = len(turns) - historyTurns
 	}
 	for _, t := range turns[start:] {
 		if t.MessageIndex >= 0 && t.MessageIndex < len(out) {
@@ -98,7 +121,7 @@ func (r *Router) ApplyCapabilities(
 	}
 
 	// 逆序分配 image_budget：最新一轮优先占满高清原生视觉槽位，绝不被历史旧图挤占
-	budget := r.MaxImages
+	budget := maxImages
 	for pos := len(out) - 1; pos >= 0; pos-- {
 		tm, ok := allowed[pos]
 		if !ok {

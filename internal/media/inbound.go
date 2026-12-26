@@ -983,9 +983,11 @@ func (a *VisionFallbackAnalyzer) LookupImageCache(hash string) (string, bool) {
 }
 
 func (a *VisionFallbackAnalyzer) DescribeImage(ctx context.Context, img ImageItem) (string, error) {
-	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.API.ImageProcessURL), "/")
-	apiKey := strings.TrimSpace(a.cfg.API.ImageProcessAPIKey)
-	model := strings.TrimSpace(a.cfg.Model.Vision)
+	apiCfg := a.cfg.GetAPIConfig()
+	modelCfg := a.cfg.GetModelConfig()
+	baseURL := strings.TrimRight(strings.TrimSpace(apiCfg.ImageProcessURL), "/")
+	apiKey := strings.TrimSpace(apiCfg.ImageProcessAPIKey)
+	model := strings.TrimSpace(modelCfg.Vision)
 	if baseURL == "" || apiKey == "" || model == "" {
 		return "", fmt.Errorf("vision fallback not configured")
 	}
@@ -1490,9 +1492,11 @@ func (a *VisionFallbackAnalyzer) AnalyzeVideo(ctx context.Context, item MediaIte
 	if len(matches) == 0 {
 		return "", fmt.Errorf("视频抽帧为空")
 	}
-	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.API.ImageProcessURL), "/")
-	apiKey := strings.TrimSpace(a.cfg.API.ImageProcessAPIKey)
-	model := strings.TrimSpace(a.cfg.Model.Vision)
+	apiCfg := a.cfg.GetAPIConfig()
+	modelCfg := a.cfg.GetModelConfig()
+	baseURL := strings.TrimRight(strings.TrimSpace(apiCfg.ImageProcessURL), "/")
+	apiKey := strings.TrimSpace(apiCfg.ImageProcessAPIKey)
+	model := strings.TrimSpace(modelCfg.Vision)
 	if baseURL == "" || apiKey == "" || model == "" {
 		return "", fmt.Errorf("未配置视觉兜底模型")
 	}

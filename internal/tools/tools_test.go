@@ -1130,6 +1130,129 @@ func TestSearchWebProviderPriorityAndHotSwitch(t *testing.T) {
 	}
 }
 
+func TestSearchWebGeminiGoogleGroundingAndFallback(t *testing.T) {
+	oldTV := tavilySearchEndpoint
+	defer func() {
+		tavilySearchEndpoint = oldTV
+	}()
+
+	var gemFail bool
+	var gemHits, tvHits int
+	var gotPath string
+	var gotHasGoogleSearch bool
+	var gotThinkingBudget float64
+
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gemHits++
+		gotPath = r.URL.Path
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if toolsArr, ok := body["tools"].([]any); ok && len(toolsArr) > 0 {
+			if m, ok := toolsArr[0].(map[string]any); ok {
+				_, gotHasGoogleSearch = m["google_search"]
+			}
+		}
+		if gc, ok := body["generationConfig"].(map[string]any); ok {
+			if tc, ok := gc["thinkingConfig"].(map[string]any); ok {
+				if v, ok := tc["thinkingBudget"].(float64); ok {
+					gotThinkingBudget = v
+				}
+			}
+		}
+		if gemFail {
+			http.Error(w, "gemini upstream 502", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{
+				{
+					"content": map[string]any{
+						"parts": []map[string]any{
+							{"text": "内部思考应被过滤", "thought": true},
+							{"text": "凉沐沐沐沐吖是抖音MC游戏主播，主打下饭玩法。"},
+						},
+					},
+					"groundingMetadata": map[string]any{
+						"groundingChunks": []map[string]any{
+							{"web": map[string]any{"title": "douyin.com", "uri": "https://douyin.example/1"}},
+							{"web": map[string]any{"title": "douyin.com", "uri": "https://douyin.example/1"}},
+							{"web": map[string]any{"title": "youtube.com", "uri": "https://yt.example/2"}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer gemSrv.Close()
+
+	tvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tvHits++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{"title": "Tavily兜底结果", "url": "https://tavily.example/fb", "content": "来自Tavily的兜底结果"},
+			},
+		})
+	}))
+	defer tvSrv.Close()
+	tavilySearchEndpoint = tvSrv.URL
+
+	cfg := config.Default()
+	cfg.API.BackupBaseURL = gemSrv.URL + "/v1"
+	cfg.API.BackupAPIKey = "sk-cpa-test"
+	cfg.Model.Backup = "gemini-4-hydrogen-xhigh"
+	cfg.Search.Provider = "google"
+	cfg.Search.GeminiModel = "gemini-3.8-flash"
+	cfg.Search.TavilyAPIKey = "tvly-test"
+
+	reg := NewRegistry()
+	RegisterWebTools(reg, cfg)
+
+	kw := fmt.Sprintf("douyin_mc_anchor_%d", time.Now().UnixNano())
+	args := fmt.Sprintf(`{"keyword":%q,"limit":5}`, kw)
+
+	// 1. google 模式应优先走 Gemini Grounding，自动复用 backup_base_url(/v1 -> /v1beta)
+	res1 := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group"}, "search_web", args)
+	if !res1.Success {
+		t.Fatalf("expected google search success, got %+v", res1)
+	}
+	if gotPath != "/v1beta/models/gemini-3.8-flash:generateContent" {
+		t.Fatalf("unexpected gemini path: %s", gotPath)
+	}
+	if !gotHasGoogleSearch || gotThinkingBudget != 0 {
+		t.Fatalf("expected google_search tool and thinkingBudget=0, got tool=%v budget=%v", gotHasGoogleSearch, gotThinkingBudget)
+	}
+	if strings.Contains(res1.Content, "内部思考应被过滤") || !strings.Contains(res1.Content, "凉沐沐沐沐吖") || !strings.Contains(res1.Content, "douyin.com") {
+		t.Fatalf("unexpected google content: %s", res1.Content)
+	}
+	if strings.Count(res1.Content, "https://douyin.example/1") != 1 || tvHits != 0 {
+		t.Fatalf("expected deduplicated grounding chunks and 0 tavily hits, got tv=%d content=%s", tvHits, res1.Content)
+	}
+
+	// 2. 热切 gemini_model 不应命中旧缓存
+	sc := cfg.GetSearchConfig()
+	sc.GeminiModel = "gemini-3.5-flash-lite"
+	cfg.SetSearchConfig(sc)
+	resModel := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group"}, "search_web", args)
+	if !resModel.Success || gotPath != "/v1beta/models/gemini-3.5-flash-lite:generateContent" || gemHits != 2 {
+		t.Fatalf("expected hot-switched gemini model call, path=%s hits=%d res=%+v", gotPath, gemHits, resModel)
+	}
+
+	// 3. google 模式上游失败时自动回退 Tavily
+	gemFail = true
+	res2 := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group"}, "search_web", fmt.Sprintf(`{"keyword":%q}`, kw+"_fb"))
+	if !res2.Success || !strings.Contains(res2.Content, "Tavily兜底结果") || tvHits != 1 {
+		t.Fatalf("expected fallback to tavily when google fails, got res=%+v tv=%d", res2, tvHits)
+	}
+
+	// 4. google_only 模式失败时绝不回退 Tavily
+	sc.Provider = "google_only"
+	cfg.SetSearchConfig(sc)
+	res3 := reg.Execute(context.Background(), ToolContext{ChatID: "1057020972", Mode: "group"}, "search_web", fmt.Sprintf(`{"keyword":%q}`, kw+"_only"))
+	if res3.Success || tvHits != 1 {
+		t.Fatalf("expected google_only failure without tavily fallback, got res=%+v tv=%d", res3, tvHits)
+	}
+}
+
 
 func TestConsolidatedAndPrunedToolRegistry(t *testing.T) {
 	cfg := config.Default()
@@ -1940,5 +2063,148 @@ func TestSetQQAvatarTool(t *testing.T) {
 	}, "set_qq_avatar", fmt.Sprintf(`{"image_path":%q}`, idxTag))
 	if rValid.Success || rValid.Error != "sandbox_mode" || !strings.Contains(rValid.Content, "new_avatar.png") {
 		t.Fatalf("expected sandbox_mode with resolved new_avatar.png, got %+v", rValid)
+	}
+}
+
+func TestReminderMidTurnSpeakerSync(t *testing.T) {
+	dir := t.TempDir()
+	st, err := memory.Open(filepath.Join(dir, "midturn_rem.db"), nil, "幽夜")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Default()
+	cfg.Target.QQ = 10000001
+	reg := NewRegistry()
+	RegisterActionTools(reg, ActionDeps{
+		Config:      cfg,
+		Memory:      st,
+		ProjectRoot: dir,
+		NoNapCat:    false,
+	})
+
+	// 构造假 LLM 服务：
+	// 第 1 轮先调用 list_reminders（触发 OnMidTurnDrain 注入中途新群友 33333333），
+	// 第 2 轮同时调用：a) 给中途新群友 33333333 设提醒（应放行）；b) 尝试借主人权限给陌生 QQ 99999999 设提醒（应被降权拦截为本人）
+	var round int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		round++
+		w.Header().Set("Content-Type", "application/json")
+		switch round {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]any{{
+							"id":   "call_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "set_reminder",
+								"arguments": `{"action":"list"}`,
+							},
+						}},
+					},
+				}},
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]any{
+							{
+								"id":   "call_2a",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "set_reminder",
+									"arguments": `{"action":"add","delay_seconds":600,"message":"中途群友提醒","target_user_id":"33333333"}`,
+								},
+							},
+							{
+								"id":   "call_2b",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "set_reminder",
+									"arguments": `{"action":"add","delay_seconds":600,"message":"尝试越权","target_user_id":"99999999"}`,
+								},
+							},
+						},
+					},
+				}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "都记好啦～",
+					},
+				}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	cfg.API.LLMBaseURL = srv.URL
+	cfg.API.LLMAPIKey = "test-key"
+	cfg.Model.LLM = "test-model"
+	client := llm.NewClient(cfg)
+
+	batchUIDs := []int64{10000001}
+	batchHasNonMaster := false
+	primaryUID := int64(10000001)
+	drained := false
+
+	_, _, err = RunLoopWithHooks(
+		context.Background(), client, reg,
+		ToolContext{
+			ChatID:            "1057020972",
+			Mode:              "group",
+			IsMaster:          true,
+			BatchHasNonMaster: batchHasNonMaster,
+			UserID:            primaryUID,
+			BatchUserIDs:      append([]int64(nil), batchUIDs...),
+		},
+		[]llm.ChatMessage{{Role: "user", Content: "查一下提醒"}},
+		5, nil,
+		LoopHooks{
+			OnMidTurnDrain: func() string {
+				if drained {
+					return ""
+				}
+				drained = true
+				batchUIDs = append(batchUIDs, 33333333)
+				batchHasNonMaster = true
+				primaryUID = 33333333
+				return "中途群友(33333333)：幽夜十分钟后提醒我"
+			},
+			SyncToolContext: func(tc *ToolContext) {
+				tc.BatchHasNonMaster = batchHasNonMaster
+				tc.UserID = primaryUID
+				tc.BatchUserIDs = append([]int64(nil), batchUIDs...)
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("RunLoopWithHooks failed: %v", err)
+	}
+
+	rems, err := st.ListPendingReminders("1057020972", 10)
+	if err != nil || len(rems) != 2 {
+		t.Fatalf("expected 2 reminders saved, got len=%d err=%v", len(rems), err)
+	}
+	byMsg := map[string]int64{}
+	for _, r := range rems {
+		byMsg[r.Message] = r.CreatorUserID
+	}
+	if byMsg["中途群友提醒"] != 33333333 {
+		t.Fatalf("expected mid-turn speaker 33333333 preserved, got %d", byMsg["中途群友提醒"])
+	}
+	if byMsg["尝试越权"] == 99999999 {
+		t.Fatalf("expected stranger 99999999 blocked after non-master joined mid-turn, got 99999999")
 	}
 }

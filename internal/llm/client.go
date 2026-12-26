@@ -191,7 +191,15 @@ func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, message
 		}
 	}
 
-	disableThinking := !route.Thinking && c.cfg.Model.DisableThinking
+	if effort := strings.ToLower(strings.TrimSpace(route.ReasoningEffort)); effort != "" {
+		switch effort {
+		case "none", "low", "medium", "high", "xhigh":
+			payload["reasoning_effort"] = effort
+		}
+	}
+
+	modelCfg := c.cfg.GetModelConfig()
+	disableThinking := !route.Thinking && modelCfg.DisableThinking
 	payload = SanitizePayload(route.Model, route.BaseURL, payload, disableThinking)
 
 	bodyBytes, err := json.Marshal(payload)
@@ -201,7 +209,7 @@ func (c *Client) callRoute(ctx context.Context, route config.ModelRoute, message
 
 	idleTimeout := opts.IdleTimeout
 	if idleTimeout <= 0 {
-		idleTimeout = time.Duration(c.cfg.Timing.RequestTimeout.SockRead * float64(time.Second))
+		idleTimeout = time.Duration(c.cfg.GetTimingConfig().RequestTimeout.SockRead * float64(time.Second))
 	}
 	if idleTimeout <= 0 {
 		idleTimeout = 30 * time.Second

@@ -223,8 +223,10 @@ func runParseVideoLink(ctx context.Context, deps ActionDeps, browser *BrowserCon
 
 	doAnalyze := args.Analyze == nil || *args.Analyze
 	maxVideoMB := 18
-	if deps.Config != nil && deps.Config.Model.NativeMediaMaxMB > 0 {
-		maxVideoMB = deps.Config.Model.NativeMediaMaxMB
+	if deps.Config != nil {
+		if mb := deps.Config.GetModelConfig().NativeMediaMaxMB; mb > 0 {
+			maxVideoMB = mb
+		}
 	}
 	if maxVideoMB > 24 {
 		maxVideoMB = 24 // 保护云服务器内存

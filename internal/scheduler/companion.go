@@ -140,7 +140,11 @@ func (e *Engine) tickReminders(ctx context.Context, now time.Time) {
 			sendErr = e.gw.SendText(ctx, rec.ChatID, rec.Mode, text)
 		}
 		if sendErr != nil {
-			fails, wait := e.recordReminderFailure(rec.ID, now)
+			failAt := e.currentTime()
+			if failAt.Before(now) {
+				failAt = now
+			}
+			fails, wait := e.recordReminderFailure(rec.ID, failAt)
 			log.Printf("[Reminder] 发送提醒 #%d (%s) 失败 (第 %d 次，%s 后重试): %v", rec.ID, rec.ChatID, fails, wait, sendErr)
 			continue
 		}
@@ -206,7 +210,7 @@ func (e *Engine) tickDailyLifeState(ctx context.Context, now time.Time) {
 
 	prompt := fmt.Sprintf(
 		"请为%s写一条当前时段（%s）的极简背景心情标签（10~22字，用平实简短的短语描述此刻在干嘛或心情底色，例如「靠着窗口听歌发呆」「刚翻完旧日记有点无聊」「深夜精神头正好想找点乐子」）。严禁使用「服务器暖烘烘」「才没有在等」等固定套话，不带颜文字、不换行、不带[MEME:]、不提群号或他人隐私。只输出这一条短语：",
-		e.cfg.RobotName, slotLabel,
+		e.cfg.GetRobotName(), slotLabel,
 	)
 	rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -259,7 +263,9 @@ func (e *Engine) tickMasterStatusCompanion(ctx context.Context, now time.Time) {
 	if e.cfg == nil || e.memory == nil || e.llm == nil || e.prompts == nil || e.gw == nil || !e.gw.IsConnected() {
 		return
 	}
-	if e.testGroup > 0 || !e.cfg.StatusPullEnabled || strings.TrimSpace(e.cfg.StatusPullURL) == "" || e.cfg.Target.QQ <= 0 {
+	spCfg := e.cfg.GetStatusPullConfig()
+	masterQQ := e.cfg.GetMasterQQ()
+	if e.testGroup > 0 || !spCfg.Enabled || strings.TrimSpace(spCfg.URL) == "" || masterQQ <= 0 {
 		return
 	}
 	ccfg := e.cfg.GetCompanionConfig()
@@ -295,7 +301,7 @@ func (e *Engine) tickMasterStatusCompanion(ctx context.Context, now time.Time) {
 		e.focusProcess = ""
 	}
 	streak := e.focusStreak
-	masterChatID := strconv.FormatInt(e.cfg.Target.QQ, 10)
+	masterChatID := strconv.FormatInt(masterQQ, 10)
 	var lastMasterChatAt time.Time
 	if st, ok := e.chats[masterChatID]; ok {
 		lastMasterChatAt = st.lastMsgAt
@@ -498,10 +504,11 @@ func (e *Engine) tickBirthdayAndScheduleCare(ctx context.Context, now time.Time)
 	year := now.Format("2006")
 	today := now.Format("2006-01-02")
 	curMonth, curDay := int(now.Month()), now.Day()
-	masterQQ := strconv.FormatInt(e.cfg.Target.QQ, 10)
+	masterQQNum := e.cfg.GetMasterQQ()
+	masterQQ := strconv.FormatInt(masterQQNum, 10)
 
 	// 1. 主人生日（内置 6 月 11 日，也兼容档案里修改后的生日）
-	if e.cfg.Target.QQ > 0 {
+	if masterQQNum > 0 {
 		masterBdayMonth, masterBdayDay := 6, 11
 		if prof, ok := e.memory.FindProfile("private:"+masterQQ, masterQQ); ok && prof != nil {
 			if pm, pd, pok := parseMonthDay(prof.Birthday); pok {
@@ -582,7 +589,7 @@ func (e *Engine) tickBirthdayAndScheduleCare(ctx context.Context, now time.Time)
 	}
 
 	// 4. 小本本当日重要日程主动记挂（10:00–21:00，每天最多 1 次）
-	if e.cfg.Target.QQ > 0 && now.Hour() >= 10 && now.Hour() < 21 {
+	if masterQQNum > 0 && now.Hour() >= 10 && now.Hour() < 21 {
 		nbKey := "notebook_care_sent:" + today
 		if !e.hasCompanionSent(nbKey) && (e.gw.AllowSend == nil || e.gw.AllowSend(masterQQ, "master_private")) {
 			nb := e.memory.GetNotebook("global")

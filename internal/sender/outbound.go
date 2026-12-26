@@ -108,10 +108,16 @@ func (s *OutboundSender) SendReplyResult(ctx context.Context, p SendParams) Send
 		}
 	}
 
+	robotName := s.cfg.GetRobotName()
+	replyStyle := s.cfg.GetReplyStyleConfig()
+	timingCfg := s.cfg.GetTimingConfig()
+
 	answer := CleanVisibleReply(p.RawAnswer)
 	if p.Mode != "private" && p.Mode != "master_private" && IsSkipReply(answer) {
 		if p.ForceReply {
-			log.Printf("[Sender] [%s] 警告：被直接点名且重试后模型仍返回 [SKIP]，本轮保持沉默不敷衍", p.ChatID)
+			log.Printf("[Pipeline] [%s] 强制回复失败: 被直接叫到且重试后仍输出 [SKIP]，本轮不发送", p.ChatID)
+		} else {
+			log.Printf("[Pipeline] [%s] %s 判定无需插话（[SKIP]），保持沉默", p.ChatID, robotName)
 		}
 		return buildRes(true, nil)
 	}
@@ -119,7 +125,7 @@ func (s *OutboundSender) SendReplyResult(ctx context.Context, p SendParams) Send
 		if p.StreamedPrefix != "" {
 			return buildRes(false, nil)
 		}
-		fallback := s.cfg.RobotName + "回复了空字符"
+		fallback := robotName + "回复了空字符"
 		if err := s.transport.SendText(ctx, p.ChatID, p.Mode, fallback); err != nil {
 			return buildRes(false, err)
 		}
@@ -134,7 +140,7 @@ func (s *OutboundSender) SendReplyResult(ctx context.Context, p SendParams) Send
 	}
 
 	parts := splitMemeAndText(remaining)
-	maxBubbles := s.cfg.ReplyStyle.MaxTextBubbles
+	maxBubbles := replyStyle.MaxTextBubbles
 	if maxBubbles <= 0 {
 		maxBubbles = 2
 	}
@@ -157,8 +163,8 @@ func (s *OutboundSender) SendReplyResult(ctx context.Context, p SendParams) Send
 			continue
 		}
 		var subs []string
-		if s.cfg.Timing.SentenceSplitEnabled && remCap > 1 {
-			subs = llm.SplitBubblesFast(part, s.cfg.Timing.SentenceSplitMinLength, remCap)
+		if timingCfg.SentenceSplitEnabled && remCap > 1 {
+			subs = llm.SplitBubblesFast(part, timingCfg.SentenceSplitMinLength, remCap)
 		} else {
 			subs = []string{part}
 		}
@@ -177,13 +183,13 @@ func (s *OutboundSender) SendReplyResult(ctx context.Context, p SendParams) Send
 
 	// 多气泡时最多保留最后 1 张表情包，防止文字+双图刷屏
 	if textCount > 1 {
-		items = keepLastNMemes(items, max(0, s.cfg.ReplyStyle.MultiBubbleMemes))
+		items = keepLastNMemes(items, max(0, replyStyle.MultiBubbleMemes))
 	}
 
 	if p.StreamedPrefix != "" && len(items) > 0 {
 		targetGap := llm.CalcBubbleDelay(
 			items[0].kind, items[0].payload, "text",
-			s.cfg.Timing.BubbleDelayBase, s.cfg.Timing.BubbleDelayPerChar, s.cfg.Timing.BubbleDelayMax,
+			timingCfg.BubbleDelayBase, timingCfg.BubbleDelayPerChar, timingCfg.BubbleDelayMax,
 		)
 		var elapsed time.Duration
 		if !p.StreamedSentAt.IsZero() {
@@ -223,7 +229,7 @@ func (s *OutboundSender) SendReplyResult(ctx context.Context, p SendParams) Send
 			next := items[i+1]
 			gap := llm.CalcBubbleDelay(
 				next.kind, next.payload, it.kind,
-				s.cfg.Timing.BubbleDelayBase, s.cfg.Timing.BubbleDelayPerChar, s.cfg.Timing.BubbleDelayMax,
+				timingCfg.BubbleDelayBase, timingCfg.BubbleDelayPerChar, timingCfg.BubbleDelayMax,
 			)
 			select {
 			case <-ctx.Done():

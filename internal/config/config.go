@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,13 +26,14 @@ type ModelCapabilities struct {
 
 // ModelRoute 表示一条可直接发起请求的模型线路（主线路 A / 备用线路 B）。
 type ModelRoute struct {
-	Profile      string
-	BaseURL      string
-	APIKey       string
-	Model        string
-	Thinking     bool
-	MaxTokens    int
-	Capabilities ModelCapabilities
+	Profile         string
+	BaseURL         string
+	APIKey          string
+	Model           string
+	Thinking        bool
+	ReasoningEffort string
+	MaxTokens       int
+	Capabilities    ModelCapabilities
 }
 
 type APIConfig struct {
@@ -63,6 +65,7 @@ type ModelConfig struct {
 	LLMMaxRetries            int    `yaml:"llm_max_retries"`
 	DiaryMaxTokens           int    `yaml:"diary_max_tokens"`
 	MainChatThinking         bool   `yaml:"main_chat_thinking"`
+	ReasoningEffort          string `yaml:"reasoning_effort"`
 	MainChatMaxTokens        int    `yaml:"main_chat_max_tokens"`
 }
 
@@ -95,15 +98,22 @@ type DiaryConfig struct {
 }
 
 type SearchConfig struct {
-	Provider       string `yaml:"provider"` // "tavily"（默认） | "deepseek" | "tavily_only" | "deepseek_only"
+	Provider       string `yaml:"provider"` // "tavily"（默认） | "google" | "google_only" | "deepseek" | "tavily_only" | "deepseek_only"
 	AmapAPIKey     string `yaml:"amap_api_key"`
 	TavilyAPIKey   string `yaml:"tavily_api_key"`
 	DeepSeekAPIKey string `yaml:"deepseek_api_key"`
+	GeminiBaseURL  string `yaml:"gemini_base_url"` // 可选，留空自动复用 api.backup_base_url / api.llm_base_url
+	GeminiAPIKey   string `yaml:"gemini_api_key"`  // 可选，留空自动复用 api.backup_api_key / api.llm_api_key
+	GeminiModel    string `yaml:"gemini_model"`    // 可选，默认 gemini-3.8-flash
 }
 
 // NormalizeSearchProvider 规范化联网搜索平台选项，空值或未知值默认使用 Tavily 优先。
 func NormalizeSearchProvider(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "google", "google_first", "gemini", "gemini_search":
+		return "google"
+	case "google_only", "only_google", "gemini_only":
+		return "google_only"
 	case "deepseek", "deepseek_first":
 		return "deepseek"
 	case "tavily_only", "only_tavily":
@@ -375,7 +385,8 @@ func Default() *Config {
 			MultiBubbleMemes: 1,
 		},
 		Search: SearchConfig{
-			Provider: "tavily",
+			Provider:    "tavily",
+			GeminiModel: "gemini-3.8-flash",
 		},
 		Companion: CompanionConfig{
 			MasterCareEnabled:     true,
@@ -509,15 +520,87 @@ func (c *Config) SetQZoneConfig(next QZoneMonitorConfig) {
 	c.QZoneMonitor = next
 }
 
+// ReloadReport 描述一次配置热重载的结果及是否包含必须重启的底层项。
+type ReloadReport struct {
+	NeedsRestart   bool     `json:"needs_restart"`
+	RestartReasons []string `json:"restart_reasons,omitempty"`
+}
+
+// ReloadFromFile 重新读取并校验 YAML 配置文件，将 95% 运行时配置原子热生效到内存（保留当前 activeProfile）。
+// 若文件解析失败，原配置纹丝不动；仅当 NapCat 连接参数、底层数据路径或 MCP 服务列表变化时标记 NeedsRestart。
+func (c *Config) ReloadFromFile(path string, testGroup int64) (ReloadReport, error) {
+	next, err := Load(path)
+	if err != nil {
+		return ReloadReport{}, err
+	}
+	if testGroup > 0 {
+		next.Target.Groups = []int64{testGroup}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var reasons []string
+	if strings.TrimSpace(c.Connection.NapCatWSURL) != strings.TrimSpace(next.Connection.NapCatWSURL) ||
+		strings.TrimSpace(c.Connection.NapCatWSToken) != strings.TrimSpace(next.Connection.NapCatWSToken) {
+		reasons = append(reasons, "NapCat 连接地址/Token")
+	}
+	if c.Paths != next.Paths {
+		reasons = append(reasons, "数据/模型路径配置")
+	}
+	if !reflect.DeepEqual(c.MCPServers, next.MCPServers) {
+		reasons = append(reasons, "MCP 服务列表")
+	}
+
+	// 原地替换热生效字段（保留 c.activeProfile 与已建立的底层连接字段）
+	c.RobotName = next.RobotName
+	c.MasterName = next.MasterName
+	c.MaxMessageLength = next.MaxMessageLength
+	c.ReceivedMessageMaxChars = next.ReceivedMessageMaxChars
+	c.API = next.API
+	c.Model = next.Model
+	c.Connection.QQ = next.Connection.QQ
+	c.Connection.MaxRetries = next.Connection.MaxRetries
+	c.Target = next.Target
+	c.Diary = next.Diary
+	c.Search = next.Search
+	c.RAG = next.RAG
+	c.Jargon = next.Jargon
+	c.ReplyStyle = next.ReplyStyle
+	c.Energy = next.Energy
+	c.Attention = next.Attention
+	c.Timing = next.Timing
+	c.GitHubMonitor = next.GitHubMonitor
+	c.QZoneMonitor = next.QZoneMonitor
+	c.DailyPoster = next.DailyPoster
+	c.Companion = next.Companion
+	c.DailyJobs = next.DailyJobs
+	c.StatusPullEnabled = next.StatusPullEnabled
+	c.StatusPullURL = next.StatusPullURL
+	c.StatusPullToken = next.StatusPullToken
+	c.StatusPullTimeout = next.StatusPullTimeout
+	c.StatusPullCacheTTL = next.StatusPullCacheTTL
+	c.Debug = next.Debug
+
+	return ReloadReport{
+		NeedsRestart:   len(reasons) > 0,
+		RestartReasons: reasons,
+	}, nil
+}
+
 // PrimaryAndBackupRoutes 按当前激活的 profile 返回 (首选线路, 备用线路)。
 func (c *Config) PrimaryAndBackupRoutes() (ModelRoute, ModelRoute) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	effort := strings.ToLower(strings.TrimSpace(c.Model.ReasoningEffort))
 	mainRoute := ModelRoute{
-		Profile:   "main",
-		BaseURL:   c.API.LLMBaseURL,
-		APIKey:    c.API.LLMAPIKey,
-		Model:     c.Model.LLM,
-		Thinking:  c.Model.MainChatThinking,
-		MaxTokens: c.Model.MainChatMaxTokens,
+		Profile:         "main",
+		BaseURL:         c.API.LLMBaseURL,
+		APIKey:          c.API.LLMAPIKey,
+		Model:           c.Model.LLM,
+		Thinking:        c.Model.MainChatThinking,
+		ReasoningEffort: effort,
+		MaxTokens:       c.Model.MainChatMaxTokens,
 		Capabilities: ModelCapabilities{
 			NativeVision:  c.Model.LLMNativeVisionEnabled,
 			NativeAudio:   c.Model.LLMNativeMediaEnabled,
@@ -526,12 +609,13 @@ func (c *Config) PrimaryAndBackupRoutes() (ModelRoute, ModelRoute) {
 		},
 	}
 	backupRoute := ModelRoute{
-		Profile:   "backup",
-		BaseURL:   c.API.BackupBaseURL,
-		APIKey:    c.API.BackupAPIKey,
-		Model:     c.Model.Backup,
-		Thinking:  c.Model.MainChatThinking,
-		MaxTokens: c.Model.MainChatMaxTokens,
+		Profile:         "backup",
+		BaseURL:         c.API.BackupBaseURL,
+		APIKey:          c.API.BackupAPIKey,
+		Model:           c.Model.Backup,
+		Thinking:        c.Model.MainChatThinking,
+		ReasoningEffort: effort,
+		MaxTokens:       c.Model.MainChatMaxTokens,
 		Capabilities: ModelCapabilities{
 			NativeVision:  c.Model.BackupNativeVisionEnabled,
 			NativeAudio:   c.Model.BackupNativeMediaEnabled,
@@ -539,7 +623,7 @@ func (c *Config) PrimaryAndBackupRoutes() (ModelRoute, ModelRoute) {
 			SupportsTools: true,
 		},
 	}
-	if c.ActiveProfile() == "backup" && strings.TrimSpace(backupRoute.Model) != "" {
+	if c.activeProfile == "backup" && strings.TrimSpace(backupRoute.Model) != "" {
 		return backupRoute, mainRoute
 	}
 	return mainRoute, backupRoute
@@ -578,6 +662,8 @@ func (c *Config) NativeMediaRoute(kind string) (ModelRoute, bool) {
 
 // IsTargetGroup 严格采用默认拒绝（fail-closed）：未显式配置授权群时一律返回 false，防止意外越界发群。
 func (c *Config) IsTargetGroup(groupID int64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if groupID <= 0 || len(c.Target.Groups) == 0 {
 		return false
 	}
@@ -589,7 +675,7 @@ func (c *Config) IsTargetGroup(groupID int64) bool {
 	return false
 }
 
-func (c *Config) IsWhitelistedBot(userID int64) bool {
+func (c *Config) isWhitelistedBotLocked(userID int64) bool {
 	for _, id := range c.Target.Whitelist {
 		if id == userID {
 			return true
@@ -598,11 +684,19 @@ func (c *Config) IsWhitelistedBot(userID int64) bool {
 	return false
 }
 
+func (c *Config) IsWhitelistedBot(userID int64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.isWhitelistedBotLocked(userID)
+}
+
 func (c *Config) IsKnownBot(userID int64) bool {
 	if userID <= 0 {
 		return false
 	}
-	if c.IsWhitelistedBot(userID) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.isWhitelistedBotLocked(userID) {
 		return true
 	}
 	for _, id := range c.Target.BotQQs {
@@ -636,14 +730,17 @@ var (
 
 // ExpandGroupBotNames 将本群 bots 列表按括号/分隔符拆出全部别名（如 "yuzi（柚子）" -> ["yuzi", "柚子"]），排除自身和过短碎片。
 func (c *Config) ExpandGroupBotNames(groupID string) []string {
+	c.mu.RLock()
 	gm, ok := c.Target.GroupMembers[groupID]
-	if !ok || len(gm.Bots) == 0 {
+	bots := append([]string(nil), gm.Bots...)
+	selfLow := strings.ToLower(strings.TrimSpace(c.RobotName))
+	c.mu.RUnlock()
+	if !ok || len(bots) == 0 {
 		return nil
 	}
-	selfLow := strings.ToLower(strings.TrimSpace(c.RobotName))
 	seen := map[string]bool{}
 	var out []string
-	for _, raw := range gm.Bots {
+	for _, raw := range bots {
 		for _, part := range botNameSplitRe.Split(raw, -1) {
 			part = strings.TrimSpace(part)
 			if len([]rune(part)) < 2 {
@@ -814,6 +911,8 @@ func (c *Config) MessageTargetsOtherBot(groupID, rawText string, rawSegs json.Ra
 
 // IsMultiBotGroup 判断该群是否属于配置了多只 Bot 的热闹群（如五小只群）。
 func (c *Config) IsMultiBotGroup(groupID string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	gm, ok := c.Target.GroupMembers[groupID]
 	return ok && len(gm.Bots) >= 2
 }
@@ -849,6 +948,8 @@ func LoadUserBlacklist(configDir string) map[int64]bool {
 
 // GroupMembersNote 返回用于静态前缀的群活跃成员陈述。
 func (c *Config) GroupMembersNote(groupID string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if gm, ok := c.Target.GroupMembers[groupID]; ok {
 		var parts []string
 		if len(gm.Bots) > 0 {

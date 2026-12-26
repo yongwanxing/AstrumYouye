@@ -924,8 +924,8 @@ func registerMarkdownCardTool(reg *Registry, deps ActionDeps) {
 			robotName := "幽夜"
 			var botQQ int64
 			if deps.Config != nil {
-				if strings.TrimSpace(deps.Config.RobotName) != "" {
-					robotName = deps.Config.RobotName
+				if rn := strings.TrimSpace(deps.Config.GetRobotName()); rn != "" {
+					robotName = rn
 				}
 				botQQ = deps.Config.Connection.QQ
 			}
@@ -995,8 +995,8 @@ func registerMarkdownCardTool(reg *Registry, deps ActionDeps) {
 			robotName := "幽夜"
 			var botQQ int64
 			if deps.Config != nil {
-				if strings.TrimSpace(deps.Config.RobotName) != "" {
-					robotName = deps.Config.RobotName
+				if rn := strings.TrimSpace(deps.Config.GetRobotName()); rn != "" {
+					robotName = rn
 				}
 				botQQ = deps.Config.Connection.QQ
 			}

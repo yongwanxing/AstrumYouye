@@ -58,10 +58,11 @@ func isAuthorizedMasterPrivate(tc ToolContext, deps ActionDeps) bool {
 	if tc.Mode != "master_private" || !tc.IsMaster {
 		return false
 	}
-	if deps.Config == nil || deps.Config.Target.QQ <= 0 {
+	masterQQ := deps.Config.GetMasterQQ()
+	if deps.Config == nil || masterQQ <= 0 {
 		return false
 	}
-	return tc.UserID == deps.Config.Target.QQ
+	return tc.UserID == masterQQ
 }
 
 func registerMasterMemoryTool(reg *Registry, deps ActionDeps) {
@@ -120,13 +121,14 @@ func registerMasterMemoryTool(reg *Registry, deps ActionDeps) {
 			case "list_groups":
 				allChats := deps.Memory.ListAllChats(1)
 				groupSet := map[string]bool{}
+				tCfg := deps.Config.GetTargetConfig()
 				if deps.Config != nil {
-					for _, g := range deps.Config.Target.Groups {
+					for _, g := range tCfg.Groups {
 						groupSet[strconv.FormatInt(g, 10)] = true
 					}
 				}
 				for cid := range allChats {
-					if _, err := strconv.ParseInt(cid, 10, 64); err == nil && cid != strconv.FormatInt(deps.Config.Target.QQ, 10) {
+					if _, err := strconv.ParseInt(cid, 10, 64); err == nil && cid != strconv.FormatInt(tCfg.QQ, 10) {
 						groupSet[cid] = true
 					}
 				}

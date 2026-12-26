@@ -76,7 +76,8 @@ func (m *Miner) Tick(ctx context.Context, now time.Time) {
 	if m == nil || m.cfg == nil || m.llm == nil || m.mem == nil {
 		return
 	}
-	if !m.cfg.Jargon.Enabled {
+	jCfg := m.cfg.GetJargonConfig()
+	if !jCfg.Enabled {
 		return
 	}
 
@@ -105,14 +106,14 @@ func (m *Miner) Tick(ctx context.Context, now time.Time) {
 		}()
 	}
 
-	if !m.cfg.Jargon.AutoMine {
+	if !jCfg.AutoMine {
 		return
 	}
-	minMsgs := m.cfg.Jargon.MineMinMessages
+	minMsgs := jCfg.MineMinMessages
 	if minMsgs <= 0 {
 		minMsgs = 30
 	}
-	cooldown := time.Duration(m.cfg.Jargon.MineCooldownHrs) * time.Hour
+	cooldown := time.Duration(jCfg.MineCooldownHrs) * time.Hour
 	if cooldown <= 0 {
 		cooldown = 8 * time.Hour
 	}
@@ -194,7 +195,7 @@ func (m *Miner) MineGroup(ctx context.Context, chatID string) (int, error) {
 		}
 	}
 
-	maxPerRun := m.cfg.Jargon.MineMaxPerRun
+	maxPerRun := m.cfg.GetJargonConfig().MineMaxPerRun
 	if maxPerRun <= 0 || maxPerRun > 5 {
 		maxPerRun = 3
 	}
@@ -238,8 +239,11 @@ func (m *Miner) MineGroup(ctx context.Context, chatID string) (int, error) {
 }
 
 func (m *Miner) firstThreshold() int {
-	if m.cfg != nil && len(m.cfg.Jargon.InferThresholds) > 0 && m.cfg.Jargon.InferThresholds[0] > 0 {
-		return m.cfg.Jargon.InferThresholds[0]
+	if m.cfg != nil {
+		th := m.cfg.GetJargonConfig().InferThresholds
+		if len(th) > 0 && th[0] > 0 {
+			return th[0]
+		}
 	}
 	return 4
 }
@@ -283,7 +287,7 @@ func (m *Miner) InferPending(ctx context.Context, batchSize int) (int, error) {
 			}
 		}
 		if m.cfg != nil {
-			if gm, ok := m.cfg.Target.GroupMembers[chatID]; ok {
+			if gm, ok := m.cfg.GetTargetConfig().GroupMembers[chatID]; ok {
 				for _, u := range append(append([]string{}, gm.Users...), gm.Bots...) {
 					u = strings.TrimSpace(u)
 					if u != "" && !seen[u] {

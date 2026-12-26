@@ -247,8 +247,10 @@ func runInspectAudio(ctx context.Context, deps ActionDeps, _ ToolContext, rawArg
 	}
 
 	maxMB := 18
-	if deps.Config != nil && deps.Config.Model.NativeMediaMaxMB > 0 {
-		maxMB = deps.Config.Model.NativeMediaMaxMB
+	if deps.Config != nil {
+		if mb := deps.Config.GetModelConfig().NativeMediaMaxMB; mb > 0 {
+			maxMB = mb
+		}
 	}
 	maxBytes := int64(maxMB) * 1024 * 1024
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -47,14 +48,14 @@ func httpClientWithTimeout(d time.Duration) *http.Client {
 
 // RegisterWebTools 注册联网搜索、网页阅读、GitHub 检索、实时天气、高德地图与主人电脑状态查询工具。
 func RegisterWebTools(reg *Registry, cfg *config.Config) {
-	// 1. search_web（支持配置默认平台：默认 Tavily 优先，失败可自动回退或指定单一平台）
+	// 1. search_web（支持配置默认平台：Google Grounding / Tavily / DeepSeek 优先，失败可自动回退或指定单一平台）
 	reg.Register(Spec{
 		Name:        "search_web",
-		Description: "搜索公开互联网实时信息（新闻、版本、价格、资料、人物近况等），返回标题、摘要与链接。",
+		Description: "搜索公开互联网实时信息（新闻、版本、价格、资料、主播/UP主、人物近况等），返回摘要与参考来源。请直接用自然关键词（如“抖音 MC 主播 凉沐沐沐沐吖”），不要滥用双引号或 site: 限定符以免漏掉结果。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"keyword": map[string]any{"type": "string", "description": "搜索关键词"},
+				"keyword": map[string]any{"type": "string", "description": "自然语言搜索关键词（避免不必要的精确双引号和 site:）"},
 				"limit":   map[string]any{"type": "integer", "description": "返回条数，默认 5，最多 10"},
 			},
 			"required": []string{"keyword"},
@@ -82,7 +83,8 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 
 			searchCfg := cfg.GetSearchConfig()
 			provider := searchCfg.Provider
-			cacheKey := fmt.Sprintf("%s::%s::%d", provider, strings.ToLower(kw), args.Limit)
+			gemBase, gemKey, gemModel := resolveGeminiSearchEndpoint(cfg, searchCfg)
+			cacheKey := fmt.Sprintf("%s::%s::%s::%d", provider, gemModel, strings.ToLower(kw), args.Limit)
 			searchCacheMu.Lock()
 			if c, ok := searchCache[cacheKey]; ok && time.Since(c.at) < 3*time.Minute {
 				searchCacheMu.Unlock()
@@ -90,6 +92,12 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 			}
 			searchCacheMu.Unlock()
 
+			runGoogle := func() (string, error) {
+				if gemBase == "" || gemKey == "" {
+					return "", fmt.Errorf("未配置 Gemini Google Search 接口地址或 Key")
+				}
+				return callGeminiGoogleSearch(ctx, gemBase, gemKey, gemModel, kw, args.Limit)
+			}
 			runTavily := func() (string, error) {
 				tvKey := strings.TrimSpace(searchCfg.TavilyAPIKey)
 				if tvKey == "" {
@@ -112,6 +120,16 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 			}
 			var steps []searchStep
 			switch provider {
+			case "google":
+				steps = []searchStep{
+					{name: "google", fn: runGoogle, key: gemKey},
+					{name: "tavily", fn: runTavily, key: strings.TrimSpace(searchCfg.TavilyAPIKey)},
+					{name: "deepseek", fn: runDeepSeek, key: strings.TrimSpace(searchCfg.DeepSeekAPIKey)},
+				}
+			case "google_only":
+				steps = []searchStep{
+					{name: "google", fn: runGoogle, key: gemKey},
+				}
 			case "deepseek":
 				steps = []searchStep{
 					{name: "deepseek", fn: runDeepSeek, key: strings.TrimSpace(searchCfg.DeepSeekAPIKey)},
@@ -134,15 +152,18 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 
 			var content string
 			var lastErr error
+			var usedProvider string
 			for _, st := range steps {
 				if st.key == "" && len(steps) > 1 {
 					continue
 				}
 				if out, err := st.fn(); err == nil && out != "" {
 					content = out
+					usedProvider = st.name
 					break
 				} else if err != nil {
 					lastErr = err
+					log.Printf("[SearchWeb] 引擎=%s 失败: %v", st.name, err)
 				}
 			}
 			if content == "" {
@@ -151,6 +172,11 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 					errMsg = lastErr.Error()
 				}
 				return ToolResult{Success: false, Error: errMsg, Content: "联网搜索失败：" + errMsg}
+			}
+			if usedProvider == "google" {
+				log.Printf("[SearchWeb] 命中 google(%s) | kw=%q", gemModel, kw)
+			} else if usedProvider != "" {
+				log.Printf("[SearchWeb] 命中 %s | kw=%q", usedProvider, kw)
 			}
 
 			searchCacheMu.Lock()
@@ -188,7 +214,7 @@ func RegisterWebTools(reg *Registry, cfg *config.Config) {
 	})
 
 	// 4. get_master_status（按需拉取主人 Windows 电脑当前活跃窗口状态）
-	if cfg.StatusPullEnabled && strings.TrimSpace(cfg.StatusPullURL) != "" {
+	if sp := cfg.GetStatusPullConfig(); sp.Enabled && strings.TrimSpace(sp.URL) != "" {
 		reg.Register(Spec{
 			Name:        "get_master_status",
 			Description: "查看主人电脑当前的在线状态、正在用的软件与窗口标题（按需拉取，失败时静默降级）。",
@@ -220,10 +246,14 @@ var (
 
 // FetchMasterStatus 按需拉取并缓存主人 Windows 电脑当前活跃窗口状态。
 func FetchMasterStatus(ctx context.Context, cfg *config.Config) (MasterStatusSnapshot, error) {
-	if cfg == nil || !cfg.StatusPullEnabled || strings.TrimSpace(cfg.StatusPullURL) == "" {
+	if cfg == nil {
 		return MasterStatusSnapshot{}, fmt.Errorf("status pull disabled")
 	}
-	ttl := time.Duration(cfg.StatusPullCacheTTL) * time.Second
+	sp := cfg.GetStatusPullConfig()
+	if !sp.Enabled || strings.TrimSpace(sp.URL) == "" {
+		return MasterStatusSnapshot{}, fmt.Errorf("status pull disabled")
+	}
+	ttl := time.Duration(sp.CacheTTL) * time.Second
 	if ttl <= 0 {
 		ttl = 60 * time.Second
 	}
@@ -235,17 +265,17 @@ func FetchMasterStatus(ctx context.Context, cfg *config.Config) (MasterStatusSna
 	}
 	statusCacheMu.Unlock()
 
-	to := time.Duration(cfg.StatusPullTimeout * float64(time.Second))
+	to := time.Duration(sp.Timeout * float64(time.Second))
 	if to <= 0 {
 		to = 2 * time.Second
 	}
-	endpoint := strings.TrimRight(cfg.StatusPullURL, "/") + "/status"
+	endpoint := strings.TrimRight(sp.URL, "/") + "/status"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return MasterStatusSnapshot{}, err
 	}
-	if cfg.StatusPullToken != "" {
-		req.Header.Set("X-Status-Token", cfg.StatusPullToken)
+	if sp.Token != "" {
+		req.Header.Set("X-Status-Token", sp.Token)
 	}
 	resp, err := httpClientWithTimeout(to).Do(req)
 	if err != nil {
@@ -288,6 +318,161 @@ var (
 	deepSeekSearchEndpoint = "https://api.deepseek.com/v1/tools/search"
 	tavilySearchEndpoint   = "https://api.tavily.com/search"
 )
+
+func resolveGeminiSearchEndpoint(cfg *config.Config, sc config.SearchConfig) (baseURL, apiKey, model string) {
+	baseURL = strings.TrimSpace(sc.GeminiBaseURL)
+	apiKey = strings.TrimSpace(sc.GeminiAPIKey)
+	model = strings.TrimSpace(sc.GeminiModel)
+	if model == "" {
+		model = "gemini-3.8-flash"
+	}
+	if cfg != nil && (baseURL == "" || apiKey == "") {
+		primary, backup := cfg.PrimaryAndBackupRoutes()
+		// 优先选择模型名含 gemini 的线路（常见为备线 CPA Gemini 通道），否则依次回退 backup / primary
+		ordered := []config.ModelRoute{backup, primary}
+		if strings.Contains(strings.ToLower(primary.Model), "gemini") && !strings.Contains(strings.ToLower(backup.Model), "gemini") {
+			ordered = []config.ModelRoute{primary, backup}
+		}
+		for _, r := range ordered {
+			if baseURL == "" && strings.TrimSpace(r.BaseURL) != "" {
+				baseURL = strings.TrimSpace(r.BaseURL)
+			}
+			if apiKey == "" && strings.TrimSpace(r.APIKey) != "" {
+				apiKey = strings.TrimSpace(r.APIKey)
+			}
+			if baseURL != "" && apiKey != "" {
+				break
+			}
+		}
+	}
+	return baseURL, apiKey, model
+}
+
+func buildGeminiGenerateContentURL(baseURL, model string) string {
+	root := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	for _, suf := range []string{"/v1beta/openai", "/v1beta", "/v1"} {
+		if strings.HasSuffix(strings.ToLower(root), suf) {
+			root = root[:len(root)-len(suf)]
+			break
+		}
+	}
+	root = strings.TrimRight(root, "/")
+	return fmt.Sprintf("%s/v1beta/models/%s:generateContent", root, url.PathEscape(model))
+}
+
+func callGeminiGoogleSearch(ctx context.Context, baseURL, apiKey, model, query string, limit int) (string, error) {
+	endpoint := buildGeminiGenerateContentURL(baseURL, model)
+	prompt := fmt.Sprintf(
+		"请使用 Google 搜索查询以下关键词的公开实时资料，简明准确地列出核心事实（平台/身份/定位/关键细节/近期动态），不要编造未查到的内容。关键词：%s",
+		query,
+	)
+	payload := map[string]any{
+		"contents": []map[string]any{
+			{"role": "user", "parts": []map[string]any{{"text": prompt}}},
+		},
+		"tools": []map[string]any{
+			{"google_search": map[string]any{}},
+		},
+		"generationConfig": map[string]any{
+			"temperature":     0.1,
+			"maxOutputTokens": 700,
+			"thinkingConfig":  map[string]any{"thinkingBudget": 0},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+
+	resp, err := httpClientWithTimeout(22 * time.Second).Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return "", fmt.Errorf("gemini google search HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
+				} `json:"parts"`
+			} `json:"content"`
+			GroundingMetadata struct {
+				WebSearchQueries []string `json:"webSearchQueries"`
+				GroundingChunks  []struct {
+					Web struct {
+						URI   string `json:"uri"`
+						Title string `json:"title"`
+					} `json:"web"`
+				} `json:"groundingChunks"`
+			} `json:"groundingMetadata"`
+		} `json:"candidates"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Candidates) == 0 {
+		return "", fmt.Errorf("gemini google search 返回空候选")
+	}
+
+	cand := parsed.Candidates[0]
+	var textBuf strings.Builder
+	for _, p := range cand.Content.Parts {
+		if p.Thought {
+			continue
+		}
+		textBuf.WriteString(p.Text)
+	}
+	summary := strings.TrimSpace(textBuf.String())
+
+	var sources []string
+	seen := map[string]bool{}
+	for _, ch := range cand.GroundingMetadata.GroundingChunks {
+		title := strings.TrimSpace(ch.Web.Title)
+		uri := strings.TrimSpace(ch.Web.URI)
+		if title == "" && uri == "" {
+			continue
+		}
+		dedupKey := title + "|" + uri
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
+		if title != "" && uri != "" {
+			sources = append(sources, fmt.Sprintf("%d. %s (%s)", len(sources)+1, title, uri))
+		} else if title != "" {
+			sources = append(sources, fmt.Sprintf("%d. %s", len(sources)+1, title))
+		} else {
+			sources = append(sources, fmt.Sprintf("%d. %s", len(sources)+1, uri))
+		}
+		if limit > 0 && len(sources) >= limit {
+			break
+		}
+	}
+
+	if summary == "" && len(sources) == 0 {
+		return "", fmt.Errorf("gemini google search 未返回有效内容")
+	}
+	if len(sources) == 0 {
+		return summary, nil
+	}
+	if summary == "" {
+		return "【Google 搜索参考来源】\n" + strings.Join(sources, "\n"), nil
+	}
+	return summary + "\n\n【参考来源】\n" + strings.Join(sources, "\n"), nil
+}
 
 func callDeepSeekSearch(ctx context.Context, apiKey, query string, limit int) (string, error) {
 	body, _ := json.Marshal(map[string]any{
@@ -743,7 +928,7 @@ func amapStr(m map[string]any, key string) string {
 func handleAmapSearch(ctx context.Context, cfg *config.Config, rawArgs string) ToolResult {
 	apiKey := ""
 	if cfg != nil {
-		apiKey = strings.TrimSpace(cfg.Search.AmapAPIKey)
+		apiKey = strings.TrimSpace(cfg.GetSearchConfig().AmapAPIKey)
 	}
 	if apiKey == "" {
 		return ToolResult{Success: false, Error: "missing_amap_key", Content: "未配置高德地图 Key（请在 WebUI 配置 search.amap_api_key）。"}

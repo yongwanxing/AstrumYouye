@@ -203,10 +203,10 @@ func main() {
 	resolveDiaryScopes := func(chatID, mode string) (scopes []string, allowAll bool) {
 		switch mode {
 		case "master_private":
-			if cfg.Diary.SharedScope {
+			if cfg.GetDiaryConfig().SharedScope {
 				return nil, true
 			}
-			masterScope := "private:" + strconv.FormatInt(cfg.Target.QQ, 10)
+			masterScope := "private:" + strconv.FormatInt(cfg.GetMasterQQ(), 10)
 			scopes = []string{masterScope, "shared", "default"}
 			if !strings.HasPrefix(chatID, "webui_sandbox") && chatID != "" && "private:"+chatID != masterScope {
 				scopes = append(scopes, "private:"+chatID)
@@ -227,7 +227,7 @@ func main() {
 			scope = "private:" + chatID
 		}
 		var diaryTexts []string
-		if cfg.RAG.Enabled {
+		if cfg.GetRAGConfig().Enabled {
 			var hits []memory.DiaryRecord
 			if strings.TrimSpace(queryText) != "" {
 				allowedScopes, allowAll := resolveDiaryScopes(chatID, mode)
@@ -357,8 +357,12 @@ func main() {
 			otherBotMentioned := mode == "group" && !forceReply && !iceBreak && pipeline.IsBatchOnlyOtherBot(cfg, chatID, batch)
 
 			// 复读队形检测前置到决策前：命中队形时抬高 ragInterest 到 0.85 助推自然跟风（与原版对齐）
+			turnReplyStyle := cfg.GetReplyStyleConfig()
+			turnRAG := cfg.GetRAGConfig()
+			turnModel := cfg.GetModelConfig()
+			turnTiming := cfg.GetTimingConfig()
 			var echoHint string
-			if mode == "group" && !iceBreak && cfg.ReplyStyle.EchoEnabled {
+			if mode == "group" && !iceBreak && turnReplyStyle.EchoEnabled {
 				if phrase := echoDet.ObserveBatch(chatID, batch, time.Now()); phrase != "" {
 					echoHint = fmt.Sprintf("【群聊队形】群友正在复读「%s」，可自然跟一句短复读（复读时不带表情包）。", phrase)
 					log.Printf("[GroupEcho] [%s] 检测到群聊复读队形: 「%s」", chatID, phrase)
@@ -366,7 +370,7 @@ func main() {
 			}
 
 			ragInterest := 0.0
-			if mode == "group" && !forceReply && !iceBreak && !otherBotMentioned && cfg.RAG.Enabled && strings.TrimSpace(plainBatch) != "" {
+			if mode == "group" && !forceReply && !iceBreak && !otherBotMentioned && turnRAG.Enabled && strings.TrimSpace(plainBatch) != "" {
 				ragInterest = memStore.ComputeTopicInterest("group:"+chatID, plainBatch)
 			}
 			if echoHint != "" && ragInterest < 0.85 {
@@ -400,7 +404,7 @@ func main() {
 					if !hasRich {
 						continue
 					}
-					b := media.ExtractInboundBundleLight(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
+					b := media.ExtractInboundBundleLight(runCtx, gw, gid, m.RawText, m.RawSegments, 4, turnModel.NativeMediaMaxMB)
 					var sfx []string
 					if b.ExtraNote != "" {
 						sfx = append(sfx, b.ExtraNote)
@@ -456,7 +460,7 @@ func main() {
 				turnQuestion := strings.TrimSpace(plainBatch)
 				seenMediaKeys := map[string]bool{}
 				for idx, m := range batch {
-					bundle := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, cfg.Model.NativeMediaMaxMB)
+					bundle := media.ExtractInboundBundle(runCtx, gw, gid, m.RawText, m.RawSegments, 4, turnModel.NativeMediaMaxMB)
 					var sfx []string
 					if bundle.ExtraNote != "" {
 						sfx = append(sfx, bundle.ExtraNote)
@@ -509,7 +513,7 @@ func main() {
 
 			// 拉取远大于 Assembler 锚定窗口上限（MaxMsgs=96）的候选历史池，
 			// 杜绝短消息会话在未触达 8000 token 前因 SQLite LIMIT 72 每轮挤掉最老 2 条消息而把跨轮 KV-Cache 打穿成 0！
-			histLimit := cfg.RAG.KeepLastDialogue * 12
+			histLimit := turnRAG.KeepLastDialogue * 12
 			if histLimit < 240 {
 				histLimit = 240
 			}
@@ -558,7 +562,7 @@ func main() {
 			// 既保证「刚发的图下一轮亲眼可见」，又杜绝老截图长期拖爆 20k token 与首字延迟。
 			if len(msgs) > 0 {
 				var allTurnMedia []media.TurnMedia
-				histTurnCap := cfg.Model.NativeVisionHistoryTurns
+				histTurnCap := turnModel.NativeVisionHistoryTurns
 				if histTurnCap <= 0 || histTurnCap > 2 {
 					histTurnCap = 2
 				}
@@ -619,7 +623,7 @@ func main() {
 			var streamer *llm.FirstSentenceStreamer
 			// 非强呼群聊（自由插话）模型可能最终输出 [SKIP] 或偶发把思考链+SKIP吐进正文，
 			// 仅在私聊或群聊强呼（forceReply）时开启抢跑流式首句，彻底杜绝首句思考链抢跑社死。
-			if cfg.Timing.SentenceSplitEnabled && echoHint == "" && (mode != "group" || forceReply) {
+			if turnTiming.SentenceSplitEnabled && echoHint == "" && (mode != "group" || forceReply) {
 				streamer = llm.NewFirstSentenceStreamer(func(sCtx context.Context, first string) error {
 					if mode == "group" && !memStore.IsGroupActive(chatID) {
 						return context.Canceled
@@ -639,9 +643,23 @@ func main() {
 				}
 				var parts []string
 				for _, em := range extraMsgs {
+					if em.UserID > 0 {
+						if !seenBatchUID[em.UserID] {
+							seenBatchUID[em.UserID] = true
+							batchUserIDs = append(batchUserIDs, em.UserID)
+						}
+						if em.Called {
+							primaryUserID = em.UserID
+						}
+					}
+					if em.IsMaster {
+						isMaster = true
+					} else if !em.IsBot {
+						batchHasNonMaster = true
+					}
 					line := em.Content
 					if strings.Contains(string(em.RawSegments), `"image"`) || strings.Contains(em.RawText, "[CQ:image") {
-						b := media.ExtractInboundBundle(runCtx, gw, gid, em.RawText, em.RawSegments, 2, cfg.Model.NativeMediaMaxMB)
+						b := media.ExtractInboundBundle(runCtx, gw, gid, em.RawText, em.RawSegments, 2, turnModel.NativeMediaMaxMB)
 						var eTags []string
 						for _, im := range b.Images {
 							if tag, absPath := imageStore.SaveWithSource(chatID, im.Data, im.Mime, "回合中途图"); tag != "" {
@@ -680,8 +698,8 @@ func main() {
 			var sentToolThoughts []string
 			chatRes, _, err := tools.RunLoopWithHooks(
 				runCtx, llmClient, reg,
-				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, BatchHasNonMaster: batchHasNonMaster, UserID: primaryUserID, BatchUserIDs: batchUserIDs},
-				msgs, cfg.Timing.ToolCallMaxRounds, streamer,
+				tools.ToolContext{ChatID: chatID, Mode: mode, IsMaster: isMaster, BatchHasNonMaster: batchHasNonMaster, UserID: primaryUserID, BatchUserIDs: append([]int64(nil), batchUserIDs...)},
+				msgs, turnTiming.ToolCallMaxRounds, streamer,
 				tools.LoopHooks{
 					ForceReply: forceReply,
 					OnPersistToolResult: func(toolName, rawJSON string) {
@@ -691,6 +709,12 @@ func main() {
 						})
 					},
 					OnMidTurnDrain: midTurnDrain,
+					SyncToolContext: func(tc *tools.ToolContext) {
+						tc.IsMaster = isMaster
+						tc.BatchHasNonMaster = batchHasNonMaster
+						tc.UserID = primaryUserID
+						tc.BatchUserIDs = append([]int64(nil), batchUserIDs...)
+					},
 					OnToolThought: func(toSend, fullThought string) {
 						if trimmed := strings.TrimSpace(toSend); trimmed != "" {
 							if mode == "group" && !memStore.IsGroupActive(chatID) {
@@ -847,7 +871,8 @@ func main() {
 							break
 						}
 						body, _ := pipeline.ExtractSafeMessageBody(bm.Content)
-						if !bm.Called || !pipeline.IsBareNameCall(body, cfg.RobotName, cfg.RobotName+"魅魔姬") {
+						curRobotName := cfg.GetRobotName()
+						if !bm.Called || !pipeline.IsBareNameCall(body, curRobotName, curRobotName+"魅魔姬") {
 							onlyBareCall = false
 							break
 						}
@@ -901,7 +926,9 @@ func main() {
 			if isBlacklisted(pokerID) {
 				return
 			}
-			isMaster := cfg.Target.QQ > 0 && pokerID == cfg.Target.QQ
+			evRobotName, evMasterName := cfg.GetIdentity()
+			evMasterQQ := cfg.GetMasterQQ()
+			isMaster := evMasterQQ > 0 && pokerID == evMasterQQ
 			mode := "group"
 			chatID := ""
 			if ev.GroupID > 0 {
@@ -936,15 +963,15 @@ func main() {
 				rawName = gw.GetStrangerInfo(ctx, pokerID)
 			}
 			if rawName == "" {
-				if isMaster && strings.TrimSpace(cfg.MasterName) != "" {
-					rawName = cfg.MasterName
+				if isMaster && strings.TrimSpace(evMasterName) != "" {
+					rawName = evMasterName
 				} else if dn := ev.DisplayName(); dn != "" && dn != "路人" {
 					rawName = dn
 				} else {
 					rawName = "某人"
 				}
 			}
-			name, impersonated := pipeline.SanitizeSpeaker(rawName, cfg.MasterName, isMaster)
+			name, impersonated := pipeline.SanitizeSpeaker(rawName, evMasterName, isMaster)
 			if impersonated {
 				log.Printf("[Security] 拦截戳一戳冒充主人昵称: raw=%q qq=%d", rawName, pokerID)
 			}
@@ -957,10 +984,10 @@ func main() {
 				decision.ResetIceBreakFail(chatID)
 				replyWatch.OnHumanMessage(chatID)
 			}
-			pokeText := fmt.Sprintf("[%s 戳了戳 %s]", name, cfg.RobotName)
+			pokeText := fmt.Sprintf("[%s 戳了戳 %s]", name, evRobotName)
 			xmlContent := pipeline.BuildSafeMessageXML(name, pokerID, 0, isMaster, pokeText)
 			called := mode != "group" || !isKnownBot
-			log.Printf("[NapCat] 戳一戳事件: %s(%d) 戳了戳 %s(%d) (会话:%s mode=%s master=%v)", name, pokerID, cfg.RobotName, ev.TargetID, chatID, mode, isMaster)
+			log.Printf("[NapCat] 戳一戳事件: %s(%d) 戳了戳 %s(%d) (会话:%s mode=%s master=%v)", name, pokerID, evRobotName, ev.TargetID, chatID, mode, isMaster)
 
 			msg := &pipeline.IncomingMessage{
 				ChatID:    chatID,
@@ -986,8 +1013,10 @@ func main() {
 		if isBlacklisted(ev.UserID) {
 			return
 		}
-		// 严格协议级 QQ 号鉴权：只认 OneBot 底层 ev.UserID == cfg.Target.QQ，绝不采信昵称或消息文本
-		isMaster := cfg.Target.QQ > 0 && ev.UserID == cfg.Target.QQ
+		// 严格协议级 QQ 号鉴权：只认 OneBot 底层 ev.UserID == cfg.GetMasterQQ()，绝不采信昵称或消息文本
+		msgMasterQQ := cfg.GetMasterQQ()
+		msgRobotName, msgMasterName := cfg.GetIdentity()
+		isMaster := msgMasterQQ > 0 && ev.UserID == msgMasterQQ
 		raw := strings.TrimSpace(ev.RawMessage)
 		if raw == "" && len(ev.Message) == 0 {
 			return
@@ -1082,7 +1111,7 @@ func main() {
 
 		rawDisplayName := ev.DisplayName()
 		isKnownBot := cfg.IsBotSender(ev.UserID, rawDisplayName)
-		name, impersonated := pipeline.SanitizeSpeaker(rawDisplayName, cfg.MasterName, isMaster)
+		name, impersonated := pipeline.SanitizeSpeaker(rawDisplayName, msgMasterName, isMaster)
 		if impersonated {
 			log.Printf("[Security] 拦截冒充主人昵称: raw=%q qq=%d", rawDisplayName, ev.UserID)
 		}
@@ -1090,10 +1119,10 @@ func main() {
 		// 翻译 [CQ:at,qq=xxx] 为真实昵称（走 2 分钟 RAM 群成员缓存零延迟，绝不让模型猜数字 QQ）
 		resolveAtName := func(qq int64) string {
 			if cfg.Connection.QQ > 0 && qq == cfg.Connection.QQ {
-				return cfg.RobotName
+				return msgRobotName
 			}
-			if cfg.Target.QQ > 0 && qq == cfg.Target.QQ && strings.TrimSpace(cfg.MasterName) != "" {
-				return cfg.MasterName
+			if msgMasterQQ > 0 && qq == msgMasterQQ && strings.TrimSpace(msgMasterName) != "" {
+				return msgMasterName
 			}
 			if ev.GroupID > 0 {
 				return gw.ResolveMemberDisplayName(ctx, ev.GroupID, qq)
@@ -1116,7 +1145,7 @@ func main() {
 			obsText := xmlContent
 			var obsAtts []chatctx.ImageAttachment
 			if strings.Contains(string(ev.Message), `"image"`) || strings.Contains(raw, "[CQ:image") {
-				b := media.ExtractInboundBundle(ctx, gw, ev.GroupID, raw, ev.Message, 2, cfg.Model.NativeMediaMaxMB)
+				b := media.ExtractInboundBundle(ctx, gw, ev.GroupID, raw, ev.Message, 2, cfg.GetModelConfig().NativeMediaMaxMB)
 				var tags []string
 				for _, im := range b.Images {
 					if tag, absPath := imageStore.SaveWithSource(chatID, im.Data, im.Mime, "群聊Bot图"); tag != "" {
@@ -1140,7 +1169,7 @@ func main() {
 		groupBotCall := mode == "group" && !isKnownBot && cfg.CallsGroupBots(chatID, cleanText)
 		directAtMe := ev.MentionsQQ(cfg.Connection.QQ)
 		lowClean := strings.ToLower(strings.TrimSpace(cleanText))
-		lowRobot := strings.ToLower(strings.TrimSpace(cfg.RobotName))
+		lowRobot := strings.ToLower(strings.TrimSpace(msgRobotName))
 		mentionedMyName := lowRobot != "" && strings.Contains(lowClean, lowRobot)
 		// 若消息明确在使唤其他 Bot（如「月白 画一个幽夜打响指」），且未 @幽夜、也未以「幽夜」开头点名，
 		// 说明「幽夜」只是被提及的对象，不判定为 called，交给 calling_other_bot 正常避让。
@@ -1234,6 +1263,136 @@ func main() {
 	qzoneMon := scheduler.NewQZoneMonitor(cfg, llmClient, promptMgr, memStore, gw, dataDir, *testGroup, isBlacklisted)
 	log.Printf("[Tools] 已注册 %d 个内置/扩展工具", len(reg.OpenAISchemas()))
 
+	var flushOnce sync.Once
+	flushPendingBeforeExit := func() {
+		flushOnce.Do(func() {
+			if queue == nil {
+				return
+			}
+			// 1. 先原子取出所有未触发防抖缓冲并向在途推理发出取消信号
+			pending := queue.DrainAllPending()
+			// 2. 先等老的在途批次完成退出落盘，再把更新的未触发缓冲写入历史，保证时间线严格有序不倒置
+			if ok := queue.WaitInFlight(5 * time.Second); ok {
+				log.Printf("[Shutdown] 所有在途对话协程已完成落盘退出")
+			} else {
+				log.Printf("[Shutdown] 等待在途对话协程退出超时 (5s)，继续刷盘并关闭数据库")
+			}
+			nowStr := time.Now().Format("2006年01月02日15:04")
+			flushedChats := 0
+			flushedMsgs := 0
+			for cid, batch := range pending {
+				if len(batch) == 0 || strings.HasPrefix(cid, "webui_sandbox") {
+					continue
+				}
+				txt := formatBatchLines(batch, nil)
+				if strings.TrimSpace(txt) == "" {
+					continue
+				}
+				if err := memStore.AppendHistory(cid, chatctx.HistoryEntry{
+					Role:    "user",
+					Content: txt,
+					Time:    nowStr,
+				}); err == nil {
+					flushedChats++
+					flushedMsgs += len(batch)
+				}
+			}
+			if flushedMsgs > 0 {
+				log.Printf("[Shutdown] 已将 %d 个会话共 %d 条未触发防抖缓冲消息安全刷盘至 SQLite", flushedChats, flushedMsgs)
+			}
+		})
+	}
+
+	var reloadMu sync.Mutex
+	var lastCfgModNano int64
+	var lastCfgSize int64
+	if st, serr := os.Stat(absCfgPath); serr == nil {
+		lastCfgModNano = st.ModTime().UnixNano()
+		lastCfgSize = st.Size()
+	}
+	reloadConfig := func(source string) (config.ReloadReport, error) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		rep, rerr := cfg.ReloadFromFile(absCfgPath, *testGroup)
+		if rerr != nil {
+			return rep, rerr
+		}
+		if st, serr := os.Stat(absCfgPath); serr == nil {
+			lastCfgModNano = st.ModTime().UnixNano()
+			lastCfgSize = st.Size()
+		}
+		newTiming := cfg.GetTimingConfig()
+		newModel := cfg.GetModelConfig()
+		newReplyStyle := cfg.GetReplyStyleConfig()
+		newTarget := cfg.GetTargetConfig()
+		if queue != nil {
+			queue.UpdateDelays(
+				time.Duration(newTiming.DebounceTime*float64(time.Second)),
+				time.Duration(newTiming.ForceReplyDebounceSeconds*float64(time.Second)),
+			)
+		}
+		mediaRouter.UpdateLimits(newModel.NativeVisionMaxImages, newModel.NativeVisionHistoryTurns)
+		echoDet.UpdateConfig(
+			newReplyStyle.EchoMinHumans,
+			time.Duration(newReplyStyle.EchoWindowSec)*time.Second,
+			time.Duration(newReplyStyle.EchoGroupCD)*time.Second,
+			time.Duration(newReplyStyle.EchoPhraseCD)*time.Second,
+		)
+		if sched != nil {
+			sched.SyncTargetGroups(newTarget.Groups)
+		}
+		llmClient.ResetCircuitBreaker()
+		pRoute, bRoute := cfg.PrimaryAndBackupRoutes()
+		restartNote := "配置已热加载（下次请求/入队及调度周期生效）"
+		if rep.NeedsRestart {
+			restartNote = "部分底层项需重启: " + strings.Join(rep.RestartReasons, "、")
+		}
+		log.Printf(
+			"[ConfigReload] 配置热重载成功 (source=%s) | 主线=%s (vision=%v audio=%v video=%v) | 备线=%s (vision=%v audio=%v video=%v) | 防抖=%.1fs/%.1fs | %s",
+			source,
+			pRoute.Model, pRoute.Capabilities.NativeVision, pRoute.Capabilities.NativeAudio, pRoute.Capabilities.NativeVideo,
+			bRoute.Model, bRoute.Capabilities.NativeVision, bRoute.Capabilities.NativeAudio, bRoute.Capabilities.NativeVideo,
+			newTiming.ForceReplyDebounceSeconds, newTiming.DebounceTime,
+			restartNote,
+		)
+		return rep, nil
+	}
+
+	// 后台轻量监听 config.yaml 修改（每 5s 仅一次 os.Stat），支持直接编辑配置文件免重启热生效
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[ConfigReload] 文件监听协程异常已恢复: %v", r)
+			}
+		}()
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				st, err := os.Stat(absCfgPath)
+				if err != nil {
+					continue
+				}
+				reloadMu.Lock()
+				changed := st.ModTime().UnixNano() != lastCfgModNano || st.Size() != lastCfgSize
+				reloadMu.Unlock()
+				if !changed {
+					continue
+				}
+				if _, rerr := reloadConfig("file_watch"); rerr != nil {
+					log.Printf("[ConfigReload] 检测到 config.yaml 变更但解析失败（已保留原配置不受影响）: %v", rerr)
+					reloadMu.Lock()
+					lastCfgModNano = st.ModTime().UnixNano()
+					lastCfgSize = st.Size()
+					reloadMu.Unlock()
+				}
+			}
+		}
+	}()
+
 	// 启动内嵌 Go Web 控制台
 	if strings.ToLower(strings.TrimSpace(*webuiAddr)) != "off" && strings.TrimSpace(*webuiAddr) != "" {
 		webSrv := webui.NewServer(webui.Deps{
@@ -1253,6 +1412,9 @@ func main() {
 			ListenAddr:        *webuiAddr,
 			OnBlacklistReload: reloadBlacklist,
 			OnPromptsReload:   promptMgr.Reload,
+			OnConfigReload: func() (config.ReloadReport, error) {
+				return reloadConfig("webui")
+			},
 			QZoneStatus: func() map[string]any {
 				snap := qzoneMon.StatusSnapshot()
 				return map[string]any{
@@ -1288,6 +1450,7 @@ func main() {
 			},
 			OnRestart: func() {
 				stop()
+				flushPendingBeforeExit()
 				browserCtrl.Close()
 				_ = memStore.Close()
 				if logMgr != nil {
@@ -1332,12 +1495,14 @@ func main() {
 					if req.IsMaster {
 						masterAttr = ` master="1"`
 					}
-					currentText = fmt.Sprintf(`<message speaker="%s" user_id="%d"%s msg_id="sandbox">%s</message>`, req.Speaker, cfg.Target.QQ, masterAttr, req.Message)
+					sbMasterQQ := cfg.GetMasterQQ()
+					currentText = fmt.Sprintf(`<message speaker="%s" user_id="%d"%s msg_id="sandbox">%s</message>`, req.Speaker, sbMasterQQ, masterAttr, req.Message)
 				}
 
+				sbMasterQQ := cfg.GetMasterQQ()
 				var spIDs []string
-				if req.IsMaster && cfg.Target.QQ > 0 {
-					spIDs = []string{strconv.FormatInt(cfg.Target.QQ, 10)}
+				if req.IsMaster && sbMasterQQ > 0 {
+					spIDs = []string{strconv.FormatInt(sbMasterQQ, 10)}
 				}
 				dyn := buildDynamicContext(req.ChatID, req.Mode, ragQuery, spIDs, req.IsMaster, icePrompt, "")
 				msgs := assembler.BuildMessages(chatctx.AssembleInput{
@@ -1352,12 +1517,12 @@ func main() {
 
 				var sandboxUID int64
 				if req.IsMaster && req.Mode == "master_private" {
-					sandboxUID = cfg.Target.QQ
+					sandboxUID = sbMasterQQ
 				}
 				chatRes, _, err := tools.RunLoop(
 					sCtx, llmClient, reg,
 					tools.ToolContext{ChatID: req.ChatID, Mode: req.Mode, IsMaster: req.IsMaster, UserID: sandboxUID},
-					msgs, cfg.Timing.ToolCallMaxRounds, nil,
+					msgs, cfg.GetTimingConfig().ToolCallMaxRounds, nil,
 					func(toolName, rawJSON string) {
 						summary := chatctx.SummarizeToolResultForHistory(rawJSON, toolName, chatctx.MaxPersistedToolChars)
 						_ = memStore.AppendHistory(req.ChatID, chatctx.HistoryEntry{
@@ -1466,6 +1631,9 @@ func main() {
 	if err := gw.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Fatalf("[AstrumYouye] 网关退出: %v", err)
 	}
+
+	// 优雅退出落盘：将防抖缓冲里尚未触发的消息刷入 SQLite，并等待在途推理批次完成退出落盘，杜绝热重启丢失刚聊的上下文
+	flushPendingBeforeExit()
 }
 
 func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Client, maidClient *maid.HarnessClient, memStore *memory.Store, noNapCat bool) {
@@ -1493,10 +1661,10 @@ func registerCoreTools(reg *tools.Registry, cfg *config.Config, client *llm.Clie
 			allowAll := false
 			switch tc.Mode {
 			case "master_private":
-				if cfg.Diary.SharedScope {
+				if cfg.GetDiaryConfig().SharedScope {
 					allowAll = true
 				} else {
-					allowedScopes = []string{"private:" + strconv.FormatInt(cfg.Target.QQ, 10), "shared", "default"}
+					allowedScopes = []string{"private:" + strconv.FormatInt(cfg.GetMasterQQ(), 10), "shared", "default"}
 				}
 			case "private":
 				allowedScopes = []string{"private:" + tc.ChatID}

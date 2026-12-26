@@ -46,6 +46,14 @@ func TestDetectDialectAndSanitize(t *testing.T) {
 	if dsPayload["frequency_penalty"] != 0.3 {
 		t.Fatalf("deepseek should preserve frequency_penalty")
 	}
+
+	// 显式指定 reasoning_effort=low 时，SanitizePayload 即使在 disableThinking=true 下也不得覆盖
+	explicitPayload := SanitizePayload("gpt-6.3-astra", "http://127.0.0.1:8317/v1", map[string]any{
+		"reasoning_effort": "low",
+	}, true)
+	if explicitPayload["reasoning_effort"] != "low" {
+		t.Fatalf("expected explicit reasoning_effort=low preserved, got %v", explicitPayload["reasoning_effort"])
+	}
 }
 
 func TestRecoverTextToolCalls(t *testing.T) {

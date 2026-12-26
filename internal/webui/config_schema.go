@@ -88,6 +88,19 @@ func buildConfigSections() []ConfigSectionSchema {
 				{Path: "model.native_vision_max_images", Label: "单次最多原生图数", Type: "int", Default: 12, Unit: "张"},
 				{Path: "model.main_chat_max_tokens", Label: "主对话最大输出 Token", Type: "int", Default: 2048},
 				{Path: "model.disable_thinking", Label: "关闭思考模式", Type: "bool", Default: true},
+				{
+					Path: "model.reasoning_effort", Label: "主对话思考强度",
+					Hint:    "修改后自动热生效；留空则沿用模型默认，推荐 low 兼顾机灵度与响应速度",
+					Type:    "str",
+					Default: "",
+					Options: []ConfigOptionSchema{
+						{Value: "", Label: "默认（随 disable_thinking / 模型默认）"},
+						{Value: "none", Label: "关闭思考（none，最快）"},
+						{Value: "low", Label: "轻思考（low，推荐：机灵且快）"},
+						{Value: "medium", Label: "中度思考（medium）"},
+						{Value: "high", Label: "深度思考（high，较慢）"},
+					},
+				},
 			},
 		},
 		{
@@ -173,20 +186,25 @@ func buildConfigSections() []ConfigSectionSchema {
 			},
 		},
 		{
-			ID: "search", Title: "外部搜索与状态感知", Subtitle: "指定默认联网搜索引擎（Tavily / DeepSeek），配置高德地图、搜索密钥与主人桌面状态按需拉取。", Icon: "🌐",
+			ID: "search", Title: "外部搜索与状态感知", Subtitle: "指定默认联网搜索引擎（Google / Tavily / DeepSeek），配置高德地图、搜索密钥与主人桌面状态按需拉取。", Icon: "🌐",
 			Fields: []ConfigFieldSchema{
 				{
 					Path: "search.provider", Label: "默认联网搜索平台",
-					Hint:    "切换后无需重启立即生效；支持自动回退或严格指定单一搜索平台",
+					Hint:    "切换后无需重启立即生效；支持 Google Search Grounding（复用 Gemini 通道）或自动回退",
 					Type:    "str",
 					Default: "tavily",
 					Options: []ConfigOptionSchema{
+						{Value: "google", Label: "Google 优先（Gemini Grounding，失败回退 Tavily）"},
+						{Value: "google_only", Label: "仅指定 Google（Gemini Grounding，不回退）"},
 						{Value: "tavily", Label: "Tavily 优先（默认，失败回退 DeepSeek）"},
 						{Value: "deepseek", Label: "DeepSeek 优先（失败回退 Tavily）"},
 						{Value: "tavily_only", Label: "仅指定 Tavily（不回退）"},
 						{Value: "deepseek_only", Label: "仅指定 DeepSeek（不回退）"},
 					},
 				},
+				{Path: "search.gemini_model", Label: "Google 搜索模型", Hint: "用于 Gemini Google Search Grounding（如 gemini-3.8-flash / gemini-3.5-flash-lite）", Type: "str", Default: "gemini-3.8-flash"},
+				{Path: "search.gemini_base_url", Label: "Google 搜索接口地址（可选）", Hint: "留空自动复用当前配置中的 Gemini 备线或主线 BaseURL", Type: "str", Default: ""},
+				{Path: "search.gemini_api_key", Label: "Google 搜索 Key（可选）", Hint: "留空自动复用对应线路的 API Key", Type: "str", Default: "", Secret: true},
 				{Path: "search.tavily_api_key", Label: "Tavily 搜索 Key", Type: "str", Default: "", Secret: true},
 				{Path: "search.deepseek_api_key", Label: "DeepSeek Search Key", Type: "str", Default: "", Secret: true},
 				{Path: "search.amap_api_key", Label: "高德地图 Key", Type: "str", Default: "", Secret: true},

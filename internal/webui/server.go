@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"AstrumYouye/internal/config"
@@ -83,6 +84,7 @@ type Deps struct {
 	RunSandbox        func(ctx context.Context, req SandboxRequest) (SandboxResponse, error)
 	OnBlacklistReload  func()
 	OnPromptsReload    func()
+	OnConfigReload     func() (config.ReloadReport, error)
 	OnRestart          func()
 	QZoneStatus        func() map[string]any
 	TriggerJargonInfer func(ctx context.Context) (int, error)
@@ -97,7 +99,7 @@ type Server struct {
 	stickerVision *media.VisionFallbackAnalyzer
 	startedAt     time.Time
 	mux           *http.ServeMux
-	configDirty   bool
+	configDirty   atomic.Bool
 	audioMu       sync.Mutex
 	audioFrames   []map[string]any
 }
@@ -146,7 +148,7 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 	if strings.HasPrefix(displayAddr, ":") {
 		displayAddr = "0.0.0.0" + displayAddr
 	}
-	log.Printf("[WebUI] %s 管理台已启动: http://%s/ （账号密码见 configs/webui.json）", s.deps.Config.RobotName, displayAddr)
+	log.Printf("[WebUI] %s 管理台已启动: http://%s/ （账号密码见 configs/webui.json）", s.deps.Config.GetRobotName(), displayAddr)
 	srv := &http.Server{
 		Handler:           s.mux,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -255,7 +257,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "embedded index missing", http.StatusInternalServerError)
 		return
 	}
-	brand := html.EscapeString(strings.TrimSpace(s.deps.Config.RobotName))
+	brand := html.EscapeString(strings.TrimSpace(s.deps.Config.GetRobotName()))
 	if brand == "" {
 		brand = "幽夜"
 	}
@@ -266,7 +268,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleManifest(w http.ResponseWriter, _ *http.Request) {
-	brand := strings.TrimSpace(s.deps.Config.RobotName)
+	brand := strings.TrimSpace(s.deps.Config.GetRobotName())
 	if brand == "" {
 		brand = "幽夜"
 	}
@@ -301,7 +303,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"engine":   "AstrumYouye",
-		"bot_name": s.deps.Config.RobotName,
+		"bot_name": s.deps.Config.GetRobotName(),
 		"uptime":   int64(time.Since(s.startedAt).Seconds()),
 	})
 }
@@ -312,7 +314,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		"ok":            true,
 		"authed":        authed,
 		"authenticated": authed,
-		"bot_name":      s.deps.Config.RobotName,
+		"bot_name":      s.deps.Config.GetRobotName(),
 		"engine":        "AstrumYouye",
 		"theme":         s.auth.Theme(),
 	})
@@ -344,7 +346,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   s.auth.SessionTTLSeconds(),
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot_name": s.deps.Config.RobotName})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot_name": s.deps.Config.GetRobotName()})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -463,9 +465,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
-		"robot_name":         s.deps.Config.RobotName,
-		"bot_name":           s.deps.Config.RobotName,
-		"master_name":        s.deps.Config.MasterName,
+		"robot_name":         s.deps.Config.GetRobotName(),
+		"bot_name":           s.deps.Config.GetRobotName(),
+		"master_name":        s.deps.Config.GetMasterName(),
 		"engine":             "AstrumYouye",
 		"generated_at":       time.Now().Format("2006-01-02 15:04:05"),
 		"health":             health,
@@ -898,7 +900,7 @@ func (s *Server) handleSandboxSend(w http.ResponseWriter, r *http.Request) {
 		req.Mode = "master_private"
 	}
 	if strings.TrimSpace(req.Speaker) == "" {
-		req.Speaker = s.deps.Config.MasterName
+		req.Speaker = s.deps.Config.GetMasterName()
 	}
 	if !req.IceBreak && strings.TrimSpace(req.Message) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "消息不能为空"})
@@ -965,7 +967,7 @@ func (s *Server) handleMaidDelegate(w http.ResponseWriter, r *http.Request) {
 		req.Mode = "group"
 	} else {
 		if req.ChatID == "" {
-			req.ChatID = strconv.FormatInt(s.deps.Config.Target.QQ, 10)
+			req.ChatID = strconv.FormatInt(s.deps.Config.GetMasterQQ(), 10)
 		}
 		if req.Mode == "" {
 			req.Mode = "master_private"
@@ -1475,7 +1477,7 @@ func (s *Server) resolveSyncGroupIDs(scope string) []int64 {
 		return out
 	}
 	if s.deps.Config != nil {
-		for _, g := range s.deps.Config.Target.Groups {
+		for _, g := range s.deps.Config.GetTargetConfig().Groups {
 			addID(g)
 		}
 	}
@@ -1991,8 +1993,10 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存黑话「" + rec.Content + "」"})
 		case "jargon_recheck":
 			firstTh := 4
-			if s.deps.Config != nil && len(s.deps.Config.Jargon.InferThresholds) > 0 && s.deps.Config.Jargon.InferThresholds[0] > 0 {
-				firstTh = s.deps.Config.Jargon.InferThresholds[0]
+			if s.deps.Config != nil {
+				if th := s.deps.Config.GetJargonConfig().InferThresholds; len(th) > 0 && th[0] > 0 {
+					firstTh = th[0]
+				}
 			}
 			if err := s.deps.Memory.ResetJargonForRecheck(req.ID, firstTh); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -2050,7 +2054,7 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chatSet := map[string]bool{}
-	for _, g := range s.deps.Config.Target.Groups {
+	for _, g := range s.deps.Config.GetTargetConfig().Groups {
 		chatSet[strconv.FormatInt(g, 10)] = true
 	}
 	jargons := make([]map[string]any, 0, len(rows))
@@ -2100,7 +2104,7 @@ func (s *Server) handleJargon(w http.ResponseWriter, r *http.Request) {
 		chatIDs = append(chatIDs, cid)
 	}
 	sort.Strings(chatIDs)
-	jCfg := s.deps.Config.Jargon
+	jCfg := s.deps.Config.GetJargonConfig()
 	thresholds := jCfg.InferThresholds
 	if len(thresholds) == 0 {
 		thresholds = []int{4, 8, 25, 100}
@@ -2442,7 +2446,31 @@ func (s *Server) handleConfigRaw(w http.ResponseWriter, r *http.Request) {
 			s.syncLiveSearchFromMap(parsedRaw)
 			s.syncLiveCompanionFromMap(parsedRaw)
 		}
-		s.configDirty = true
+		if s.deps.OnConfigReload != nil {
+			rep, rerr := s.deps.OnConfigReload()
+			if rerr != nil {
+				s.configDirty.Store(true)
+				log.Printf("[WebUI] 配置已保存（备份 backups/%s），但热重载失败: %v", bak, rerr)
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_restart": true, "message": "已保存（备份 backups/" + bak + "），但热重载失败：" + rerr.Error() + "，请重启生效"})
+				return
+			}
+			s.configDirty.Store(rep.NeedsRestart)
+			if rep.NeedsRestart {
+				reasonText := strings.Join(rep.RestartReasons, "、")
+				log.Printf("[WebUI] 配置已保存并热重载（备份 backups/%s），仍需重启项: %s", bak, reasonText)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":              true,
+					"needs_restart":   true,
+					"restart_reasons": rep.RestartReasons,
+					"message":         "已保存并热生效（仅 " + reasonText + " 需重启后生效；备份 backups/" + bak + "）",
+				})
+				return
+			}
+			log.Printf("[WebUI] 配置已保存并全部热生效（备份 backups/%s，无需重启）", bak)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_restart": false, "message": "已保存并立即热生效，无需重启（备份 backups/" + bak + "）"})
+			return
+		}
+		s.configDirty.Store(true)
 		log.Printf("[WebUI] 配置已保存（备份 backups/%s），重启后生效", bak)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存，重启后生效（备份 backups/" + bak + "）"})
 		return
@@ -2458,7 +2486,7 @@ func (s *Server) handleConfigRaw(w http.ResponseWriter, r *http.Request) {
 		"source":  "configs/config.yaml",
 		"content": redacted,
 		"yaml":    redacted,
-		"dirty":   s.configDirty,
+		"dirty":   s.configDirty.Load(),
 	})
 }
 
@@ -2483,7 +2511,7 @@ func (s *Server) handleConfigSchema(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"source":   "configs/config.yaml",
-		"dirty":    s.configDirty,
+		"dirty":    s.configDirty.Load(),
 		"sections": sections,
 		"values":   values,
 	})
@@ -2539,11 +2567,35 @@ func (s *Server) handleConfigStructured(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	// 若包含 qzone_monitor / search / companion 改动，立刻同步热生效到内存
+	// 优先执行全量热重载（95% 配置无需重启立即生效）
 	s.syncLiveQZoneFromMap(merged)
 	s.syncLiveSearchFromMap(merged)
 	s.syncLiveCompanionFromMap(merged)
-	s.configDirty = true
+	if s.deps.OnConfigReload != nil {
+		rep, rerr := s.deps.OnConfigReload()
+		if rerr != nil {
+			s.configDirty.Store(true)
+			log.Printf("[WebUI] 结构化配置已保存（备份 backups/%s），但热重载失败: %v", bak, rerr)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_restart": true, "message": "已保存（备份 backups/" + bak + "），但热重载失败：" + rerr.Error() + "，请重启生效"})
+			return
+		}
+		s.configDirty.Store(rep.NeedsRestart)
+		if rep.NeedsRestart {
+			reasonText := strings.Join(rep.RestartReasons, "、")
+			log.Printf("[WebUI] 结构化配置已保存并热重载（备份 backups/%s），仍需重启项: %s", bak, reasonText)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":              true,
+				"needs_restart":   true,
+				"restart_reasons": rep.RestartReasons,
+				"message":         "已保存并热生效（仅 " + reasonText + " 需重启后生效；备份 backups/" + bak + "）",
+			})
+			return
+		}
+		log.Printf("[WebUI] 结构化配置已保存并全部热生效（备份 backups/%s，无需重启）", bak)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_restart": false, "message": "已保存并立即热生效，无需重启（备份 backups/" + bak + "）"})
+		return
+	}
+	s.configDirty.Store(true)
 	log.Printf("[WebUI] 结构化配置已保存（备份 backups/%s），部分项已热生效", bak)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存（空间自主、搜索平台与主动陪伴开关已立即生效，其余项重启后生效；备份 backups/" + bak + "）"})
 }
@@ -2618,6 +2670,15 @@ func (s *Server) syncLiveSearchFromMap(merged map[string]any) {
 		}
 		if v, ok := sm["deepseek_api_key"].(string); ok {
 			cur.DeepSeekAPIKey = strings.TrimSpace(v)
+		}
+		if v, ok := sm["gemini_base_url"].(string); ok {
+			cur.GeminiBaseURL = strings.TrimSpace(v)
+		}
+		if v, ok := sm["gemini_api_key"].(string); ok {
+			cur.GeminiAPIKey = strings.TrimSpace(v)
+		}
+		if v, ok := sm["gemini_model"].(string); ok {
+			cur.GeminiModel = strings.TrimSpace(v)
 		}
 		s.deps.Config.SetSearchConfig(cur)
 	}

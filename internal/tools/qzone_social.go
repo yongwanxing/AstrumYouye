@@ -482,8 +482,8 @@ func registerQZoneSocialTools(reg *Registry, deps ActionDeps) {
 
 			resolveUin := func() string {
 				uin := formatAnyIDString(args.TargetUin)
-				if (uin == "主人" || uin == "哥哥") && deps.Config != nil && deps.Config.Target.QQ > 0 {
-					uin = strconv.FormatInt(deps.Config.Target.QQ, 10)
+				if (uin == "主人" || uin == "哥哥") && deps.Config != nil && deps.Config.GetMasterQQ() > 0 {
+					uin = strconv.FormatInt(deps.Config.GetMasterQQ(), 10)
 				}
 				return uin
 			}

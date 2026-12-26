@@ -56,8 +56,10 @@ type DebounceQueue struct {
 	ForceDelay  time.Duration
 	Handler     BatchHandler
 
-	mu    sync.Mutex
-	chats map[string]*chatState
+	mu         sync.Mutex
+	chats      map[string]*chatState
+	draining   bool
+	inFlightWG sync.WaitGroup
 }
 
 func NewDebounceQueue(normalDelay, forceDelay time.Duration, handler BatchHandler) *DebounceQueue {
@@ -114,7 +116,15 @@ func (q *DebounceQueue) CancelInFlight(chatID string) {
 	}
 }
 
-func (q *DebounceQueue) beginInFlight(st *chatState, parent context.Context) (context.Context, func()) {
+func (q *DebounceQueue) beginInFlight(st *chatState, parent context.Context) (context.Context, func(), bool) {
+	q.mu.Lock()
+	if q.draining {
+		q.mu.Unlock()
+		return nil, nil, false
+	}
+	q.inFlightWG.Add(1)
+	q.mu.Unlock()
+
 	taskCtx, cancel := context.WithCancel(parent)
 	st.bufMu.Lock()
 	st.inFlightToken++
@@ -128,8 +138,77 @@ func (q *DebounceQueue) beginInFlight(st *chatState, parent context.Context) (co
 			st.inFlightCancel = nil
 		}
 		st.bufMu.Unlock()
+		q.inFlightWG.Done()
 	}
-	return taskCtx, cleanup
+	return taskCtx, cleanup, true
+}
+
+// DrainAllPending 优雅退出专用：进入收尾态（不再启动新批次）、停掉所有未触发防抖定时器、
+// 取消在途推理上下文，并原子取出所有会话尚未落盘的防抖缓冲消息供主流程写入持久化历史。
+func (q *DebounceQueue) DrainAllPending() map[string][]IncomingMessage {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	q.draining = true
+	snapshot := make(map[string]*chatState, len(q.chats))
+	for cid, st := range q.chats {
+		snapshot[cid] = st
+	}
+	q.mu.Unlock()
+
+	out := map[string][]IncomingMessage{}
+	var cancels []context.CancelFunc
+	for cid, st := range snapshot {
+		st.bufMu.Lock()
+		if st.timer != nil {
+			st.timer.Stop()
+			st.timer = nil
+		}
+		st.gen++
+		if len(st.buffer) > 0 {
+			copied := make([]IncomingMessage, len(st.buffer))
+			copy(copied, st.buffer)
+			out[cid] = copied
+			st.buffer = nil
+			st.pendingForce = false
+			st.firstAt = time.Time{}
+			st.firstForceAt = time.Time{}
+		}
+		if st.inFlightCancel != nil {
+			cancels = append(cancels, st.inFlightCancel)
+			st.inFlightCancel = nil
+		}
+		st.bufMu.Unlock()
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return out
+}
+
+// WaitInFlight 在 DrainAllPending 后等待所有正在运行的批次完成退出落盘，最多等待 timeout。
+func (q *DebounceQueue) WaitInFlight(timeout time.Duration) bool {
+	if q == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		q.inFlightWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // HasPending 返回指定会话当前缓冲里是否有尚未消费的新消息。
@@ -143,21 +222,40 @@ func (q *DebounceQueue) HasPending(chatID string) bool {
 	return len(st.buffer) > 0
 }
 
-func (q *DebounceQueue) maxNormalWait() time.Duration {
-	if q.NormalDelay <= 0 {
-		return 0
+// UpdateDelays 线程安全热更新普通防抖延迟与强呼防抖延迟（无需重启，下一条入队消息即刻生效）。
+func (q *DebounceQueue) UpdateDelays(normalDelay, forceDelay time.Duration) {
+	if q == nil {
+		return
 	}
-	if q.NormalDelay >= 10*time.Second {
-		return q.NormalDelay + 15*time.Second
-	}
-	return q.NormalDelay * 2
+	q.mu.Lock()
+	q.NormalDelay = normalDelay
+	q.ForceDelay = forceDelay
+	q.mu.Unlock()
 }
 
-func (q *DebounceQueue) maxForceWait() time.Duration {
-	if q.ForceDelay <= 0 {
+func (q *DebounceQueue) getDelays() (normalDelay, forceDelay time.Duration) {
+	q.mu.Lock()
+	normalDelay = q.NormalDelay
+	forceDelay = q.ForceDelay
+	q.mu.Unlock()
+	return
+}
+
+func maxNormalWaitFor(normalDelay time.Duration) time.Duration {
+	if normalDelay <= 0 {
 		return 0
 	}
-	return q.ForceDelay * 3
+	if normalDelay >= 10*time.Second {
+		return normalDelay + 15*time.Second
+	}
+	return normalDelay * 2
+}
+
+func maxForceWaitFor(forceDelay time.Duration) time.Duration {
+	if forceDelay <= 0 {
+		return 0
+	}
+	return forceDelay * 3
 }
 
 // Enqueue 入队一条消息并按批次性质启动/重置防抖定时器。
@@ -198,7 +296,10 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 				return
 			}
 			if q.Handler != nil {
-				taskCtx, cleanup := q.beginInFlight(st, ctx)
+				taskCtx, cleanup, ok := q.beginInFlight(st, ctx)
+				if !ok {
+					return
+				}
 				defer cleanup()
 				log.Printf("[Debounce] [%s] 触发破冰 | mode=%s", chatID, mode)
 				q.Handler(taskCtx, chatID, mode, nil, false, true)
@@ -265,18 +366,19 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 		effectiveForce = true
 	}
 
+	normalDelay, forceDelay := q.getDelays()
 	var delay time.Duration
 	switch {
 	case !debounce || iceBreak:
 		delay = 0
 	case effectiveForce:
-		delay = q.ForceDelay
-		if q.NormalDelay > 0 && delay > q.NormalDelay {
-			delay = q.NormalDelay
+		delay = forceDelay
+		if normalDelay > 0 && delay > normalDelay {
+			delay = normalDelay
 		}
 		if len(st.buffer) >= debounceMaxForceBatch {
 			delay = 0
-		} else if maxW := q.maxForceWait(); maxW > 0 && !st.firstForceAt.IsZero() {
+		} else if maxW := maxForceWaitFor(forceDelay); maxW > 0 && !st.firstForceAt.IsZero() {
 			rem := maxW - now.Sub(st.firstForceAt)
 			if rem <= 0 {
 				delay = 0
@@ -285,10 +387,10 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 			}
 		}
 	default:
-		delay = q.NormalDelay
+		delay = normalDelay
 		if len(st.buffer) >= debounceMaxNormalBatch {
 			delay = 0
-		} else if maxW := q.maxNormalWait(); maxW > 0 && !st.firstAt.IsZero() {
+		} else if maxW := maxNormalWaitFor(normalDelay); maxW > 0 && !st.firstAt.IsZero() {
 			rem := maxW - now.Sub(st.firstAt)
 			if rem <= 0 {
 				delay = 0
@@ -318,6 +420,15 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 		st.mu.Lock()
 		defer st.mu.Unlock()
 
+		if q.Handler == nil {
+			return
+		}
+		taskCtx, cleanup, ok := q.beginInFlight(st, ctx)
+		if !ok {
+			return
+		}
+		defer cleanup()
+
 		st.bufMu.Lock()
 		// 仅消费最新一代或立即触发任务
 		if delay > 0 && st.gen != myGen {
@@ -343,12 +454,8 @@ func (q *DebounceQueue) Enqueue(ctx context.Context, msg *IncomingMessage, chatI
 			}
 		}
 
-		if q.Handler != nil {
-			taskCtx, cleanup := q.beginInFlight(st, ctx)
-			defer cleanup()
-			log.Printf("[Debounce] [%s] 触发批次 | msgs=%d force=%v ice=%v mode=%s", chatID, len(batch), batchForce, iceBreak, mode)
-			q.Handler(taskCtx, chatID, mode, batch, batchForce, iceBreak)
-		}
+		log.Printf("[Debounce] [%s] 触发批次 | msgs=%d force=%v ice=%v mode=%s", chatID, len(batch), batchForce, iceBreak, mode)
+		q.Handler(taskCtx, chatID, mode, batch, batchForce, iceBreak)
 	}
 
 	if delay <= 0 {

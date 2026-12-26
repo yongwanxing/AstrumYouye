@@ -2,11 +2,18 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"AstrumYouye/internal/config"
+	"AstrumYouye/internal/gateway"
 	"AstrumYouye/internal/memory"
 	"AstrumYouye/internal/pipeline"
 )
@@ -149,5 +156,96 @@ func TestReminderBackoffProgression(t *testing.T) {
 	eng.clearReminderRetry(42)
 	if eng.isReminderBackedOff(42, base.Add(10*time.Minute)) {
 		t.Fatalf("backoff should clear after success")
+	}
+}
+
+func TestReminderBackoffUsesFailureTime(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "rem_fail_time.db")
+	st, err := memory.Open(dbPath, nil, "幽夜")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer st.Close()
+
+	tickStart := time.Date(2026, 12, 26, 10, 0, 0, 0, time.Local)
+	actualFailAt := tickStart.Add(36 * time.Second)
+	id, err := st.CreateReminderWithCreator("1057020972", "group", "交周报", tickStart.Add(-time.Minute), "once", 123456)
+	if err != nil {
+		t.Fatalf("CreateReminderWithCreator: %v", err)
+	}
+
+	// 启本地假 NapCat WebSocket：收到 send_group_msg 后回业务失败，验证按实际失败时刻计算退避
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, uerr := upgrader.Upgrade(w, r, nil)
+		if uerr != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, msg, rerr := conn.ReadMessage()
+			if rerr != nil {
+				return
+			}
+			var req struct {
+				Echo string `json:"echo"`
+			}
+			_ = json.Unmarshal(msg, &req)
+			_ = conn.WriteJSON(map[string]any{
+				"echo":    req.Echo,
+				"status":  "failed",
+				"retcode": 100,
+				"wording": "simulated send failure",
+			})
+		}
+	}))
+	defer wsSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	gw := gateway.NewOneBotGateway(wsURL, "", nil)
+	gwCtx, gwCancel := context.WithCancel(context.Background())
+	defer gwCancel()
+	go func() { _ = gw.Run(gwCtx) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for !gw.IsConnected() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !gw.IsConnected() {
+		t.Fatalf("mock gateway failed to connect")
+	}
+
+	eng := NewEngine(config.Default(), nil, st, nil, nil, nil, gw, 0)
+	eng.nowFn = func() time.Time { return actualFailAt }
+	eng.tickReminders(context.Background(), tickStart)
+
+	// 首次退避 30s 必须以 actualFailAt(10:00:36) 为基准 -> 10:01:06 到期，
+	// 因此在 10:00:50 仍应处于退避中（若误用 tickStart 10:00:00，则 10:00:30 就已过退避）。
+	if !eng.isReminderBackedOff(id, tickStart.Add(50*time.Second)) {
+		t.Fatalf("expected reminder #%d still backed off at +50s based on actual failure time +36s", id)
+	}
+	if eng.isReminderBackedOff(id, actualFailAt.Add(31*time.Second)) {
+		t.Fatalf("expected reminder #%d out of backoff after 30s from actual failure time", id)
+	}
+}
+
+func TestSyncTargetGroupsAddsNewGroup(t *testing.T) {
+	cfg := config.Default()
+	cfg.Target.Groups = []int64{111111}
+	eng := NewEngine(cfg, nil, nil, nil, nil, nil, nil, 0)
+
+	eng.mu.Lock()
+	origLastIce := eng.chats["111111"].lastIceAt
+	eng.mu.Unlock()
+
+	eng.SyncTargetGroups([]int64{111111, 222222})
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if _, ok := eng.chats["222222"]; !ok {
+		t.Fatalf("expected SyncTargetGroups to register newly added group 222222")
+	}
+	if !eng.chats["111111"].lastIceAt.Equal(origLastIce) {
+		t.Fatalf("SyncTargetGroups should not overwrite existing group state")
 	}
 }

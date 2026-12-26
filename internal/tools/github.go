@@ -126,8 +126,10 @@ func parseGitHubQuery(raw string) parsedGitHubQuery {
 }
 
 func githubToken(cfg *config.Config) string {
-	if cfg != nil && strings.TrimSpace(cfg.GitHubMonitor.GitHubToken) != "" {
-		return strings.TrimSpace(cfg.GitHubMonitor.GitHubToken)
+	if cfg != nil {
+		if tok := strings.TrimSpace(cfg.GetGitHubMonitorConfig().GitHubToken); tok != "" {
+			return tok
+		}
 	}
 	return strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
 }

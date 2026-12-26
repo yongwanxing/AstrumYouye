@@ -616,11 +616,13 @@ func GenerateGroupPoster(
 	}
 
 	robotName := "幽夜"
-	if cfg != nil && strings.TrimSpace(cfg.RobotName) != "" {
-		robotName = cfg.RobotName
+	if cfg != nil {
+		if rn := strings.TrimSpace(cfg.GetRobotName()); rn != "" {
+			robotName = rn
+		}
 	}
 	if strings.TrimSpace(theme) == "" && cfg != nil {
-		theme = cfg.DailyPoster.Theme
+		theme = cfg.GetDailyPosterConfig().Theme
 	}
 
 	diaryText := fmt.Sprintf("今天群里一共冒出了 %d 条消息，%d 位小伙伴出来冒了泡，最热闹是在 %02d 点左右～", stats.HumanMessages, stats.ActiveSpeakers, stats.PeakHour)

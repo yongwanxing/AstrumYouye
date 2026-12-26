@@ -221,7 +221,7 @@ func (m *QZoneMonitor) pollOnce(ctx context.Context, qcfg config.QZoneMonitorCon
 	}
 
 	selfQQ := strconv.FormatInt(m.cfg.Connection.QQ, 10)
-	masterQQ := strconv.FormatInt(m.cfg.Target.QQ, 10)
+	masterQQ := strconv.FormatInt(m.cfg.GetMasterQQ(), 10)
 
 	// 1. 拉取自己最近说说与评论
 	var moods []tools.QZoneMood
@@ -469,7 +469,7 @@ func (m *QZoneMonitor) decideAutonomousMood(ctx context.Context, now time.Time, 
 			"- 如果有感而发（想分享此刻的心情、天气/夜色、听歌/摸鱼日常、悄悄念叨主人或刚冒出来的小念头），就设 should_post=true 并写出自然真实的说说正文（15~85字，可带一个贴合心情的颜文字，不带[MEME:]，不换行，绝不泄露具体群号、QQ号或群友私密信息）；\n"+
 			"- 如果觉得现在没什么特别想发、或者跟刚发过的太像，就诚实设 should_post=false，绝不要为了发而硬凑水文。\n"+
 			"只输出严格 JSON：{\"should_post\":true或false,\"content\":\"说说正文(不发则留空)\",\"reason\":\"一句话心声\"}",
-		m.cfg.RobotName, strings.Join(ctxParts, "\n\n"),
+		m.cfg.GetRobotName(), strings.Join(ctxParts, "\n\n"),
 	)
 
 	rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
@@ -507,7 +507,7 @@ func (m *QZoneMonitor) decideFeedInteraction(ctx context.Context, author, feedTe
 			"3. 当前权限允许：点赞=%v，评论=%v；若不允许请把对应项设为 false；\n"+
 			"4. 评论正文（comment_text）：28字以内，自然简短贴合你人设，不换行、不带[MEME:]、不用括号写动作，可带一个颜文字。\n"+
 			"只输出严格 JSON：{\"like\":true或false,\"comment\":true或false,\"comment_text\":\"评论内容(不评留空)\",\"reason\":\"一句话想法\"}",
-		m.cfg.RobotName, who, desc, allowLike, allowComment,
+		m.cfg.GetRobotName(), who, desc, allowLike, allowComment,
 	)
 
 	rCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -611,7 +611,7 @@ func (m *QZoneMonitor) generateCommentReply(ctx context.Context, moodText, comme
 	prompt := fmt.Sprintf(
 		"你是%s（害羞傲娇又温柔的哥特魅魔少女）。你发的QQ空间说说「%s」收到了%s的评论：「%s」。\n"+
 			"请用你的口吻写一句简短自然的空间回复（30字以内，不换行，不带[MEME:]，不要用括号写动作，可以自然带一个颜文字）。",
-		m.cfg.RobotName, moodText, who, commentText,
+		m.cfg.GetRobotName(), moodText, who, commentText,
 	)
 	rCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()

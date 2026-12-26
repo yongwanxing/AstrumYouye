@@ -352,6 +352,8 @@ type LoopHooks struct {
 	ForceReply          bool
 	OnPersistToolResult func(toolName, rawJSON string)
 	OnMidTurnDrain      func() string
+	// SyncToolContext 在 OnMidTurnDrain 注入中途新插话后被调用，将新发言人等最新批次信息同步到 tc。
+	SyncToolContext func(tc *ToolContext)
 	// OnToolThought 在工具调用轮次里模型顺带吐出阶段性台词（如“画板开工啦，等我一下下哦”）时回调：
 	// toSend 是尚未通过流式首句发出的部分（非空则立即发到群里），fullThought 是整句台词（用于写入历史）。
 	OnToolThought func(toSend, fullThought string)
@@ -719,6 +721,9 @@ func RunLoopWithHooks(
 		// 但画图/生成群报耗时 60~90 秒，跳过合并让新闲聊留给下一轮，绝不把画图回复带跑题！
 		if hooks.OnMidTurnDrain != nil && !skipMidTurnForLongTool {
 			if extra := strings.TrimSpace(hooks.OnMidTurnDrain()); extra != "" {
+				if hooks.SyncToolContext != nil {
+					hooks.SyncToolContext(&tc)
+				}
 				toolMsgs = append(toolMsgs, llm.ChatMessage{
 					Role:    "user",
 					Content: extra,

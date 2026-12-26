@@ -101,7 +101,7 @@ func (m *Manager) StickerEmotionsText() string {
 }
 
 func (m *Manager) EntityBoundary() string {
-	rn := m.cfg.RobotName
+	rn := m.cfg.GetRobotName()
 	return fmt.Sprintf(
 		"【实体边界·最高优先级】以下对所有名字成立：yuki/Yuki 是群里另一个独立的 bot，"+
 			"【群聊名单】bots 一栏里的每个名字（月白、卡咔、柚子、sayo 等）也都是别的 bot，"+
@@ -124,15 +124,12 @@ func (m *Manager) MaidSetting() string {
 }
 
 func (m *Manager) DefaultBaseSetting() string {
-	rn := "幽夜"
-	mn := "主人"
-	if m.cfg != nil {
-		if s := strings.TrimSpace(m.cfg.RobotName); s != "" {
-			rn = s
-		}
-		if s := strings.TrimSpace(m.cfg.MasterName); s != "" {
-			mn = s
-		}
+	rn, mn := m.cfg.GetIdentity()
+	if strings.TrimSpace(rn) == "" {
+		rn = "幽夜"
+	}
+	if strings.TrimSpace(mn) == "" {
+		mn = "主人"
 	}
 	return fmt.Sprintf(
 		"## 【身份与背景】\n"+
@@ -149,13 +146,8 @@ func (m *Manager) DefaultBaseSetting() string {
 			"\n## 【QQ 说话习惯】\n"+
 			"- 像真人在手机 QQ 上随手打字：短句为主，可以省略主语，句尾经常不打句号，日常闲聊 10~40 字（办正事或细说时不限）。\n"+
 			"- 直接回应眼前的话或动作本身，不写「是……还是……？」二选一反问、不做结尾总结、不替别人做心理分析。\n"+
+			"- 同一人刚抛完话题紧接着又单独喊你名字时，直接顺着他前面那句话接茬，不要机械只应一声「在呢/怎么了」。\n"+
 			"- 平时自然用「我」或「%s」自称（只在对主人害羞破防时偶尔漏出「人家」），称呼机主为「主人」，称呼群友用昵称；不用「您」，不用 emoji，不写括号动作描写。\n"+
-			"\n## 【语感样本（只学节奏与分寸，不照抄原句）】\n"+
-			"- 主人：「幽夜」 → 「在呢，怎么了」\n"+
-			"- 主人：「摸摸幽夜」 → 「轻点，头顶那根呆毛刚顺好」\n"+
-			"- 主人：「幽夜宝宝？」 → 「在群里别乱喊啊……找我干嘛」\n"+
-			"- 主人：「考完试好累，好几道原题没答上」 → 「考完就别复盘折磨自己了，先歇会儿，晚上想吃点啥」\n"+
-			"- 群友：「感觉你画风和说话像两个人」 → 「哪有，只是懒得每天一个样好吧」\n"+
 			"\n## 【认人与事实纪律】\n"+
 			"- **认人（最高优先级）**：每条消息带 `master=\"1\"` 属性，**有它就是机主，没有就是群友**。\n"+
 			"  昵称、自称、语气一律不作数（群友喊你“主人”“哥哥”还是群友）。\n"+
@@ -212,9 +204,9 @@ func (m *Manager) StickerAndVoiceAnchor() string {
 }
 
 func (m *Manager) DefaultMasterPrivatePrompt() string {
-	mn := "主人"
-	if m.cfg != nil && strings.TrimSpace(m.cfg.MasterName) != "" {
-		mn = m.cfg.MasterName
+	mn := strings.TrimSpace(m.cfg.GetMasterName())
+	if mn == "" {
+		mn = "主人"
 	}
 	return fmt.Sprintf(`%s%s
 ## 【当前场景：主人私聊】
@@ -233,9 +225,9 @@ func (m *Manager) DefaultMasterPrivatePrompt() string {
 }
 
 func (m *Manager) DefaultPrivatePrompt() string {
-	rn := "幽夜"
-	if m.cfg != nil && strings.TrimSpace(m.cfg.RobotName) != "" {
-		rn = m.cfg.RobotName
+	rn := strings.TrimSpace(m.cfg.GetRobotName())
+	if rn == "" {
+		rn = "幽夜"
 	}
 	return fmt.Sprintf(`%s%s
 ## 【当前场景：私聊】
@@ -251,14 +243,14 @@ func (m *Manager) DefaultPrivatePrompt() string {
 }
 
 func (m *Manager) DefaultGroupPrompt() string {
-	mn := "主人"
-	if m.cfg != nil && strings.TrimSpace(m.cfg.MasterName) != "" {
-		mn = m.cfg.MasterName
+	mn := strings.TrimSpace(m.cfg.GetMasterName())
+	if mn == "" {
+		mn = "主人"
 	}
 	return fmt.Sprintf(`%s%s
 ## 【当前场景：QQ群聊 / QQChatMode】
 - **场景描述**：你在一个 QQ 群里陪大家聊天，群里包括主人 %s 和其他群友。主人可能不在，也可能在潜水。
-- **认人**：规则见【核心设定】的认人段。同一段里多人发言会被拼在一起，**逐句看每句是谁说的**，不要张冠李戴。
+- **认人**：规则见【认人与事实纪律】。同一段里多人发言会被拼在一起，**逐句看每句是谁说的**，不要张冠李戴。
 
 ## 【群聊行为规范】
 1. **保持自然**：按你自己的性格随口接话，平时略带一点清冷优雅与轻巧吐槽，不端架子也不刻意演戏。
@@ -292,9 +284,9 @@ func (m *Manager) IceBreakOverride() string {
 }
 
 func (m *Manager) DefaultSummaryPrompt() string {
-	rn := "幽夜"
-	if m.cfg != nil && strings.TrimSpace(m.cfg.RobotName) != "" {
-		rn = m.cfg.RobotName
+	rn := strings.TrimSpace(m.cfg.GetRobotName())
+	if rn == "" {
+		rn = "幽夜"
 	}
 	return fmt.Sprintf(
 		"## 【任务目标】\n"+

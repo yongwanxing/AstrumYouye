@@ -293,8 +293,8 @@ func RegisterActionTools(reg *Registry, deps ActionDeps) {
 			switch {
 			case rawTarget == "" || rawTarget == "我" || rawTarget == "自己" || rawTarget == "本人" || lowerTarget == "me" || lowerTarget == "self":
 				uid = tc.UserID
-			case (rawTarget == "主人" || lowerTarget == "master") && deps.Config != nil && deps.Config.Target.QQ > 0:
-				uid = deps.Config.Target.QQ
+			case (rawTarget == "主人" || lowerTarget == "master") && deps.Config != nil && deps.Config.GetMasterQQ() > 0:
+				uid = deps.Config.GetMasterQQ()
 				targetLabel = "主人"
 			default:
 				parsed, perr := parseAnyInt64(args.UserID)

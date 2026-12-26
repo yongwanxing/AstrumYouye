@@ -62,3 +62,44 @@ func TestDebounceCancelInFlightAndPanicRecovery(t *testing.T) {
 		t.Fatalf("queue failed to recover and process next batch after panic")
 	}
 }
+
+func TestDebounceGracefulShutdownDrainAndWait(t *testing.T) {
+	started := make(chan struct{}, 1)
+	var persisted atomic.Bool
+
+	q := NewDebounceQueue(5*time.Second, 5*time.Second, func(ctx context.Context, chatID, _ string, _ []IncomingMessage, _, _ bool) {
+		if chatID == "G_INFLIGHT" {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			time.Sleep(40 * time.Millisecond)
+			persisted.Store(true)
+		}
+	})
+
+	// 1. G_BUFFERED 进入 5 秒防抖缓冲（未触发）
+	q.Enqueue(context.Background(), &IncomingMessage{ChatID: "G_BUFFERED", Mode: "group", RawText: "还没触发的群消息1"}, "G_BUFFERED", "group", true, false, false)
+	q.Enqueue(context.Background(), &IncomingMessage{ChatID: "G_BUFFERED", Mode: "group", RawText: "还没触发的群消息2"}, "G_BUFFERED", "group", true, false, false)
+
+	// 2. G_INFLIGHT 立即进入执行态
+	q.Enqueue(context.Background(), &IncomingMessage{ChatID: "G_INFLIGHT", Mode: "group", RawText: "正在推理的消息"}, "G_INFLIGHT", "group", false, true, false)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("in-flight handler did not start")
+	}
+
+	// 模拟优雅退出：DrainAllPending 应取出 G_BUFFERED 的 2 条消息并取消 G_INFLIGHT
+	pending := q.DrainAllPending()
+	if len(pending["G_BUFFERED"]) != 2 {
+		t.Fatalf("expected 2 buffered messages drained, got %d", len(pending["G_BUFFERED"]))
+	}
+	if !q.WaitInFlight(2 * time.Second) {
+		t.Fatalf("WaitInFlight timed out before handler finished persisting")
+	}
+	if !persisted.Load() {
+		t.Fatalf("expected in-flight handler to finish persist before WaitInFlight returned")
+	}
+}

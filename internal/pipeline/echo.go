@@ -40,6 +40,22 @@ func NewGroupEchoDetector(minHumans int, window, groupCD, phraseCD time.Duration
 	}
 }
 
+// UpdateConfig 线程安全热更新复读队形检测参数（无需重启）。
+func (g *GroupEchoDetector) UpdateConfig(minHumans int, window, groupCD, phraseCD time.Duration) {
+	if g == nil {
+		return
+	}
+	if minHumans < 2 {
+		minHumans = 2
+	}
+	g.mu.Lock()
+	g.MinHumans = minHumans
+	g.Window = window
+	g.GroupCooldown = groupCD
+	g.PhraseCooldown = phraseCD
+	g.mu.Unlock()
+}
+
 func (g *GroupEchoDetector) ObserveBatch(chatID string, batch []IncomingMessage, now time.Time) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()

@@ -60,6 +60,41 @@ type Engine struct {
 	sentGuard        map[string]bool
 	remRetryMu       sync.Mutex
 	remRetry         map[int64]reminderRetryState
+	nowFn            func() time.Time
+}
+
+func (e *Engine) currentTime() time.Time {
+	if e != nil && e.nowFn != nil {
+		return e.nowFn()
+	}
+	return time.Now()
+}
+
+// SyncTargetGroups 在配置热重载后同步目标群聊的活跃态记录（新增群立即纳入破冰候选）。
+func (e *Engine) SyncTargetGroups(groups []int64) {
+	if e == nil {
+		return
+	}
+	now := e.currentTime()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.chats == nil {
+		e.chats = map[string]*chatActivity{}
+	}
+	for idx, gid := range groups {
+		if gid <= 0 {
+			continue
+		}
+		cid := strconv.FormatInt(gid, 10)
+		if _, exists := e.chats[cid]; !exists {
+			stagger := time.Duration(idx+1) * 20 * time.Minute
+			e.chats[cid] = &chatActivity{
+				mode:      "group",
+				lastMsgAt: now,
+				lastIceAt: now.Add(-3*time.Hour + stagger),
+			}
+		}
+	}
 }
 
 type reminderRetryState struct {
@@ -87,7 +122,7 @@ func NewEngine(
 	chats := map[string]*chatActivity{}
 	now := time.Now()
 	if cfg != nil {
-		for idx, gid := range cfg.Target.Groups {
+		for idx, gid := range cfg.GetTargetConfig().Groups {
 			if gid > 0 {
 				// 错峰初始化各群冷却时间，杜绝刚启动满 45 分钟后所有安静群在同一秒齐射破冰
 				stagger := time.Duration(idx+1) * 20 * time.Minute
@@ -237,11 +272,13 @@ func (e *Engine) tickAutoDiary(ctx context.Context, now time.Time) {
 	if e.memory == nil || e.llm == nil || e.prompts == nil {
 		return
 	}
-	idleSec := e.cfg.Diary.IdleSeconds
+	diaryCfg := e.cfg.GetDiaryConfig()
+	modelCfg := e.cfg.GetModelConfig()
+	idleSec := diaryCfg.IdleSeconds
 	if idleSec <= 0 {
 		idleSec = 600
 	}
-	minTurns := e.cfg.Diary.MinTurns
+	minTurns := diaryCfg.MinTurns
 	if minTurns <= 0 {
 		minTurns = 24
 	}
@@ -288,7 +325,7 @@ func (e *Engine) tickAutoDiary(ctx context.Context, now time.Time) {
 		res, err := e.llm.Chat(ctx, []llm.ChatMessage{
 			{Role: "system", Content: e.prompts.SummaryPrompt()},
 			{Role: "user", Content: strings.Join(lines, "\n")},
-		}, llm.ChatOptions{MaxTokens: e.cfg.Model.DiaryMaxTokens, Stream: false})
+		}, llm.ChatOptions{MaxTokens: modelCfg.DiaryMaxTokens, Stream: false})
 		if err != nil || strings.TrimSpace(res.Content) == "" {
 			log.Printf("[AutoDiary] [%s] 自动写日记失败: %v", j.chatID, err)
 			continue
@@ -352,9 +389,10 @@ func (e *Engine) tickIceBreak(ctx context.Context, now time.Time) {
 	}
 	e.mu.Unlock()
 
+	minActive := e.cfg.GetEnergyConfig().MinActive
 	for _, cid := range targets {
 		energy := e.decision.RecoverEnergy(cid, now)
-		if energy < e.cfg.Energy.MinActive {
+		if energy < minActive {
 			continue
 		}
 		log.Printf("[IceBreak] [%s] 群安静达标（精力=%.1f），触发自然破冰", cid, energy)
@@ -419,9 +457,11 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 		return
 	}
 	today := now.Format("2006-01-02")
+	jobs := e.cfg.GetDailyJobsConfig()
+	masterQQ := e.cfg.GetMasterQQ()
 
-	if e.cfg.DailyJobs.SignEnabled && withinDailyWindow(now, e.cfg.DailyJobs.SignTime, 10) {
-		for _, gid := range e.cfg.DailyJobs.SignGroups {
+	if jobs.SignEnabled && withinDailyWindow(now, jobs.SignTime, 10) {
+		for _, gid := range jobs.SignGroups {
 			if ctx.Err() != nil {
 				return
 			}
@@ -447,17 +487,17 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 		}
 	}
 
-	if e.cfg.DailyJobs.LikeEnabled && withinDailyWindow(now, e.cfg.DailyJobs.LikeTime, 10) && e.cfg.Target.QQ > 0 {
+	if jobs.LikeEnabled && withinDailyWindow(now, jobs.LikeTime, 10) && masterQQ > 0 {
 		if ctx.Err() != nil {
 			return
 		}
-		likeKey := fmt.Sprintf("daily_like:%d:%s", e.cfg.Target.QQ, today)
+		likeKey := fmt.Sprintf("daily_like:%d:%s", masterQQ, today)
 		if !e.isDailyDone(likeKey) {
-			times := e.cfg.DailyJobs.LikesPerUser
+			times := jobs.LikesPerUser
 			if times <= 0 || times > 50 {
 				times = 10
 			}
-			resp, err := e.gw.Call(ctx, "send_like", map[string]any{"user_id": e.cfg.Target.QQ, "times": times}, 10*time.Second)
+			resp, err := e.gw.Call(ctx, "send_like", map[string]any{"user_id": masterQQ, "times": times}, 10*time.Second)
 			if err != nil {
 				log.Printf("[DailyJobs] 给主人点赞通信失败: %v", err)
 			} else if !resp.IsSuccess() {
@@ -472,10 +512,14 @@ func (e *Engine) tickDailyJobs(ctx context.Context, now time.Time) {
 
 // tickDailyPoster 按 daily_poster 配置定时渲染并发送群聊日报海报（默认 enabled=false，需手动开启）。
 func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
-	if e.cfg == nil || !e.cfg.DailyPoster.Enabled || e.gw == nil || !e.gw.IsConnected() || e.testGroup > 0 {
+	if e.cfg == nil || e.gw == nil || !e.gw.IsConnected() || e.testGroup > 0 {
 		return
 	}
-	targetTime := strings.TrimSpace(e.cfg.DailyPoster.Time)
+	posterCfg := e.cfg.GetDailyPosterConfig()
+	if !posterCfg.Enabled {
+		return
+	}
+	targetTime := strings.TrimSpace(posterCfg.Time)
 	if targetTime == "" {
 		targetTime = "23:30"
 	}
@@ -484,11 +528,11 @@ func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
 		return
 	}
 
-	groups := e.cfg.DailyPoster.Groups
+	groups := posterCfg.Groups
 	if len(groups) == 0 {
-		groups = e.cfg.Target.Groups
+		groups = e.cfg.GetTargetConfig().Groups
 	}
-	minMsgs := e.cfg.DailyPoster.MinMessages
+	minMsgs := posterCfg.MinMessages
 	if minMsgs <= 0 {
 		minMsgs = 20
 	}
@@ -506,7 +550,7 @@ func (e *Engine) tickDailyPoster(ctx context.Context, now time.Time) {
 		}
 		outPath, _, stats, err := poster.GenerateGroupPoster(
 			ctx, e.cfg, e.llm, e.memory, e.imageStore, e.projectRoot,
-			gidStr, "", e.cfg.DailyPoster.Theme, minMsgs, false,
+			gidStr, "", posterCfg.Theme, minMsgs, false,
 		)
 		if err != nil {
 			log.Printf("[DailyPoster] 群 %s 渲染群报失败: %v", gidStr, err)

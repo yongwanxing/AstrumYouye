@@ -219,8 +219,8 @@ func resolveMemberInGroup(ctx context.Context, deps ActionDeps, groupID int64, q
 	var masterQQ, selfQQ int64
 	var masterName string
 	if deps.Config != nil {
-		masterQQ = deps.Config.Target.QQ
-		masterName = deps.Config.MasterName
+		masterQQ = deps.Config.GetMasterQQ()
+		masterName = deps.Config.GetMasterName()
 		selfQQ = deps.Config.Connection.QQ
 	}
 	profiles := fetchProfilesForGroup(deps.Memory, groupID)
@@ -307,8 +307,8 @@ func registerGroupMemberTools(reg *Registry, deps ActionDeps) {
 				var masterQQ, selfQQ int64
 				var masterName string
 				if deps.Config != nil {
-					masterQQ = deps.Config.Target.QQ
-					masterName = deps.Config.MasterName
+					masterQQ = deps.Config.GetMasterQQ()
+					masterName = deps.Config.GetMasterName()
 					selfQQ = deps.Config.Connection.QQ
 				}
 				profiles := fetchProfilesForGroup(deps.Memory, gid)
@@ -526,9 +526,9 @@ func resolveProfileTargetUID(ctx context.Context, deps ActionDeps, tc ToolContex
 	var masterQQ, selfQQ int64
 	var robotName string
 	if deps.Config != nil {
-		masterQQ = deps.Config.Target.QQ
+		masterQQ = deps.Config.GetMasterQQ()
 		selfQQ = deps.Config.Connection.QQ
-		robotName = strings.TrimSpace(deps.Config.RobotName)
+		robotName = strings.TrimSpace(deps.Config.GetRobotName())
 	}
 
 	// 1. 留空或指代当前说话人
@@ -774,7 +774,7 @@ func runInspectQQProfile(ctx context.Context, deps ActionDeps, tc ToolContext, r
 					lines = append(lines, "高清头像图片索引："+tag+"（可供画图、存自设或发图直接引用）")
 				}
 			}
-			if doAnalyze && deps.LLMClient != nil && (deps.Config == nil || deps.Config.Model.LLMNativeVisionEnabled) {
+			if doAnalyze && deps.LLMClient != nil && (deps.Config == nil || deps.Config.GetModelConfig().LLMNativeVisionEnabled) {
 				if desc, vErr := summarizeAvatarWithLLM(ctx, deps.LLMClient, displayName, imgData, imgMime); vErr == nil && desc != "" {
 					lines = append(lines, "【头像画面解读】\n"+desc)
 				} else if vErr != nil {
